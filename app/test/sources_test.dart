@@ -145,6 +145,41 @@ void main() {
         );
       });
     });
+
+    /// The id in the message is what names the video in the error the user
+    /// reads. An unanchored eleven-character match takes the head of the class
+    /// name the exception prints first, so every one of these errors reached
+    /// the user as `"VideoUnavai" is no longer available at its source.`
+    group('naming the video an extractor error was about', () {
+      test('takes the quoted id, not the head of the class name', () {
+        expect(
+          YoutubeSource.titleOf(
+            "VideoUnavailableException: Video '81kxfF08bOA' is unavailable",
+          ),
+          '81kxfF08bOA',
+        );
+      });
+
+      test('is not fooled by the unplayable exception either', () {
+        expect(
+          YoutubeSource.titleOf(
+            "VideoUnplayableException: Video 'dQw4w9WgXcQ' is unplayable.",
+          ),
+          'dQw4w9WgXcQ',
+        );
+      });
+
+      test('falls back to a bare id when nothing is quoted', () {
+        expect(
+          YoutubeSource.titleOf('could not resolve 81kxfF08bOA today'),
+          '81kxfF08bOA',
+        );
+      });
+
+      test('says something neutral when there is no id at all', () {
+        expect(YoutubeSource.titleOf('Connection reset'), 'this video');
+      });
+    });
   });
 
   group('Spotify', () {

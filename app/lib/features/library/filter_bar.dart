@@ -4,6 +4,7 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/theme.dart';
 import '../../providers.dart';
+import '../../ui/navigation.dart';
 
 /// Search box plus genre, mood and artist filters.
 ///
@@ -31,6 +32,22 @@ class _FilterBarState extends ConsumerState<FilterBar> {
     notifier.state = change(notifier.state);
   }
 
+  /// Enter in the library's search box.
+  ///
+  /// Filtering already happened as the text was typed, so pressing Enter is
+  /// the user confirming they meant it and found nothing. When the library has
+  /// no match — always the case for a pasted link — the text is handed to
+  /// *Find music* rather than discarded, which is the difference between
+  /// "there is nothing here" and "let me go and get it".
+  ///
+  /// A match that does exist is left alone: the user is looking at it.
+  void _submit(String value) {
+    final text = value.trim();
+    if (text.isEmpty) return;
+    if (ref.read(libraryTracksProvider).isNotEmpty) return;
+    lookUpInFindMusic(ref, text);
+  }
+
   @override
   Widget build(BuildContext context) {
     final query = ref.watch(libraryQueryProvider);
@@ -52,6 +69,8 @@ class _FilterBarState extends ConsumerState<FilterBar> {
                 child: TextField(
                   controller: _search,
                   onChanged: (value) => _update((q) => q.copyWith(text: value)),
+                  textInputAction: TextInputAction.search,
+                  onSubmitted: _submit,
                   decoration: InputDecoration(
                     hintText: 'Search titles, artists, albums',
                     prefixIcon: const Icon(Icons.search, size: 18),

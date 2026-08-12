@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:xplay_core/xplay_core.dart';
@@ -119,6 +120,7 @@ class AppLog {
       _entries.removeFirst();
     }
     if (!_controller.isClosed) _controller.add(entry);
+    _writeToFile(entry);
 
     if (kDebugMode) {
       // ignore: avoid_print
@@ -130,6 +132,76 @@ class AppLog {
   String dump() => _entries.map((entry) => entry.format()).join('\n');
 
   void clear() => _entries.clear();
+
+  // ------------------------------------------------------------- disk sink
+
+  /// Open handle to the on-disk log, when one has been started.
+  RandomAccessFile? _file;
+
+  /// Where [startFileLogging] put the log, for the diagnostics screen to name.
+  String? logFilePath;
+
+  static const int _maxLogBytes = 2 * 1024 * 1024;
+
+  /// Starts appending every entry to `xplay.log` in [directory].
+  ///
+  /// The ring buffer above lives in memory, which is exactly the wrong place
+  /// for the last thing the app did before it died: a crash takes the evidence
+  /// with it, and "it just closed" is all that is left to go on. Entries are
+  /// written and flushed synchronously, because a buffered write is not on
+  /// disk when the process is killed — and the line immediately before the
+  /// crash is the one worth having.
+  ///
+  /// Failing to open the file is not worth failing to start over, so it is
+  /// swallowed after being recorded in memory.
+  void startFileLogging(String directory) {
+    try {
+      final dir = Directory(directory);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+
+      final path = '$directory${Platform.pathSeparator}xplay.log';
+      final file = File(path);
+
+      // One rotation, so a long-running install cannot grow the log without
+      // limit while the previous session's tail stays available.
+      if (file.existsSync() && file.lengthSync() > _maxLogBytes) {
+        try {
+          file.renameSync('$path.1');
+        } on FileSystemException {
+          file.writeAsStringSync('');
+        }
+      }
+
+      _file = file.openSync(mode: FileMode.append);
+      logFilePath = path;
+      info('log', 'session started, logging to $path');
+    } on FileSystemException catch (error) {
+      _add(LogLevel.warn, 'log', 'could not open the log file', error);
+    }
+  }
+
+  /// Closes the on-disk log. Used by tests; the app keeps it open for life.
+  void stopFileLogging() {
+    try {
+      _file?.closeSync();
+    } on FileSystemException {
+      // Nothing useful to do while shutting down.
+    }
+    _file = null;
+    logFilePath = null;
+  }
+
+  void _writeToFile(LogEntry entry) {
+    final file = _file;
+    if (file == null) return;
+    try {
+      file.writeStringSync('${entry.format()}\n');
+      file.flushSync();
+    } on FileSystemException {
+      // A full or removed disk must not turn logging into the failure.
+      _file = null;
+    }
+  }
 }
 
 /// Shorthand used throughout the app.

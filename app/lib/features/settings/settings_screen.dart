@@ -247,6 +247,16 @@ class SettingsScreen extends ConsumerWidget {
                 'If something goes wrong, the log below is what to share.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
+              // The on-disk copy is the one that survives a crash: the buffer
+              // below only holds this session, and a session that ended badly
+              // takes it with it.
+              if (log.logFilePath != null) ...[
+                const SizedBox(height: XSpace.xs),
+                SelectableText(
+                  'Kept across restarts at ${log.logFilePath}',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
               const SizedBox(height: XSpace.sm),
               Row(
                 children: [

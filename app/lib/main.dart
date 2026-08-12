@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:xplay_core/xplay_core.dart';
 
@@ -17,6 +18,10 @@ import 'providers.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  // Before anything else that can fail: a crash report is only as good as the
+  // last line that reached the disk.
+  await _startFileLogging();
+
   // Route framework errors into the same log the diagnostics screen shows.
   FlutterError.onError = (details) {
     log.error(
@@ -26,6 +31,16 @@ Future<void> main() async {
       details.stack,
     );
     FlutterError.presentError(details);
+  };
+
+  // Errors from outside the widget tree — a future nobody awaited, a callback
+  // from a plugin — do not reach FlutterError.onError. Unhandled, they leave
+  // nothing behind to read after the fact, which is the difference between a
+  // diagnosable failure and "it closed". Returning true marks them handled so
+  // one of them cannot take the app down.
+  PlatformDispatcher.instance.onError = (error, stack) {
+    log.error('app', 'unhandled asynchronous error', error, stack);
+    return true;
   };
 
   MediaKit.ensureInitialized();
@@ -63,6 +78,20 @@ Future<void> main() async {
         ),
       ),
     );
+  }
+}
+
+/// Points the log at a file beside the library, so a crash leaves something to
+/// read afterwards.
+///
+/// Deliberately tolerant: if the directory cannot be resolved the app still
+/// starts, with the in-memory log it has always had.
+Future<void> _startFileLogging() async {
+  try {
+    final directory = await getApplicationSupportDirectory();
+    log.startFileLogging(directory.path);
+  } on Object catch (error) {
+    log.warn('log', 'file logging unavailable', error);
   }
 }
 

@@ -7,6 +7,7 @@ import '../../core/theme.dart';
 import '../../imports/import_service.dart';
 import '../../providers.dart';
 import '../../sources/source_models.dart';
+import '../../ui/navigation.dart';
 import 'local_file_import.dart';
 
 /// State of the import screen.
@@ -59,6 +60,31 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   /// is keyed on the source id, which is what survives the list underneath it
   /// being swapped when the chapter mode changes.
   final Set<String> _selected = {};
+
+  @override
+  void initState() {
+    super.initState();
+    // The shell keeps every section alive, so this screen is usually already
+    // mounted when the library hands something over; [build]'s listener covers
+    // that case and this one covers a first visit.
+    final pending = ref.read(pendingImportQueryProvider);
+    if (pending != null) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _acceptHandOff(pending));
+    }
+  }
+
+  /// Takes the text the library's search box could not match and looks it up.
+  ///
+  /// The input is filled in as well as searched so the user can see what was
+  /// carried across and correct it, rather than watching a search run on text
+  /// they can no longer read.
+  void _acceptHandOff(String text) {
+    if (!mounted) return;
+    ref.read(pendingImportQueryProvider.notifier).state = null;
+    _input.text = text;
+    _lookUp();
+  }
 
   @override
   void dispose() {
@@ -147,6 +173,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Fires when the library hands something over while this screen is already
+    // built, which is the usual way round.
+    ref.listen<String?>(pendingImportQueryProvider, (_, next) {
+      if (next != null) _acceptHandOff(next);
+    });
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

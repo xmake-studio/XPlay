@@ -83,6 +83,29 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Keep the engine's accessibility bridge switched off.
+  //
+  // WM_GETOBJECT is how a UI Automation client — Narrator, Voice Access, some
+  // input and overlay tools, and Windows itself in places — asks a window for
+  // its accessibility tree. Answering it is what makes the engine start
+  // building one, and the Windows embedder's bridge then crashes on a null
+  // dereference (`this + 0x48`) whenever the tree changes shape: a list
+  // emptied by a search, a dialog closed, the full player dismissed, a theme
+  // swapped. Ten crash dumps from one session all fault on the identical
+  // instruction inside flutter_windows.dll, in both the debug and the release
+  // engine, each one immediately after
+  // `Failed to update ui::AXTree` appears on the console.
+  //
+  // Declining the message keeps the bridge dormant, which is the difference
+  // between an app that closes itself several times an hour and one that does
+  // not. The cost is real and worth stating plainly: XPlay is invisible to
+  // screen readers while this is here. It is a workaround for an engine bug,
+  // not a decision about accessibility — delete it and rebuild once the
+  // upstream fix lands, and the tests will not notice either way.
+  if (message == WM_GETOBJECT) {
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -95,7 +118,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      // Guarded: the controller is gone between OnDestroy and the last
+      // messages this window receives, and a font change arriving in that
+      // window dereferenced null.
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
   }
 

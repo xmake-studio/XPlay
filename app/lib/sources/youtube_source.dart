@@ -81,11 +81,145 @@ class YoutubeSource implements AudioSource {
     });
   }
 
+  /// Metadata for one video.
+  ///
+  /// Asked of the InnerTube player endpoint rather than of the extractor's
+  /// `videos.get`, which has only one path and that path is the watch page —
+  /// the wall this file's header describes. [_manifest] has passed
+  /// `requireWatchPage: false` for a while, so streams resolved while details
+  /// did not, and an import calls details first: the app refused videos at the
+  /// metadata step that it was perfectly able to download a moment later, and
+  /// reported them as deleted. Same endpoint and same client as the manifest
+  /// now, so the two agree about what exists.
   @override
-  Future<SourceTrack> details(SourceRef ref) => _guard(
-        'read video details',
-        () async => _toSourceTrack(await _yt.videos.get(ref.baseId)),
+  Future<SourceTrack> details(SourceRef ref) =>
+      _guard('read video details', () => _playerDetails(ref.baseId));
+
+  /// Calls the player endpoint and turns `videoDetails` into a [SourceTrack].
+  ///
+  /// Retries once with a fresh visitor id, for the same reason [_manifest]
+  /// does: a stale one is the cheapest suspect.
+  Future<SourceTrack> _playerDetails(String videoId) async {
+    Object? lastError;
+    StackTrace? lastStack;
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await _requestPlayerDetails(videoId);
+      } on SourceFailure catch (failure) {
+        // A bot check or a genuinely gone video is the endpoint's real answer;
+        // asking again with a new id changes nothing on the second attempt.
+        if (attempt > 0 || failure.code != 'source.sign_in_required') rethrow;
+        lastError = failure;
+        lastStack = StackTrace.current;
+        _visitorId = null;
+      } catch (error, stackTrace) {
+        lastError = error;
+        lastStack = stackTrace;
+        _visitorId = null;
+      }
+    }
+
+    Error.throwWithStackTrace(lastError!, lastStack!);
+  }
+
+  Future<SourceTrack> _requestPlayerDetails(String videoId) async {
+    final visitorId = await _visitorData();
+    final response = await _http
+        .post(
+          Uri.parse(_playerEndpoint),
+          headers: {
+            'Content-Type': 'application/json',
+            ..._headsetHeaders(visitorId),
+          },
+          body: jsonEncode({
+            'context': {'client': _headsetContext(visitorId)},
+            'videoId': videoId,
+            'contentCheckOk': true,
+            'racyCheckOk': true,
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+
+    if (response.statusCode != 200) {
+      throw HttpException(
+        'player endpoint answered ${response.statusCode}',
+        uri: Uri.parse(_playerEndpoint),
       );
+    }
+
+    final root = jsonDecode(response.body) as Map<String, Object?>;
+    final status = root['playabilityStatus'] as Map<String, Object?>?;
+    final state = status?['status'] as String?;
+    final reason = status?['reason'] as String? ?? '';
+
+    if (state != null && state != 'OK') {
+      throw _playabilityFailure(state, reason, videoId);
+    }
+
+    final video = root['videoDetails'] as Map<String, Object?>?;
+    if (video == null) {
+      throw SourceFailure.extractorBroken(source: 'YouTube');
+    }
+    return _sourceTrackFromPlayer(videoId, video);
+  }
+
+  /// Maps a non-OK `playabilityStatus` onto the failure that describes it.
+  ///
+  /// `LOGIN_REQUIRED` is the important one: it means "sign in to confirm you're
+  /// not a bot", not that anything is missing, and it is applied per video, so
+  /// one refusal says nothing about the next.
+  static XPlayFailure _playabilityFailure(
+    String state,
+    String reason,
+    String videoId,
+  ) {
+    final lower = reason.toLowerCase();
+    if (state == 'LOGIN_REQUIRED') {
+      if (lower.contains('bot') || lower.contains('sign in')) {
+        return SourceFailure.signInRequired(title: videoId);
+      }
+      if (lower.contains('age')) {
+        return SourceFailure.ageRestricted(title: videoId);
+      }
+    }
+    if (lower.contains('age')) {
+      return SourceFailure.ageRestricted(title: videoId);
+    }
+    if (lower.contains('country') || lower.contains('region')) {
+      return SourceFailure.regionBlocked(title: videoId);
+    }
+    return SourceFailure.unavailable(title: videoId);
+  }
+
+  SourceTrack _sourceTrackFromPlayer(
+    String videoId,
+    Map<String, Object?> video,
+  ) {
+    final rawTitle = video['title'] as String? ?? videoId;
+    final author = video['author'] as String? ?? '';
+    final parsed = TitleParser.parse(rawTitle, uploader: author);
+    final seconds = int.tryParse(video['lengthSeconds'] as String? ?? '') ?? 0;
+
+    return SourceTrack(
+      ref: SourceRef(
+        provider: key,
+        id: videoId,
+        url: 'https://www.youtube.com/watch?v=$videoId',
+      ),
+      title: parsed.title,
+      artist: parsed.artist,
+      duration: Duration(seconds: seconds),
+      // The player response carries a thumbnail list rather than the
+      // extractor's ThumbnailSet; this is the same URL that set would build.
+      artworkUrl: 'https://i.ytimg.com/vi/$videoId/maxresdefault.jpg',
+      // Chapter splitting lives or dies on this field.
+      description: video['shortDescription'] as String?,
+      variant: parsed.variant,
+      uploaderName: author.isEmpty ? null : author,
+      viewCount: int.tryParse(video['viewCount'] as String? ?? ''),
+    );
+  }
 
   /// Stream metadata from the last manifest, keyed `videoId:itag`.
   ///
@@ -187,35 +321,46 @@ class YoutubeSource implements AudioSource {
       'com.google.android.apps.youtube.vr.oculus/1.62.27 '
       '(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 
+  static const String _playerEndpoint =
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+
+  /// The `context.client` block identifying us as the headset app.
+  ///
+  /// Shared by the extractor's client and by [_playerDetails], so metadata and
+  /// streams are always asked for as the same client. Asking as two different
+  /// clients is how the app ended up able to download a video it claimed did
+  /// not exist.
+  static Map<String, Object?> _headsetContext(String? visitorId) => {
+        'clientName': 'ANDROID_VR',
+        'clientVersion': '1.62.27',
+        'deviceMake': 'Oculus',
+        'deviceModel': 'Quest 3',
+        'osName': 'Android',
+        'osVersion': '12L',
+        'androidSdkVersion': 32,
+        'userAgent': _headsetUserAgent,
+        'visitorData': ?visitorId,
+        'hl': 'en',
+        'timeZone': 'UTC',
+        'utcOffsetMinutes': 0,
+      };
+
+  static Map<String, String> _headsetHeaders(String? visitorId) => {
+        'User-Agent': _headsetUserAgent,
+        'X-Goog-Visitor-Id': ?visitorId,
+      };
+
   /// The InnerTube client whose stream URLs still serve whole files.
   Future<yt.YoutubeApiClient> _headsetClient() async {
     final visitorId = await _visitorData();
     return yt.YoutubeApiClient(
       {
-        'context': {
-          'client': {
-            'clientName': 'ANDROID_VR',
-            'clientVersion': '1.62.27',
-            'deviceMake': 'Oculus',
-            'deviceModel': 'Quest 3',
-            'osName': 'Android',
-            'osVersion': '12L',
-            'androidSdkVersion': 32,
-            'userAgent': _headsetUserAgent,
-            'visitorData': ?visitorId,
-            'hl': 'en',
-            'timeZone': 'UTC',
-            'utcOffsetMinutes': 0,
-          },
-        },
+        'context': {'client': _headsetContext(visitorId)},
         'contentCheckOk': true,
         'racyCheckOk': true,
       },
-      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-      headers: {
-        'User-Agent': _headsetUserAgent,
-        'X-Goog-Visitor-Id': ?visitorId,
-      },
+      _playerEndpoint,
+      headers: _headsetHeaders(visitorId),
     );
   }
 
@@ -553,14 +698,22 @@ class YoutubeSource implements AudioSource {
     } on yt.VideoUnavailableException catch (error) {
       throw SourceFailure.unavailable(title: _titleOf(error));
     } on yt.VideoUnplayableException catch (error) {
-      // Covers age gates and regional blocks; the message is the only way to
-      // tell them apart.
+      // Covers bot checks, age gates and regional blocks; the message is the
+      // only way to tell them apart.
       final message = error.toString().toLowerCase();
       if (message.contains('age')) {
         throw SourceFailure.ageRestricted(title: _titleOf(error));
       }
       if (message.contains('country') || message.contains('region')) {
         throw SourceFailure.regionBlocked(title: _titleOf(error));
+      }
+      // "Sign in to confirm you're not a bot" arrives here for a video that is
+      // public and downloadable; calling that one "deleted or made private"
+      // sends the user looking for a replacement that is not needed.
+      if (message.contains('not a bot') ||
+          message.contains('sign in') ||
+          message.contains('login_required')) {
+        throw SourceFailure.signInRequired(title: _titleOf(error));
       }
       throw SourceFailure.unavailable(title: _titleOf(error));
     } on yt.RequestLimitExceededException catch (error, stackTrace) {
@@ -635,11 +788,28 @@ class YoutubeSource implements AudioSource {
         lower.contains('too many requests');
   }
 
+  /// Digs the video id out of an extractor exception, for the message shown to
+  /// the user.
+  ///
+  /// The id is quoted in the message — `Video 'abc12345678' is unavailable` —
+  /// and that is what this looks for. An unanchored `[A-Za-z0-9_-]{11}` does
+  /// not work: the first eleven-character run in that string is
+  /// `VideoUnavai`, the head of the class name the exception prints before its
+  /// message, so every one of these errors reached the user as
+  /// `"VideoUnavai" is no longer available`. Requiring the quotes anchors the
+  /// match to the one place the id actually appears.
+  @visibleForTesting
+  static String titleOf(Object error) => _titleOf(error);
+
   static String _titleOf(Object error) {
-    // The exception messages embed the video id; showing that is better than
-    // showing nothing, but a real title is better still when we have one.
-    final match = RegExp(r'[A-Za-z0-9_-]{11}').firstMatch(error.toString());
-    return match?.group(0) ?? 'this video';
+    final text = error.toString();
+    final quoted = RegExp(r"'([A-Za-z0-9_-]{11})'").firstMatch(text);
+    if (quoted != null) return quoted.group(1)!;
+    // Falls back to a standalone eleven-character run, but only one bounded by
+    // non-identifier characters, so a class name cannot supply it.
+    final bare = RegExp(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])')
+        .firstMatch(text);
+    return bare?.group(1) ?? 'this video';
   }
 
   @override

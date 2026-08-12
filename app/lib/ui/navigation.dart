@@ -36,6 +36,25 @@ final openPlaylistProvider = StateProvider<String?>((ref) => null);
 void showSection(WidgetRef ref, AppSection section) =>
     ref.read(selectedSectionProvider.notifier).state = section;
 
+/// Text handed from the library's search box to *Find music*, waiting to be
+/// looked up.
+///
+/// Searching the library for something that is not in it is how a user
+/// discovers they have not imported it yet, and a pasted link is never in it
+/// by definition. Rather than leave the search box saying "no tracks" over an
+/// input the user knows is correct, submitting it carries the text across.
+/// Cleared by the import screen once it has picked it up, so returning to that
+/// tab later does not re-run an old search.
+final pendingImportQueryProvider = StateProvider<String?>((ref) => null);
+
+/// Sends [text] to *Find music* and shows that section.
+void lookUpInFindMusic(WidgetRef ref, String text) {
+  final trimmed = text.trim();
+  if (trimmed.isEmpty) return;
+  ref.read(pendingImportQueryProvider.notifier).state = trimmed;
+  showSection(ref, AppSection.search);
+}
+
 /// Shows [playlistId] in the content area, leaving the shell around it.
 void openPlaylist(WidgetRef ref, String playlistId) {
   ref.read(openPlaylistProvider.notifier).state = playlistId;

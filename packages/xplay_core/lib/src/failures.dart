@@ -146,6 +146,23 @@ final class SourceFailure extends XPlayFailure {
             'Try searching for another version of the track.',
       );
 
+  /// YouTube answered the anonymous player request with "sign in to confirm
+  /// you're not a bot".
+  ///
+  /// Deliberately its own failure rather than [SourceFailure.unavailable]: the
+  /// video is there and public, and saying it was "deleted or made private"
+  /// sends the user hunting for another upload of something that is fine. The
+  /// wall is applied per video and per session, so the same link often works a
+  /// minute later — which is why this one is retryable.
+  factory SourceFailure.signInRequired({required String title}) =>
+      SourceFailure._(
+        code: 'source.sign_in_required',
+        message: 'YouTube is asking this device to prove it is not a bot '
+            'before it will serve "$title".',
+        hint: 'This usually clears on its own — the download will be retried '
+            'automatically. If it keeps happening, try again in a few minutes.',
+      );
+
   factory SourceFailure.regionBlocked({required String title}) =>
       SourceFailure._(
         code: 'source.region_blocked',
@@ -183,7 +200,8 @@ final class SourceFailure extends XPlayFailure {
       );
 
   @override
-  bool get isRetryable => code == 'source.extractor_broken';
+  bool get isRetryable =>
+      code == 'source.extractor_broken' || code == 'source.sign_in_required';
 }
 
 /// Nothing matched a search or lookup.
