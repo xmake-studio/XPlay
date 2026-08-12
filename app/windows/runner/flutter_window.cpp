@@ -13,6 +13,42 @@ namespace {
 // Channel the app uses to tell the native frame what its theme resolved to.
 constexpr const char kWindowChannel[] = "xplay/window";
 
+// The Flutter view's own window procedure, replaced by the one below.
+WNDPROC g_view_proc = nullptr;
+
+// Declines UI Automation on the Flutter view.
+//
+// WM_GETOBJECT is a UI Automation client asking a window for its accessibility
+// tree, and answering it is what makes the engine build one. The Windows
+// embedder's bridge then crashes:
+//
+//   flutter::AccessibilityBridge::CreateRemoveReparentedNodesUpdate + 0xBA
+//   ACCESS_VIOLATION reading 0x48
+//
+// That is a null dereference in the code that handles semantics nodes being
+// removed or moved to a new parent, which is precisely what a list emptied by
+// a search, a closed dialog, a dismissed full player and a rebuilt theme all
+// do. Twelve crash dumps from two sessions fault on that one instruction, in
+// both the debug and the release engine, each right after the console prints
+// `Failed to update ui::AXTree`.
+//
+// This has to sit on the *view*, not on the top-level window: the engine puts
+// its content in a child HWND with a window procedure of its own, and that is
+// the window a UI Automation client talks to. An earlier attempt at the parent
+// did nothing at all for exactly that reason.
+//
+// The cost is worth stating plainly: XPlay is invisible to screen readers
+// while this is here. It is a workaround for an engine bug rather than a
+// decision about accessibility — delete it and rebuild once the upstream fix
+// lands, and nothing else in the app depends on it.
+LRESULT CALLBACK ViewProcWithoutUia(HWND window, UINT message, WPARAM wparam,
+                                    LPARAM lparam) {
+  if (message == WM_GETOBJECT) {
+    return 0;
+  }
+  return CallWindowProc(g_view_proc, window, message, wparam, lparam);
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -36,7 +72,15 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+
+  HWND view_window = flutter_controller_->view()->GetNativeWindow();
+  // See ViewProcWithoutUia: keeps the engine's accessibility bridge dormant,
+  // because it crashes whenever the semantics tree changes shape.
+  g_view_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtr(
+      view_window, GWLP_WNDPROC,
+      reinterpret_cast<LONG_PTR>(ViewProcWithoutUia)));
+
+  SetChildContent(view_window);
 
   window_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -83,29 +127,6 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  // Keep the engine's accessibility bridge switched off.
-  //
-  // WM_GETOBJECT is how a UI Automation client — Narrator, Voice Access, some
-  // input and overlay tools, and Windows itself in places — asks a window for
-  // its accessibility tree. Answering it is what makes the engine start
-  // building one, and the Windows embedder's bridge then crashes on a null
-  // dereference (`this + 0x48`) whenever the tree changes shape: a list
-  // emptied by a search, a dialog closed, the full player dismissed, a theme
-  // swapped. Ten crash dumps from one session all fault on the identical
-  // instruction inside flutter_windows.dll, in both the debug and the release
-  // engine, each one immediately after
-  // `Failed to update ui::AXTree` appears on the console.
-  //
-  // Declining the message keeps the bridge dormant, which is the difference
-  // between an app that closes itself several times an hour and one that does
-  // not. The cost is real and worth stating plainly: XPlay is invisible to
-  // screen readers while this is here. It is a workaround for an engine bug,
-  // not a decision about accessibility — delete it and rebuild once the
-  // upstream fix lands, and the tests will not notice either way.
-  if (message == WM_GETOBJECT) {
-    return 0;
-  }
-
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
