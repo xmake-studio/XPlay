@@ -160,5 +160,20 @@ abstract final class Schema {
       'DROP INDEX IF EXISTS idx_tracks_source',
       'CREATE INDEX idx_tracks_source ON tracks (source_provider, source_id)',
     ],
+
+    // ---- v3: a user-chosen order for the playlists themselves -----------
+    // Local only: this is how *this* person likes their sidebar arranged, so
+    // it deliberately stays out of the sync payload.
+    [
+      'ALTER TABLE playlists ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0',
+      // Seed with the alphabetical order that was previously implicit, so the
+      // first render after upgrading looks exactly like the last one before.
+      '''
+      UPDATE playlists SET sort_order = (
+        SELECT COUNT(*) FROM playlists AS other
+        WHERE other.name COLLATE NOCASE < playlists.name COLLATE NOCASE
+      )
+      ''',
+    ],
   ];
 }

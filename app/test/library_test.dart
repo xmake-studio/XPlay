@@ -469,6 +469,34 @@ void main() {
       );
     });
 
+    test('playlists start in creation order and can be dragged around',
+        () async {
+      final env = await newTestEnv();
+      for (final name in ['Zephyr', 'Anvil', 'Marigold']) {
+        env.library.createPlaylist(name: name);
+      }
+
+      expect(
+        env.library.playlists().map((p) => p.name),
+        ['Zephyr', 'Anvil', 'Marigold'],
+        reason: 'a new playlist goes to the end, not into alphabetical order',
+      );
+
+      // Marigold to the front.
+      env.library.reorderPlaylists(2, 0);
+      expect(
+        env.library.playlists().map((p) => p.name),
+        ['Marigold', 'Zephyr', 'Anvil'],
+      );
+
+      // And the order survives an unrelated edit to one of them.
+      env.library.renamePlaylist(env.library.playlists().first.id, 'Sunflower');
+      expect(
+        env.library.playlists().map((p) => p.name),
+        ['Sunflower', 'Zephyr', 'Anvil'],
+      );
+    });
+
     test('renaming keeps the membership', () async {
       final env = await newTestEnv();
       final track = env.addTrack(title: 'One');

@@ -15,6 +15,7 @@ import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
 import '../sources/title_parser.dart';
 import '../sources/track_matcher.dart';
+import 'spotify_export.dart';
 
 /// What to do with a long video that has a track list in its description.
 enum ChapterMode {
@@ -185,6 +186,35 @@ class ImportResult {
   }
 }
 
+/// What one whole Spotify export added, part by part.
+@immutable
+class SpotifyImportResult {
+  const SpotifyImportResult({required this.parts});
+
+  /// One entry per playlist imported, plus one for the liked songs.
+  final List<({String name, ImportResult result})> parts;
+
+  int get added => parts.fold(0, (sum, part) => sum + part.result.added);
+
+  int get skipped => parts.fold(0, (sum, part) => sum + part.result.skipped);
+
+  int get queued => parts.fold(0, (sum, part) => sum + part.result.queued);
+
+  int get playlistsCreated =>
+      parts.where((part) => part.result.playlist != null).length;
+
+  String get summary {
+    final bits = <String>[
+      if (added > 0) '$added track${added == 1 ? '' : 's'} added',
+      if (skipped > 0) '$skipped already in library',
+      if (playlistsCreated > 0)
+        '$playlistsCreated playlist${playlistsCreated == 1 ? '' : 's'}',
+      if (queued > 0) '$queued queued for download',
+    ];
+    return bits.isEmpty ? 'Nothing to import' : bits.join(' · ');
+  }
+}
+
 /// Turns a pasted link, a search result or a local file into library entries.
 class ImportService {
   ImportService({
@@ -209,6 +239,13 @@ class ImportService {
   /// Each one is a network round trip, so this trades a second of waiting for
   /// a total that is close instead of theoretical.
   static const int _calibrationSample = 4;
+
+  /// How many tracks an import looks up artwork and lyrics for up front.
+  ///
+  /// Enough to cover the top of any list the user is about to open, and small
+  /// enough that importing a whole Spotify library does not turn into
+  /// thousands of queued catalogue requests.
+  static const int _enrichmentBudget = 60;
 
   // ---------------------------------------------------------------- preview
 
@@ -425,19 +462,32 @@ class ImportService {
     }
 
     final tracks = <Track>[];
+    final created = <Track>[];
     var skipped = 0;
 
+    // The new rows are collected and written in one transaction rather than
+    // saved one at a time. A playlist of a few dozen never made that worth
+    // caring about; an imported Spotify export is four figures of tracks, and
+    // there it is the difference between one commit and a thousand.
+    // Refs created in this pass, so a list that names the same song twice is
+    // still stored once. Saving row by row used to give that for free, since
+    // the second lookup found what the first had just written.
+    final createdByRef = <String, Track>{};
+
     for (final source in incoming) {
-      final existing = _library.trackBySource(source.ref);
+      final key = '${source.ref.provider}:${source.ref.id}';
+      final existing = _library.trackBySource(source.ref) ?? createdByRef[key];
       if (existing != null) {
         skipped++;
         tracks.add(existing);
         continue;
       }
       final track = source.toTrack(id: Ids.uuid());
-      _library.save(track);
+      createdByRef[key] = track;
+      created.add(track);
       tracks.add(track);
     }
+    if (created.isNotEmpty) _library.saveAll(created);
 
     Playlist? playlist;
     // A search used to be excluded here, so the "Create a playlist" switch was
@@ -475,8 +525,17 @@ class ImportService {
     // an import must not wait on a catalogue. `enrichMissing` is the one that
     // consults the settings and skips what is already complete, so calling it
     // unconditionally costs nothing when the feature is off.
+    //
+    // Capped, though. The lookups are two network calls each and they run one
+    // after another, so a thousand-track import would spend hours of catalogue
+    // traffic competing with the very downloads it just queued — and every
+    // track that downloads is enriched on arrival anyway. The cap covers what
+    // the user is about to look at; the rest is filled in as each file lands,
+    // or by "find artwork and lyrics" over a selection.
     unawaited(
-      _downloads.enrichMissing(tracks).catchError((Object error) {
+      _downloads
+          .enrichMissing(tracks.take(_enrichmentBudget))
+          .catchError((Object error) {
         log.debug(_tag, 'import enrichment skipped: $error');
         return 0;
       }),
@@ -493,6 +552,124 @@ class ImportService {
       skipped: skipped,
       queued: queued,
       playlist: playlist,
+    );
+  }
+
+  // --------------------------------------------------------- spotify export
+
+  /// Reads the zip, or the unpacked folder, that Spotify sends when a user
+  /// asks for their account data.
+  ///
+  /// This is the route for an account whose playlists are private, and for
+  /// Liked Songs, which no public API hands out: the export has the lot, and
+  /// needs no credentials and no login.
+  Future<SpotifyExport> readSpotifyExport(String path) =>
+      SpotifyExportReader.read(path);
+
+  /// Imports the chosen parts of [export].
+  ///
+  /// [playlists] is the subset to take, defaulting to all of them. Each one
+  /// becomes a playlist here, named as it was named on Spotify. Liked Songs
+  /// arrive as their own playlist unless [likedSongsAsPlaylist] is off, in
+  /// which case the tracks land in the library and nowhere else.
+  ///
+  /// Nothing is downloaded during the read: an export is a track list, so the
+  /// entries are matched to a real audio source by the download queue, one at
+  /// a time, exactly as a pasted Spotify link is. That is what keeps importing
+  /// a thousand liked songs a matter of seconds.
+  ///
+  /// [onProgress] is called before each part with the part's name and how many
+  /// of [totalParts] have finished, so a long import can show where it is.
+  Future<SpotifyImportResult> importSpotifyExport(
+    SpotifyExport export, {
+    required AudioQuality quality,
+    List<SpotifyExportPlaylist>? playlists,
+    bool includeLikedSongs = true,
+    bool likedSongsAsPlaylist = true,
+    bool startDownloads = true,
+    String likedSongsName = 'Liked Songs',
+    void Function(String name, int done, int total)? onProgress,
+  }) async {
+    final chosen = playlists ?? export.playlists;
+    final liked = includeLikedSongs
+        ? export.likedSongs
+        : const <SpotifyExportTrack>[];
+
+    final parts = <({String name, ImportResult result})>[];
+    final total = chosen.length + (liked.isEmpty ? 0 : 1);
+    var done = 0;
+
+    for (final playlist in chosen) {
+      onProgress?.call(playlist.name, done, total);
+      if (playlist.tracks.isNotEmpty) {
+        parts.add((
+          name: playlist.name,
+          result: await commit(
+            _previewOf(
+              playlist.name,
+              playlist.tracks,
+              description: playlist.description,
+            ),
+            quality: quality,
+            createPlaylist: true,
+            startDownloads: startDownloads,
+            playlistName: playlist.name,
+          ),
+        ));
+      }
+      done++;
+      // An export is read and committed synchronously against SQLite, and a
+      // few thousand rows in one go would hold the frame for long enough to
+      // freeze the progress bar that is meant to be reporting them.
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    if (liked.isNotEmpty) {
+      onProgress?.call(likedSongsName, done, total);
+      parts.add((
+        name: likedSongsName,
+        result: await commit(
+          _previewOf(likedSongsName, liked),
+          quality: quality,
+          createPlaylist: likedSongsAsPlaylist,
+          startDownloads: startDownloads,
+          playlistName: likedSongsName,
+        ),
+      ));
+      done++;
+    }
+
+    onProgress?.call('', done, total);
+
+    final result = SpotifyImportResult(parts: parts);
+    log.info(_tag, 'spotify export: ${result.summary}');
+    return result;
+  }
+
+  /// Builds the preview one part of an export commits through.
+  ///
+  /// Duplicates are dropped here rather than left to [commit]. Commit already
+  /// refuses to store the same source twice, but it adds the existing track to
+  /// the playlist again each time it sees it — which for a playlist that lists
+  /// a song twice means a playlist with the same row in it twice.
+  ImportPreview _previewOf(
+    String title,
+    List<SpotifyExportTrack> entries, {
+    String? description,
+  }) {
+    final seen = <String>{};
+    final tracks = <SourceTrack>[
+      for (final entry in entries)
+        if (seen.add(entry.dedupeKey)) entry.toSourceTrack(),
+    ];
+
+    return ImportPreview(
+      title: title,
+      kind: LinkKind.spotifyPlaylist,
+      origin: PlaylistOrigin.spotify,
+      author: description,
+      tracks: tracks,
+      alreadyInLibrary: _countExisting(tracks),
     );
   }
 

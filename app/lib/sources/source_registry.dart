@@ -3,6 +3,7 @@ import 'package:xplay_core/xplay_core.dart';
 import '../data/settings/app_settings.dart';
 import 'deezer_source.dart';
 import 'lrclib_source.dart';
+import 'soundcloud_source.dart';
 import 'spotify_source.dart';
 import 'track_source.dart';
 import 'youtube_source.dart';
@@ -35,6 +36,7 @@ class SourceRegistry {
   SourceRegistry({required AppSettings settings})
       : this.of(
           audio: YoutubeSource(),
+          fallbacks: [SoundcloudSource()],
           spotify: SpotifySource(
             clientId: settings.spotifyClientId,
             clientSecret: settings.spotifyClientSecret,
@@ -53,10 +55,19 @@ class SourceRegistry {
     required this.spotify,
     required this.lyrics,
     required this.metadata,
+    this.fallbacks = const [],
   });
 
   /// The provider that serves audio, and can also read its own playlists.
   final AudioSource audio;
+
+  /// Where to look when [audio] cannot or will not answer.
+  ///
+  /// YouTube throttles hard — a large import is thousands of searches, and it
+  /// starts refusing long before the queue drains — and it has no copy at all
+  /// of a good deal of what people import. A second source turns both of those
+  /// from a failed track into a slower one.
+  final List<TrackSource> fallbacks;
 
   /// Track lists only. Spotify never serves audio, by design.
   final CollectionSource spotify;
@@ -68,6 +79,19 @@ class SourceRegistry {
   ///
   /// Spotify deliberately is not here: it provides track lists, never audio.
   TrackSource get audioSource => audio;
+
+  /// Every source that can serve audio, best first.
+  List<TrackSource> get audioSources => [audio, ...fallbacks];
+
+  /// The audio source registered under [provider], or null when the ref came
+  /// from somewhere that does not serve audio — a Spotify id, or a track that
+  /// still needs matching.
+  TrackSource? audioSourceFor(String provider) {
+    for (final source in audioSources) {
+      if (source.key == provider) return source;
+    }
+    return null;
+  }
 
   List<CollectionSource> get collectionSources => [audio, spotify];
 
@@ -132,6 +156,9 @@ class SourceRegistry {
 
   void close() {
     audio.close();
+    for (final source in fallbacks) {
+      source.close();
+    }
     spotify.close();
     lyrics.close();
     metadata.close();

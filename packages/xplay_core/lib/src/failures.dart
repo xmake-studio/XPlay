@@ -398,6 +398,25 @@ final class ImportFailure extends XPlayFailure {
         hint: 'Supported: mp3, m4a, aac, opus, ogg, flac, wav.',
       );
 
+  /// [what] is the file or folder the user pointed at.
+  factory ImportFailure.notAnExport({required String what}) => ImportFailure._(
+        code: 'import.not_an_export',
+        message: 'No Spotify data was found in "${_truncate(what, 60)}".',
+        hint: 'Pick the zip Spotify emailed you, or the folder you unpacked '
+            'it into. XPlay reads Playlist*.json and YourLibrary.json from '
+            'inside it.',
+      );
+
+  /// A zip that could not be opened at all, as opposed to one with nothing of
+  /// interest inside it.
+  factory ImportFailure.unreadableArchive({required String what}) =>
+      ImportFailure._(
+        code: 'import.unreadable_archive',
+        message: '"${_truncate(what, 60)}" could not be opened.',
+        hint: 'The file may be damaged or only partly downloaded. Download it '
+            'from Spotify again, or unpack it and pick the folder instead.',
+      );
+
   factory ImportFailure.credentialsMissing({required String service}) =>
       ImportFailure._(
         code: 'import.credentials_missing',

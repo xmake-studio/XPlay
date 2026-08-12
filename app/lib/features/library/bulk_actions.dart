@@ -71,11 +71,19 @@ abstract final class BulkActions {
     final downloads = ref.read(downloadManagerProvider);
     final quality = ref.read(settingsProvider).downloadQuality;
 
+    // Only what actually has a file needs clearing, and the queuing happens in
+    // one batch at the end. Selecting a whole imported library and pressing
+    // this is a realistic thing to do — that is how you start the downloads
+    // for an import you took track lists only — and per-track queuing meant a
+    // write, a notification and a full rebuild of the queue view apiece.
+    final requeued = <Track>[];
     for (final track in tracks) {
-      await library.removeDownload(track.id);
+      if (track.isDownloaded) await library.removeDownload(track.id);
       final refreshed = library.track(track.id);
-      if (refreshed != null) downloads.enqueue(refreshed, quality: quality);
+      if (refreshed != null) requeued.add(refreshed);
     }
+    downloads.enqueueAll(requeued, quality: quality);
+
     if (!context.mounted) return;
     invalidateLibraryFrom(ref);
     _say(context, 'Queued ${Fmt.count(tracks.length, 'track')} again');

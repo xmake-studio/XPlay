@@ -151,6 +151,14 @@ class DownloadQueueSummary {
 
   int get remaining => pending + active;
 
+  /// Every job the summary counted.
+  ///
+  /// The downloads screen is handed only the head of a long queue, and this is
+  /// what tells it how much it is not showing. Cancelled rows are outside the
+  /// counts above and so outside this too, which is why the screen treats a
+  /// difference of zero or less as "you can see all of it".
+  int get total => pending + active + failed + completed;
+
   bool get isIdle => remaining == 0;
 
   double? get progress =>

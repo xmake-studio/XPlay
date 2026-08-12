@@ -267,4 +267,32 @@ Tracklist:
       );
     });
   });
+
+  group('importing a Spotify export', () {
+    setUpTestEnv();
+
+    testWidgets('the export dialog explains where the zip comes from',
+        (tester) async {
+      await pumpApp(tester, testEnv);
+      await goToSection(tester, AppSection.search);
+
+      await tester.tap(find.text('Spotify export'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Import from a Spotify export'), findsOneWidget);
+      expect(find.textContaining('Download your data'), findsOneWidget);
+      expect(find.text('Choose the zip'), findsOneWidget);
+      expect(find.text('Choose a folder'), findsOneWidget);
+
+      // Nothing has been read yet, so there is nothing to import.
+      final import = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Import'),
+      );
+      expect(import.onPressed, isNull);
+
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Import from a Spotify export'), findsNothing);
+    });
+  });
 }

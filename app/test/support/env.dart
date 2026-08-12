@@ -48,6 +48,7 @@ class TestEnv {
     required this.lyrics,
     required this.metadata,
     required this.spotify,
+    required this.fallback,
     required this.downloader,
     required this.downloads,
     required this.artwork,
@@ -67,6 +68,10 @@ class TestEnv {
   final FakeLyricsSource lyrics;
   final FakeMetadataSource metadata;
   final FakeCollectionSource spotify;
+
+  /// The second audio source, standing in for SoundCloud.
+  final FakeAudioSource fallback;
+
   final FileDownloader downloader;
   final DownloadManager downloads;
 
@@ -139,6 +144,10 @@ class TestEnv {
     FileDownloader? downloader,
     Duration retryDelay = const Duration(milliseconds: 5),
     Duration requeueDelay = const Duration(milliseconds: 5),
+    List<Duration> cooldownSteps = const [
+      Duration(milliseconds: 10),
+      Duration(milliseconds: 20),
+    ],
     AudioSource? liveAudio,
   }) async {
     // Tests are noisy enough without every DAO write printing a line.
@@ -177,10 +186,14 @@ class TestEnv {
     final lyrics = FakeLyricsSource();
     final metadata = FakeMetadataSource();
     final spotify = FakeCollectionSource();
+    // Registered but empty unless a test fills it in, so the fallback path is
+    // exercised only where a test means to.
+    final fallback = FakeAudioSource(key: 'soundcloud');
     final sources = SourceRegistry.of(
       // The live suite swaps in the real provider here; everything else in the
       // stack stays exactly as the offline tests build it.
       audio: liveAudio ?? audio,
+      fallbacks: [fallback],
       spotify: spotify,
       lyrics: lyrics,
       metadata: metadata,
@@ -196,6 +209,9 @@ class TestEnv {
       downloader: transfer,
       retryDelay: (attempts) => retryDelay * attempts,
       requeueDelay: requeueDelay,
+      // The real ladder starts at half a minute, which is right in the app and
+      // unusable in a test.
+      cooldownSteps: cooldownSteps,
       artworkClient: artwork.client,
     );
 
@@ -214,6 +230,7 @@ class TestEnv {
       lyrics: lyrics,
       metadata: metadata,
       spotify: spotify,
+      fallback: fallback,
       downloader: transfer,
       downloads: downloads,
       artwork: artwork,
@@ -296,8 +313,9 @@ class TestEnv {
     int sizeBytes = 1024,
     String container = 'webm',
     AudioCodec codec = AudioCodec.opus,
+    FakeAudioSource? from,
   }) {
-    audio.streams[baseId] = [
+    (from ?? audio).streams[baseId] = [
       StreamCandidate(
         url: 'https://example.invalid/$baseId',
         codec: codec,
@@ -432,6 +450,10 @@ Future<TestEnv> newTestEnv({
   FileDownloader? downloader,
   Duration retryDelay = const Duration(milliseconds: 5),
   Duration requeueDelay = const Duration(milliseconds: 5),
+  List<Duration> cooldownSteps = const [
+    Duration(milliseconds: 10),
+    Duration(milliseconds: 20),
+  ],
   AudioSource? liveAudio,
 }) async {
   final env = await TestEnv.create(
@@ -442,6 +464,7 @@ Future<TestEnv> newTestEnv({
     downloader: downloader,
     retryDelay: retryDelay,
     requeueDelay: requeueDelay,
+    cooldownSteps: cooldownSteps,
     liveAudio: liveAudio,
   );
   addTearDown(env.dispose);

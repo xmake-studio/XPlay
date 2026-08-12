@@ -13,14 +13,33 @@ import 'track_source.dart';
 /// mix — so the scoring is deliberately strict and refuses rather than
 /// guessing.
 class TrackMatcher {
-  TrackMatcher(this._source);
+  TrackMatcher(TrackSource source) : _sources = [source];
 
-  final TrackSource _source;
+  /// Searches [sources] in order, stopping at the first confident match.
+  ///
+  /// Order is preference: the first source is the one whose copy we would
+  /// rather have, and a later one is consulted when the earlier gave nothing
+  /// good enough — or refused to answer at all, which is the ordinary state of
+  /// affairs partway through a large import.
+  TrackMatcher.across(List<TrackSource> sources) : _sources = sources;
+
+  final List<TrackSource> _sources;
 
   static const String _tag = 'matcher';
 
   /// Minimum score to accept a match.
   static const int _acceptThreshold = 60;
+
+  /// The score at which searching stops, because nothing better is coming.
+  ///
+  /// A track whose length is known can reach 115 — exact title, exact artist,
+  /// a length that agrees and the right variant — so 90 means "as good as it
+  /// needs to be" and the remaining queries are wasted round trips. A track
+  /// from a Spotify export has no length at all, and 85 is the *most* any
+  /// candidate can score; held to 90 it could never stop early, and every one
+  /// of a thousand imported songs paid for three searches instead of one.
+  static int _confidentScore(Track track) =>
+      track.duration > Duration.zero ? 90 : 85;
 
   /// Finds audio for [track].
   ///
@@ -40,28 +59,54 @@ class TrackMatcher {
     bool approximateDuration = false,
   }) async {
     final queries = _queriesFor(track);
+    final confident = _confidentScore(track);
 
     SourceTrack? best;
     var bestScore = 0;
 
-    for (final query in queries) {
-      final results = await _source.search(query, limit: 8);
-      for (final candidate in results) {
-        final score = scoreCandidate(
-          candidate,
-          title: track.title,
-          artist: track.artist,
-          duration: track.duration,
-          wantedVariant: track.variant,
-          approximateDuration: approximateDuration,
-        );
-        if (score > bestScore) {
-          bestScore = score;
-          best = candidate;
+    // Kept so a track that no source could offer reports the reason the first
+    // one gave, rather than a bare "not found" when the truth is "YouTube is
+    // refusing us and SoundCloud has never heard of this song".
+    XPlayFailure? refusal;
+
+    for (final source in _sources) {
+      for (final query in queries) {
+        final List<SourceTrack> results;
+        try {
+          results = await source.search(query, limit: 8);
+        } on XPlayFailure catch (failure) {
+          // A source that will not answer is a reason to ask the next one, not
+          // a reason to give up on the track.
+          refusal ??= failure;
+          log.info(
+            _tag,
+            '${source.displayName} could not answer (${failure.code}), '
+            'trying the next source',
+          );
+          break;
         }
+
+        for (final candidate in results) {
+          final score = scoreCandidate(
+            candidate,
+            title: track.title,
+            artist: track.artist,
+            duration: track.duration,
+            wantedVariant: track.variant,
+            approximateDuration: approximateDuration,
+          );
+          if (score > bestScore) {
+            bestScore = score;
+            best = candidate;
+          }
+        }
+        // A confident hit on the first query means no need to try the others.
+        if (bestScore >= confident) break;
       }
-      // A confident hit on the first query means no need to try the others.
-      if (bestScore >= 90) break;
+      // Only fall through to the next source when this one had nothing worth
+      // taking. A good enough match here beats a better one somewhere else:
+      // the order is the preference.
+      if (bestScore >= _acceptThreshold) break;
     }
 
     if (best == null || bestScore < _acceptThreshold) {
@@ -69,6 +114,11 @@ class TrackMatcher {
         _tag,
         'no confident match for ${track.searchKey} (best score $bestScore)',
       );
+      // Every source refused and none of them searched: that is a rate limit
+      // or an outage, and reporting it as "this song does not exist" both
+      // misleads the user and burns the track's retries on a problem that has
+      // nothing to do with it.
+      if (bestScore == 0 && refusal != null) throw refusal;
       throw NotFoundFailure(
         what: '"${track.artist} - ${track.title}"',
         hint: 'XPlay could not confidently find this track to download. '
@@ -132,6 +182,17 @@ class TrackMatcher {
     }
 
     // --- duration ------------------------------------------------------
+    // Nothing to compare against, which is every track imported from a
+    // Spotify export. Length still says one useful thing on its own: a
+    // quarter-hour upload of a three-minute song is an extended edit, a loop
+    // or a whole set, and a library full of those is what "no duration to
+    // check" quietly produces. Measured on a real import, this is the one
+    // wrong match that got through.
+    if (duration == Duration.zero &&
+        candidate.duration > const Duration(minutes: 12)) {
+      score -= 60;
+    }
+
     if (duration > Duration.zero && candidate.duration > Duration.zero) {
       final delta =
           (candidate.duration.inSeconds - duration.inSeconds).abs();

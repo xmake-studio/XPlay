@@ -47,6 +47,10 @@ class FakeAudioSource implements AudioSource {
   /// Search results returned for any query, in order.
   List<SourceTrack> searchResults = const [];
 
+  /// Thrown from [search] instead of answering, for the source that is
+  /// refusing to talk to us.
+  XPlayFailure? searchFailure;
+
   /// Details returned by [details], keyed by base id.
   final Map<String, SourceTrack> detailsById = {};
 
@@ -68,6 +72,8 @@ class FakeAudioSource implements AudioSource {
   @override
   Future<List<SourceTrack>> search(String query, {int limit = 20}) async {
     searchCalls.add(query);
+    final failure = searchFailure;
+    if (failure != null) throw failure;
     return searchResults.take(limit).toList();
   }
 

@@ -302,11 +302,40 @@ Then in the app: *Settings → Sync*, enter the address, username and password.
 | A Spotify playlist / album / track| Reads the track list, then finds each song to download|
 | Anything else                     | Searches, and you pick                                |
 
+Or pick *Spotify export* to take playlists and Liked Songs straight out of the
+data zip Spotify sends you — no credentials needed. See below.
+
 Everything is ticked when the preview appears, and you can untick whatever you
 do not want before importing — for a playlist, a compilation or a search alike.
 
 Local files go through *Add files*, where the title and artist are guessed from
 the filename and you can correct them before importing.
+
+### Your whole Spotify account
+
+*Spotify export* takes the zip Spotify emails when you ask for your data under
+*Privacy Settings → Download your data*, or the folder you unpacked it into.
+That file has what no link and no API key can reach: every playlist you own,
+private ones included, and your Liked Songs.
+
+The dialog lists what it found — each playlist with its track count, and Liked
+Songs — everything ticked, so taking a subset is a matter of unticking. Liked
+Songs become a playlist of their own unless you would rather they just landed
+in the library. Downloading can be left off, which imports the track lists
+alone and leaves the audio for later.
+
+Podcast episodes and rows Spotify has emptied out are skipped and counted, a
+song listed twice is imported once, and a song in three playlists is stored
+once and shared between them. Like a pasted Spotify link, the export carries no
+audio: each song is matched to a source that has some, at download time.
+
+An export is thousands of tracks, so the queue is built for that size: rows are
+written in one transaction and announced once rather than per track, the
+downloads screen is handed the head of the queue instead of all of it, progress
+updates are coalesced so the cost of drawing does not scale with the number of
+transfers, and pause, resume and *Retry all* are single statements. A track
+with no length — which is every track in an export — costs one search to match
+rather than three, and takes its real length from the recording it matched.
 
 ### One long video with a track list
 
@@ -324,6 +353,35 @@ of mixes are beat-matched or cross-faded so there is no clean cut to make at
 all. Both are barely noticeable played in order and ruinous on shuffle, where
 every track starts with the tail of whatever preceded it in the mix. This costs
 a bigger download and gets you separate, whole recordings.
+
+### When YouTube starts refusing
+
+A large import is thousands of searches in an afternoon, and Google notices.
+Two things happen when it does.
+
+The whole queue backs off **together** — 30 seconds, then 2, 5 and 15 minutes
+while refusals keep coming — instead of each job retrying on its own schedule
+and every refused request extending the block. While it recovers, one track
+downloads at a time, and full speed comes back on its own after a run of clean
+downloads. Being refused never counts against the track: it goes back in the
+queue with its attempts intact, so a bad hour cannot leave hundreds of songs
+marked permanently failed. The downloads screen says what is happening and
+counts the wait down, with a *Try now* if you would rather not wait.
+
+The second thing is **SoundCloud**, tried when YouTube will not answer or has
+nothing convincing. Its catalogue covers what YouTube handles worst — remixes,
+slowed and sped-up edits, phonk, anything that lives on one upload rather than
+a label's channel — and it tolerates a bulk import far better. Measured against
+a real imported library it finds and downloads about seven tracks in ten; what
+it cannot serve is mostly label-distributed releases, which are encrypted there
+and are exactly the ones YouTube does have. Whichever source matched a track is
+the one that resolves and serves its bytes. No credentials are needed; the
+public client id is read out of SoundCloud's own web player,
+which is also the part most likely to break when they redeploy:
+
+```bash
+flutter test test/manual/soundcloud_live_test.dart --run-skipped
+```
 
 Spotify needs your own app credentials from
 [developer.spotify.com](https://developer.spotify.com) — free, and set in

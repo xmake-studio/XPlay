@@ -9,6 +9,7 @@ import '../../providers.dart';
 import '../../sources/source_models.dart';
 import '../../ui/navigation.dart';
 import 'local_file_import.dart';
+import 'spotify_export_import.dart';
 
 /// State of the import screen.
 sealed class _ImportState {
@@ -217,6 +218,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     onPressed: () => showLocalFileImport(context, ref),
                     icon: const Icon(Icons.folder_open, size: 17),
                     label: const Text('Add files'),
+                  ),
+                  const SizedBox(width: XSpace.sm),
+                  OutlinedButton.icon(
+                    onPressed: () => showSpotifyExportImport(context, ref),
+                    icon: const Icon(Icons.folder_zip_outlined, size: 17),
+                    label: const Text('Spotify export'),
                   ),
                 ],
               ),

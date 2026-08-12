@@ -33,8 +33,10 @@ class DownloadManager extends ChangeNotifier {
     FileDownloader? downloader,
     Duration Function(int attempts)? retryDelay,
     Duration requeueDelay = const Duration(seconds: 2),
+    List<Duration> cooldownSteps = _cooldownLadder,
     http.Client? artworkClient,
   })  : _dao = dao,
+        _cooldownSteps = cooldownSteps,
         _library = library,
         _sources = sources,
         _settings = settings,
@@ -123,7 +125,22 @@ class DownloadManager extends ChangeNotifier {
 
   int get activeCount => _running.length;
 
-  List<DownloadJob> get jobs => _dao.all();
+  /// How many queue rows the downloads screen is handed at once.
+  ///
+  /// A queue built from an imported Spotify export runs to four figures, and
+  /// the list is re-read on every notification — several a second while
+  /// transfers report progress. Building a window's worth costs nothing;
+  /// building all of it, repeatedly, is what made a large import feel like a
+  /// stall. What the cap drops is the tail of a queue ordered active-first, so
+  /// nothing the user is watching is ever outside it, and [summary] still
+  /// counts every row.
+  static const int queueViewLimit = 150;
+
+  /// The head of the queue, at most [queueViewLimit] rows.
+  List<DownloadJob> get jobs => _dao.all(limit: queueViewLimit);
+
+  /// Every row, however many there are. For bulk operations, not for drawing.
+  List<DownloadJob> get allJobs => _dao.all();
 
   DownloadQueueSummary get summary => _dao.summary();
 
@@ -156,12 +173,49 @@ class DownloadManager extends ChangeNotifier {
   }
 
   /// Queues many tracks at once, as a playlist import does.
+  ///
+  /// Deliberately not a loop over [enqueue]. An imported Spotify export is
+  /// four figures of tracks in one go, and per-track that was one SELECT, one
+  /// INSERT in its own transaction, one listener notification and one pump
+  /// each — thousands of disk flushes and thousands of full rebuilds of a
+  /// screen showing the very list being written. Here it is two queries, one
+  /// transaction, one notification and one pump however many tracks arrive.
   void enqueueAll(Iterable<Track> tracks, {AudioQuality? quality}) {
-    var queued = 0;
-    for (final track in tracks) {
-      if (enqueue(track, quality: quality) != null) queued++;
+    final wanted = [
+      for (final track in tracks)
+        if (!track.isDownloaded) track,
+    ];
+    if (wanted.isEmpty) return;
+
+    final existing = _dao.byTracks(wanted.map((track) => track.id));
+
+    // A finished or cancelled job for the same track is stale and makes way
+    // for the new one; an unfinished one is already doing this work.
+    final stale = <String>[];
+    final fresh = <DownloadJob>[];
+    final now = DateTime.now().toUtc();
+    final chosenQuality = quality ?? _settings.value.downloadQuality;
+
+    for (final track in wanted) {
+      final job = existing[track.id];
+      if (job != null && !job.state.isTerminal) continue;
+      if (job != null) stale.add(job.id);
+      fresh.add(
+        DownloadJob(
+          id: Ids.uuid(),
+          trackId: track.id,
+          quality: chosenQuality,
+          state: DownloadState.queued,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
     }
-    log.info(_tag, 'queued $queued track(s)');
+
+    if (stale.isNotEmpty) _dao.removeAll(stale);
+    if (fresh.isNotEmpty) _dao.enqueueAll(fresh);
+
+    log.info(_tag, 'queued ${fresh.length} track(s)');
     notifyListeners();
     unawaited(pump());
   }
@@ -228,9 +282,16 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void retryAllFailed() {
-    for (final job in _dao.all()) {
-      if (job.state == DownloadState.failed) retry(job.id);
-    }
+    _failedSources.clear();
+    _deferred.clear();
+    final count = _dao.requeue(
+      const [DownloadState.failed],
+      clearFailure: true,
+    );
+    if (count == 0) return;
+    log.info(_tag, 'retrying $count failed download(s)');
+    notifyListeners();
+    unawaited(pump());
   }
 
   void pause() {
@@ -253,13 +314,144 @@ class DownloadManager extends ChangeNotifier {
     _paused = false;
     _failedSources.clear();
     _deferred.clear();
-    // Anything the pause stopped goes back in the queue.
-    for (final job in _dao.all()) {
-      if (job.state == DownloadState.paused ||
-          job.state == DownloadState.cancelled) {
-        _dao.update(job.copyWith(state: DownloadState.queued, bytesDone: 0));
-      }
+    // Pressing play on a paused queue is also "try now" for a wait it is
+    // sitting out. The throttle survives, so it starts again gently.
+    _cooldownUntil = null;
+    _cooldownTimer?.cancel();
+    _cooldownTimer = null;
+    // Anything the pause stopped goes back in the queue, in one statement
+    // rather than one per row: a paused import can be thousands of them.
+    _dao.requeue(const [DownloadState.paused, DownloadState.cancelled]);
+    notifyListeners();
+    unawaited(pump());
+  }
+
+  // ------------------------------------------------------------ rate limits
+
+  // YouTube does not answer a thousand requests in an afternoon without
+  // noticing. When it starts refusing, the worst thing a queue can do is keep
+  // three transfers going and retry each one on its own schedule: every
+  // refused request extends the block, and per-job backoff means the other two
+  // slots go on knocking throughout. So the whole queue backs off together.
+  //
+  // The wait escalates while refusals keep coming and decays once they stop,
+  // which is what turns "limited hard for an hour" into a queue that slows
+  // down, keeps going, and speeds back up on its own.
+
+  /// How long the whole queue waits after the Nth consecutive refusal.
+  ///
+  /// Injectable, so a test can exercise the back-off without sitting out a
+  /// real one.
+  static const List<Duration> _cooldownLadder = [
+    Duration(seconds: 30),
+    Duration(minutes: 2),
+    Duration(minutes: 5),
+    Duration(minutes: 15),
+  ];
+
+  final List<Duration> _cooldownSteps;
+
+  /// Transfers allowed at once while recovering from a refusal.
+  ///
+  /// One. Three parallel requests are what got us noticed, and a queue that
+  /// creeps is worth incomparably more than one that stops.
+  static const int _throttledConcurrency = 1;
+
+  /// Clean completions needed before the throttle eases by one step.
+  static const int _recoverySuccesses = 6;
+
+  DateTime? _cooldownUntil;
+  Timer? _cooldownTimer;
+  int _strikes = 0;
+  int _successStreak = 0;
+
+  bool get _inCooldown {
+    final until = _cooldownUntil;
+    if (until == null) return false;
+    if (DateTime.now().isBefore(until)) return true;
+    _cooldownUntil = null;
+    return false;
+  }
+
+  /// True while the queue is waiting out a provider's refusal.
+  bool get isRateLimited => _inCooldown;
+
+  /// How long until the queue starts again, or null when it is not waiting.
+  Duration? get cooldownRemaining {
+    final until = _cooldownUntil;
+    if (until == null) return null;
+    final left = until.difference(DateTime.now());
+    return left.isNegative ? null : left;
+  }
+
+  /// Whether the queue is running below the configured concurrency because a
+  /// provider has been refusing requests.
+  bool get isThrottled => _strikes > 0;
+
+  int get _concurrencyLimit => _strikes > 0
+      ? _throttledConcurrency
+      : _settings.value.maxConcurrentDownloads;
+
+  /// Ends the wait now, because the user asked.
+  ///
+  /// The throttle itself stays: the block was real, and going straight back to
+  /// three parallel transfers is how it is earned again. This only says "try
+  /// sooner than you were going to".
+  void resumeNow() {
+    _cooldownUntil = null;
+    _cooldownTimer?.cancel();
+    _cooldownTimer = null;
+    notifyListeners();
+    unawaited(pump());
+  }
+
+  /// Stops the whole queue for a while after [failure].
+  void _enterCooldown(XPlayFailure failure) {
+    _successStreak = 0;
+    final step = _strikes.clamp(0, _cooldownSteps.length - 1);
+    final wait = _cooldownSteps[step];
+    _strikes++;
+
+    final until = DateTime.now().add(wait);
+    // A refusal that lands while an earlier, longer wait is still running must
+    // not shorten it.
+    if (_cooldownUntil != null && _cooldownUntil!.isAfter(until)) return;
+
+    _cooldownUntil = until;
+    _cooldownTimer?.cancel();
+    _cooldownTimer = Timer(wait, () {
+      _cooldownTimer = null;
+      notifyListeners();
+      unawaited(pump());
+    });
+
+    log.warn(
+      _tag,
+      '${failure.message} holding the queue for ${wait.inSeconds}s '
+      '(strike $_strikes)',
+    );
+
+    // Stop what is in flight as well. Those requests are going to be refused
+    // too, and each one refused makes the block longer.
+    for (final jobId in _running.keys.toList()) {
+      _running[jobId]?.cancel();
     }
+    notifyListeners();
+  }
+
+  /// Notes that a transfer finished cleanly, easing the throttle over time.
+  void _noteSuccess() {
+    if (_strikes == 0) return;
+    _successStreak++;
+    if (_successStreak < _recoverySuccesses) return;
+    _successStreak = 0;
+    _strikes--;
+    log.info(
+      _tag,
+      _strikes == 0
+          ? 'rate limit cleared, back to full speed'
+          : 'rate limit easing (strike $_strikes)',
+    );
     notifyListeners();
     unawaited(pump());
   }
@@ -272,11 +464,18 @@ class DownloadManager extends ChangeNotifier {
   /// loops until there is nothing left to start.
   Future<void> pump() async {
     if (_pumping || _paused) return;
+    if (_inCooldown) return;
     _pumping = true;
     try {
-      while (!_paused) {
-        final free = _settings.value.maxConcurrentDownloads - _running.length;
+      while (!_paused && !_inCooldown) {
+        final free = _concurrencyLimit - _running.length;
         if (free <= 0) break;
+
+        // Deferrals that have come due are no longer skipped, so they must not
+        // go on inflating the read below. Left to be dropped as they were met,
+        // a queue that had failed its way through a few hundred tracks asked
+        // for hundreds of rows on every pump.
+        _pruneDeferrals();
 
         // Ask for extra rows: the ones at the front may be waiting out a retry
         // backoff, and skipping those must not hide the ones behind them.
@@ -418,7 +617,23 @@ class DownloadManager extends ChangeNotifier {
     if (failure is CancelledFailure) return;
     final attempts = job.attempts + 1;
     if (failure.isRetryable && attempts < DownloadJob.maxAttempts) return;
+    _rememberFailedSource(sourceKey, failure);
+  }
+
+  /// How many dead recordings to remember.
+  ///
+  /// The point of the map is siblings cut from one video, which come in
+  /// dozens. An imported export is the other extreme: every entry is its own
+  /// recording, so every failure adds a key nothing will ever look up. Bounded
+  /// so a long unlucky import cannot grow it without end; the oldest entries
+  /// go first, and they are the least likely to still have siblings queued.
+  static const int _failedSourceMemory = 512;
+
+  void _rememberFailedSource(String sourceKey, XPlayFailure failure) {
     _failedSources[sourceKey] = failure;
+    while (_failedSources.length > _failedSourceMemory) {
+      _failedSources.remove(_failedSources.keys.first);
+    }
   }
 
   /// Puts [job] back in the queue, startable only once [delay] has passed.
@@ -432,6 +647,13 @@ class DownloadManager extends ChangeNotifier {
   void _defer(String jobId, Duration delay) {
     _deferred[jobId] = DateTime.now().add(delay);
     Timer(delay, () => unawaited(pump()));
+  }
+
+  /// Forgets deferrals whose time has come.
+  void _pruneDeferrals() {
+    if (_deferred.isEmpty) return;
+    final now = DateTime.now();
+    _deferred.removeWhere((_, until) => !now.isBefore(until));
   }
 
   /// Whether [job] is still waiting out a deferral. Expired entries are
@@ -502,9 +724,10 @@ class DownloadManager extends ChangeNotifier {
     // Spotify and similar provide a track list but never audio. Those entries
     // are matched to a downloadable source here, at download time rather than
     // at import time, so pasting a 200-track playlist stays instant.
-    if (source.provider != _sources.audioSource.key) {
+    if (_sources.audioSourceFor(source.provider) == null) {
       token.throwIfCancelled();
-      final match = await TrackMatcher(_sources.audioSource).findAudioFor(
+      final match =
+          await TrackMatcher.across(_sources.audioSources).findAudioFor(
         track,
         // A track read out of a compilation's description knows its length
         // only as the gap between two hand-typed timecodes.
@@ -514,13 +737,28 @@ class DownloadManager extends ChangeNotifier {
       track = track.copyWith(
         source: match.ref,
         artworkUrl: track.artworkUrl ?? match.artworkUrl,
+        // A Spotify export carries no length, so until now the whole of an
+        // imported library sat at 0:00 — in the rows, in the playlist totals
+        // and in the download estimate. The matched recording is where that
+        // number finally comes from. Only ever filled in, never overwritten:
+        // a length that was already known is the better one, and it is what
+        // the matcher just checked the candidate against.
+        duration: track.duration > Duration.zero
+            ? track.duration
+            : match.duration,
       );
       _library.save(track);
     }
 
     // ---- resolve ---------------------------------------------------------
     token.throwIfCancelled();
-    final candidates = await _sources.audioSource.resolveStreams(source);
+    // Through the provider the ref names, not through the preferred one: a
+    // track matched to SoundCloud because YouTube was refusing has to be
+    // resolved and fetched by SoundCloud, and asking YouTube for a SoundCloud
+    // id gets an unhelpful nothing.
+    final provider = _sources.audioSourceFor(source.provider) ??
+        (throw SourceFailure.noAudioStream(title: track.title));
+    final candidates = await provider.resolveStreams(source);
     final chosen = StreamCandidate.pickBest(candidates, job.quality);
     if (chosen == null) {
       throw SourceFailure.noAudioStream(title: track.title);
@@ -544,14 +782,19 @@ class DownloadManager extends ChangeNotifier {
       // The source streams its own bytes: it knows how to chunk a throttled
       // stream and how to recover when the resolved URL has expired, which a
       // plain GET of chosen.url does not.
-      bytes: _sources.audioSource.download(source, chosen),
+      bytes: provider.download(source, chosen),
       partialPath: partialPath,
-      expectedBytes: chosen.sizeBytes,
+      // Only when the provider really counted the bytes. The transfer treats
+      // a shortfall against this as a truncated download and throws it away —
+      // right for YouTube, which reports an exact length, and ruinous for a
+      // SoundCloud stream whose "size" is the bitrate times the duration and
+      // is routinely a few percent out either way.
+      expectedBytes: chosen.isSizeExact ? chosen.sizeBytes : 0,
       cancellation: token,
       onProgress: (progress) {
         _progress[job.id] = progress;
         _dao.updateProgress(job.id, progress.bytesDone, progress.bytesTotal);
-        notifyListeners();
+        _notifyProgress();
       },
     );
 
@@ -600,6 +843,7 @@ class DownloadManager extends ChangeNotifier {
     );
     log.info(_tag, 'completed ${track.artist} - ${track.title}');
     _completions++;
+    _noteSuccess();
     notifyListeners();
 
     // ---- enrich ----------------------------------------------------------
@@ -693,8 +937,14 @@ class DownloadManager extends ChangeNotifier {
       }
     }
 
-    if (changed) _enrichments++;
-    notifyListeners();
+    // Only when something actually moved. Enrichment is run over whole
+    // imports, and a track that was already complete used to announce itself
+    // anyway — a thousand notifications for a thousand no-ops, each of which
+    // re-read the queue and re-queried every library view on screen.
+    if (changed) {
+      _enrichments++;
+      notifyListeners();
+    }
   }
 
   /// Writes back only the fields enrichment owns.
@@ -830,6 +1080,29 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void _fail(DownloadJob job, XPlayFailure failure) {
+    // Being refused is not this track's fault, and counting it against the
+    // track is how a heavily limited afternoon ended with hundreds of songs
+    // marked permanently failed for a block that had long since lifted. The
+    // job goes back in the queue with its attempts intact, and the queue as a
+    // whole stops for a while — see [_enterCooldown].
+    if (failure is RateLimitFailure) {
+      _enterCooldown(failure);
+      final current = _dao.byId(job.id) ?? job;
+      // No error is written to the row: the row is fine, and a red "failed"
+      // line against a track that is simply waiting its turn is what sent
+      // people looking for a fault in the track. The wait is a property of the
+      // queue, and the downloads screen says so once, at the top.
+      _dao.update(
+        current.copyWith(
+          state: DownloadState.queued,
+          bytesDone: 0,
+          failure: null,
+        ),
+      );
+      notifyListeners();
+      return;
+    }
+
     final attempts = job.attempts + 1;
     final canRetry =
         failure.isRetryable && attempts < DownloadJob.maxAttempts;
@@ -858,7 +1131,7 @@ class DownloadManager extends ChangeNotifier {
     // immediately instead of each repeating the same expensive lookup.
     if (!canRetry) {
       final sourceKey = _jobSourceKeys[job.id];
-      if (sourceKey != null) _failedSources[sourceKey] = failure;
+      if (sourceKey != null) _rememberFailedSource(sourceKey, failure);
     }
 
     _dao.update(
@@ -909,6 +1182,39 @@ class DownloadManager extends ChangeNotifier {
     return p.extension('x.$container').replaceFirst('.', '');
   }
 
+  // ---------------------------------------------------------- notifications
+
+  /// Shortest gap between two progress-driven notifications.
+  ///
+  /// Each transfer reports four times a second and each notification re-reads
+  /// the visible queue and its totals, so with several running at once the
+  /// screen was being rebuilt far more often than it could be looked at.
+  /// Coalescing to five updates a second is past the point anyone can see the
+  /// difference, and the number of transfers no longer decides how much work
+  /// the UI does.
+  static const Duration _progressNotifyInterval = Duration(milliseconds: 200);
+
+  DateTime _lastNotified = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _pendingNotify;
+
+  /// Announces a progress tick, at most [_progressNotifyInterval] apart.
+  ///
+  /// Never drops the last tick: one that arrives inside the window is held by
+  /// a timer rather than thrown away, so a transfer that finishes right after
+  /// reporting still leaves the bar where it really got to.
+  void _notifyProgress() {
+    if (_disposed) return;
+    final waited = DateTime.now().difference(_lastNotified);
+    if (waited >= _progressNotifyInterval) {
+      notifyListeners();
+      return;
+    }
+    _pendingNotify ??= Timer(_progressNotifyInterval - waited, () {
+      _pendingNotify = null;
+      notifyListeners();
+    });
+  }
+
   @override
   void notifyListeners() {
     // Downloads outlive the widget tree: a transfer, an enrichment lookup or a
@@ -916,6 +1222,11 @@ class DownloadManager extends ChangeNotifier {
     // disposed notifier is an assertion failure, and losing the last update of
     // a queue that is being torn down costs nothing.
     if (_disposed) return;
+    // Anything announced here supersedes a held progress tick, and restarts
+    // the window: a state change is an update in its own right.
+    _pendingNotify?.cancel();
+    _pendingNotify = null;
+    _lastNotified = DateTime.now();
     super.notifyListeners();
   }
 
@@ -929,6 +1240,10 @@ class DownloadManager extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _paused = true;
+    _pendingNotify?.cancel();
+    _pendingNotify = null;
+    _cooldownTimer?.cancel();
+    _cooldownTimer = null;
     for (final token in _running.values) {
       token.cancel();
     }

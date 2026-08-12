@@ -45,6 +45,11 @@ class DownloadDao {
     );
   }
 
+  /// Queues many jobs as one transaction.
+  ///
+  /// One statement per row inside a single commit rather than one commit per
+  /// row: importing a Spotify export queues four figures of tracks at once, and
+  /// a thousand separate transactions means a thousand disk flushes.
   void enqueueAll(Iterable<DownloadJob> jobs) =>
       _db.transaction(() => jobs.forEach(enqueue));
 
@@ -97,9 +102,59 @@ class DownloadDao {
     return rows.isEmpty ? null : _fromRow(rows.first);
   }
 
+  /// The jobs for [trackIds], keyed by track.
+  ///
+  /// One query per batch instead of one per track, which is what makes queuing
+  /// a whole imported library a single pass rather than a thousand round trips
+  /// through SQLite.
+  Map<String, DownloadJob> byTracks(Iterable<String> trackIds) {
+    final found = <String, DownloadJob>{};
+    for (final chunk in _chunked(trackIds)) {
+      final placeholders = List.filled(chunk.length, '?').join(',');
+      for (final row in _raw.select(
+        'SELECT * FROM downloads WHERE track_id IN ($placeholders)',
+        chunk,
+      )) {
+        final job = _fromRow(row);
+        found[job.trackId] = job;
+      }
+    }
+    return found;
+  }
+
+  void removeAll(Iterable<String> jobIds) {
+    final chunks = _chunked(jobIds);
+    if (chunks.isEmpty) return;
+    _db.transaction(() {
+      for (final chunk in chunks) {
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        _raw.execute('DELETE FROM downloads WHERE id IN ($placeholders)', chunk);
+      }
+    });
+  }
+
+  /// Splits [values] into batches SQLite will accept as bound parameters.
+  ///
+  /// The default limit is 999 per statement, which a queue this size passes
+  /// comfortably.
+  static List<List<String>> _chunked(Iterable<String> values, [int size = 500]) {
+    final all = values.toList(growable: false);
+    return [
+      for (var start = 0; start < all.length; start += size)
+        all.sublist(start, (start + size).clamp(0, all.length)),
+    ];
+  }
+
   /// Everything in the queue, ordered the way the downloads screen shows it:
   /// active first, then waiting, then failures, then finished.
-  List<DownloadJob> all() => [
+  ///
+  /// [limit] caps how many rows are built. The screen only ever draws a
+  /// window's worth, and a queue holding a whole imported Spotify library is
+  /// four figures long — rebuilding all of it several times a second while
+  /// three transfers report progress is pure waste. The ordering is what makes
+  /// a limited read useful: what a limit drops is the tail of the queue, which
+  /// is exactly the part nobody is looking at.
+  List<DownloadJob> all({int? limit}) => [
         for (final row in _raw.select(
           '''
           SELECT * FROM downloads
@@ -114,7 +169,9 @@ class DownloadDao {
             END,
             priority DESC,
             created_at
+          ${limit == null ? '' : 'LIMIT ?'}
           ''',
+          [?limit],
         ))
           _fromRow(row),
       ];
@@ -132,6 +189,36 @@ class DownloadDao {
         ))
           _fromRow(row),
       ];
+
+  /// Puts every job in one of [from] back in the queue, in one statement.
+  ///
+  /// Resuming after a pause, or retrying every failure, used to be a loop that
+  /// read, rewrote and announced one row at a time. On a queue holding a whole
+  /// imported library that is thousands of transactions and thousands of UI
+  /// rebuilds for what is one decision by the user.
+  ///
+  /// [clearFailure] also resets the attempt count and the stored error, which
+  /// is what "try again" means as opposed to "carry on".
+  int requeue(Iterable<DownloadState> from, {bool clearFailure = false}) {
+    final states = from.map((state) => "'${state.name}'").join(',');
+    if (states.isEmpty) return 0;
+    _raw.execute(
+      '''
+      UPDATE downloads SET
+        state = 'queued',
+        bytes_done = 0,
+        ${clearFailure ? '''
+        attempts = 0,
+        error_code = NULL,
+        error_message = NULL,
+        error_hint = NULL,''' : ''}
+        updated_at = ?
+      WHERE state IN ($states)
+      ''',
+      [sqlTime(DateTime.now().toUtc())],
+    );
+    return _raw.updatedRows;
+  }
 
   /// Resets jobs that were mid-flight when the app was killed.
   ///

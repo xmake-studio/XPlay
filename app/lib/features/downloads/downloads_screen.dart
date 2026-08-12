@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -25,6 +27,8 @@ class DownloadsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final jobs = ref.watch(downloadQueueProvider);
     final summary = ref.watch(downloadSummaryProvider);
+    final manager = ref.watch(downloadManagerProvider);
+    final hidden = summary.total - jobs.length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -82,6 +86,11 @@ class DownloadsScreen extends ConsumerWidget {
             ],
           ),
         ),
+        if (manager.isRateLimited || manager.isThrottled)
+          const Padding(
+            padding: EdgeInsets.fromLTRB(XSpace.lg, 0, XSpace.lg, XSpace.md),
+            child: _RateLimitNotice(),
+          ),
         if (summary.progress != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: XSpace.lg),
@@ -94,14 +103,126 @@ class DownloadsScreen extends ConsumerWidget {
               ? const _EmptyQueue()
               : ListView.builder(
                   primary: false,
-                  itemCount: jobs.length,
-                  itemBuilder: (context, index) =>
-                      _JobRow(job: jobs[index]),
+                  // The list is the head of the queue, not all of it — see
+                  // [DownloadManager.queueViewLimit]. The extra row says so,
+                  // rather than letting a 1200-track import look like a
+                  // 150-track one.
+                  itemCount: jobs.length + (hidden > 0 ? 1 : 0),
+                  itemBuilder: (context, index) => index < jobs.length
+                      ? _JobRow(job: jobs[index])
+                      : _MoreQueued(count: hidden),
                 ),
         ),
       ],
     );
   }
+}
+
+/// Explains a queue that has slowed itself down, and counts the wait out.
+///
+/// The whole queue backs off together when a provider starts refusing
+/// requests, which without a word of explanation looks exactly like a queue
+/// that has silently stopped. The countdown is the point: it says the pause is
+/// deliberate, bounded, and nothing the user has to act on.
+class _RateLimitNotice extends ConsumerStatefulWidget {
+  const _RateLimitNotice();
+
+  @override
+  ConsumerState<_RateLimitNotice> createState() => _RateLimitNoticeState();
+}
+
+class _RateLimitNoticeState extends ConsumerState<_RateLimitNotice> {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    // Only while this is on screen, and only once a second: the manager itself
+    // has nothing new to say between ticks.
+    _tick = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => setState(() {}),
+    );
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final manager = ref.watch(downloadManagerProvider);
+    final remaining = manager.cooldownRemaining;
+
+    return Container(
+      padding: const EdgeInsets.all(XSpace.sm),
+      decoration: BoxDecoration(
+        color: context.colors.surfaceRaised,
+        borderRadius: XRadius.allSmall,
+        border: Border.all(color: context.colors.warning),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.hourglass_bottom,
+              size: 18, color: context.colors.warning),
+          const SizedBox(width: XSpace.sm),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  remaining == null
+                      ? 'Downloading gently'
+                      : 'Waiting out a limit — '
+                          '${Fmt.duration(remaining)} to go',
+                  style: Theme.of(context).textTheme.labelLarge,
+                ),
+                Text(
+                  remaining == null
+                      ? 'The source was refusing requests, so XPlay is '
+                          'downloading one track at a time and will speed '
+                          'back up on its own.'
+                      : 'The source is refusing requests. The whole queue '
+                          'pauses together — retrying now only makes the '
+                          'block last longer.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          if (remaining != null)
+            TextButton(
+              onPressed: manager.resumeNow,
+              child: const Text('Try now'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Stands in for the tail of a queue too long to draw.
+class _MoreQueued extends StatelessWidget {
+  const _MoreQueued({required this.count});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: XSpace.lg,
+          vertical: XSpace.md,
+        ),
+        child: Text(
+          '${Fmt.count(count, 'more track')} waiting in the queue.',
+          style: Theme.of(context)
+              .textTheme
+              .bodySmall
+              ?.copyWith(color: context.colors.textTertiary),
+        ),
+      );
 }
 
 class _EmptyQueue extends StatelessWidget {

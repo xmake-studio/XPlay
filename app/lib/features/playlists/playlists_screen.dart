@@ -86,15 +86,22 @@ class _AllPlaylists extends ConsumerWidget {
           child: playlists.isEmpty
               ? const _EmptyState()
               : XScrollbar(
-                  builder: (context, controller) => ListView.builder(
-                    controller: controller,
+                  builder: (context, controller) =>
+                      ReorderableListView.builder(
+                    scrollController: controller,
                     primary: false,
-                    itemCount: playlists.length,
+                    buildDefaultDragHandles: false,
                     itemExtent: 64,
+                    itemCount: playlists.length,
                     itemBuilder: (context, index) => _PlaylistRow(
                       playlist: playlists[index],
+                      index: index,
                       key: ValueKey(playlists[index].id),
                     ),
+                    onReorderItem: (from, to) {
+                      ref.read(libraryProvider).reorderPlaylists(from, to);
+                      invalidateLibraryFrom(ref);
+                    },
                   ),
                 ),
         ),
@@ -104,9 +111,14 @@ class _AllPlaylists extends ConsumerWidget {
 }
 
 class _PlaylistRow extends ConsumerWidget {
-  const _PlaylistRow({required this.playlist, super.key});
+  const _PlaylistRow({
+    required this.playlist,
+    required this.index,
+    super.key,
+  });
 
   final Playlist playlist;
+  final int index;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => ContextMenuRegion(
@@ -122,6 +134,17 @@ class _PlaylistRow extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: XSpace.lg),
             child: Row(
               children: [
+                ReorderableDragStartListener(
+                  index: index,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: XSpace.xs),
+                    child: Icon(
+                      Icons.drag_indicator,
+                      size: 17,
+                      color: context.colors.textTertiary,
+                    ),
+                  ),
+                ),
                 PlaylistArtwork(playlist: playlist, size: 44),
                 const SizedBox(width: XSpace.md),
                 Expanded(

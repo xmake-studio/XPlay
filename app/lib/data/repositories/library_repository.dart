@@ -349,6 +349,18 @@ class LibraryRepository {
     _playlists.upsert(playlist.reorder(from, to));
   }
 
+  /// Moves the playlist at [from] to [to] in the sidebar's order.
+  ///
+  /// [to] is the destination *after* the dragged row has been lifted out, which
+  /// is what `ReorderableListView.onReorderItem` reports.
+  void reorderPlaylists(int from, int to) {
+    final ordered = [for (final playlist in _playlists.all()) playlist.id];
+    if (ordered.isEmpty) return;
+    final moved = ordered.removeAt(from.clamp(0, ordered.length - 1));
+    ordered.insert(to.clamp(0, ordered.length), moved);
+    _playlists.setOrder(ordered);
+  }
+
   /// The playlists containing [trackId], so a menu can show which ones are
   /// already ticked.
   Set<String> playlistIdsContaining(String trackId) =>

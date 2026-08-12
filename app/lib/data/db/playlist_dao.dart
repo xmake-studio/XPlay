@@ -17,8 +17,15 @@ class PlaylistDao {
           '''
           INSERT INTO playlists (
             id, name, description, origin, source_url,
-            artwork_path, artwork_url, created_at, updated_at, deleted, dirty
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            artwork_path, artwork_url, created_at, updated_at, deleted, dirty,
+            sort_order
+          ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            -- A new playlist lands at the end of the list. Existing rows keep
+            -- the position they were dragged to: sort_order is absent from the
+            -- update below on purpose.
+            (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlists)
+          )
           ON CONFLICT (id) DO UPDATE SET
             name = excluded.name,
             description = excluded.description,
@@ -74,7 +81,7 @@ class PlaylistDao {
     final rows = _raw.select(
       'SELECT * FROM playlists '
       '${includeDeleted ? '' : 'WHERE deleted = 0 '}'
-      'ORDER BY name COLLATE NOCASE',
+      'ORDER BY sort_order, name COLLATE NOCASE',
     );
     if (rows.isEmpty) return const [];
 
@@ -103,6 +110,24 @@ class PlaylistDao {
         ))
           row.string('playlist_id'),
       ];
+
+  /// Writes [orderedIds] as the display order, first id first.
+  ///
+  /// Ids that are not in the table are simply skipped, so a stale list from a
+  /// reorder that raced a deletion cannot resurrect anything.
+  void setOrder(Iterable<String> orderedIds) => _db.transaction(() {
+        final statement = _raw.prepare(
+          'UPDATE playlists SET sort_order = ? WHERE id = ?',
+        );
+        try {
+          var position = 0;
+          for (final id in orderedIds) {
+            statement.execute([position++, id]);
+          }
+        } finally {
+          statement.close();
+        }
+      });
 
   void softDelete(String id) {
     _raw.execute(

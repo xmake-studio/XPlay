@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xplay/domain/download_job.dart';
+import 'package:xplay/downloads/download_manager.dart';
 import 'package:xplay/providers.dart';
 import 'package:xplay/sources/source_models.dart';
 import 'package:xplay/sources/track_source.dart';
@@ -1009,6 +1010,427 @@ void main() {
         env.downloadDao.byTrack(track.id)!.failure!.hint,
         contains('Search for it manually'),
       );
+    });
+  });
+
+  group('a queue the size of an imported library', () {
+    /// Roughly what a Spotify export produces: a metadata-only source and no
+    /// length, because the export does not carry one.
+    List<Track> exportTracks(TestEnv env, int count) => [
+          for (var index = 0; index < count; index++)
+            env.addTrack(
+              title: 'Song $index',
+              artist: 'Artist $index',
+              duration: Duration.zero,
+              source: SourceRef(provider: 'spotify', id: 'sp$index'),
+            ),
+        ];
+
+    test('queuing hundreds of tracks announces itself once', () async {
+      final env = await newTestEnv();
+      env.downloads.pause();
+      final tracks = exportTracks(env, 400);
+
+      var notifications = 0;
+      env.downloads.addListener(() => notifications++);
+
+      env.downloads.enqueueAll(tracks);
+
+      expect(env.downloads.summary.pending, 400);
+      expect(
+        notifications,
+        1,
+        reason: 'one write, one announcement — not one per track',
+      );
+    });
+
+    test('re-queuing skips what is already in flight and replaces what is not',
+        () async {
+      final env = await newTestEnv();
+      env.downloads.pause();
+      final tracks = exportTracks(env, 5);
+
+      env.downloads.enqueueAll(tracks);
+      final firstIds = {
+        for (final track in tracks) env.downloadDao.byTrack(track.id)!.id,
+      };
+      // One finished, one still waiting.
+      final done = env.downloadDao.byTrack(tracks.first.id)!;
+      env.downloadDao.update(done.copyWith(state: DownloadState.completed));
+
+      env.downloads.enqueueAll(tracks);
+
+      expect(env.downloadDao.all().length, 5, reason: 'no duplicate rows');
+      expect(
+        env.downloadDao.byTrack(tracks.first.id)!.id,
+        isNot(firstIds.first),
+        reason: 'the finished job was replaced by a fresh one',
+      );
+      expect(env.downloadDao.byTrack(tracks.first.id)!.state,
+          DownloadState.queued);
+    });
+
+    test('the screen is handed the head of the queue, not all of it', () async {
+      final env = await newTestEnv();
+      env.downloads.pause();
+      env.downloads.enqueueAll(exportTracks(env, 400));
+
+      expect(env.downloads.jobs.length, DownloadManager.queueViewLimit);
+      expect(env.downloads.allJobs.length, 400);
+      // The summary still counts every row, which is what the screen reports.
+      expect(env.downloads.summary.total, 400);
+    });
+
+    test('resuming a paused import is one statement, not one per track',
+        () async {
+      final env = await newTestEnv();
+      env.downloads.pause();
+      env.downloads.enqueueAll(exportTracks(env, 300));
+      for (final job in env.downloadDao.all()) {
+        env.downloadDao.update(job.copyWith(state: DownloadState.paused));
+      }
+
+      var notifications = 0;
+      env.downloads.addListener(() => notifications++);
+      env.downloads.resume();
+      env.downloads.pause();
+
+      expect(env.downloads.summary.pending, 300);
+      // A handful — the resume itself, the jobs it started, the pause — and
+      // crucially not one per row.
+      expect(notifications, lessThan(10));
+
+      // The jobs the resume started are still unwinding; let them, so none
+      // lands on a database the teardown has already closed.
+      await env.waitFor(() => env.downloads.activeCount == 0);
+    });
+
+    test('retrying every failure clears them in one pass', () async {
+      final env = await newTestEnv();
+      env.downloads.pause();
+      env.downloads.enqueueAll(exportTracks(env, 200));
+      for (final job in env.downloadDao.all()) {
+        env.downloadDao.update(
+          job.copyWith(
+            state: DownloadState.failed,
+            attempts: 3,
+            failure: const StoredFailure(code: 'x', message: 'no'),
+          ),
+        );
+      }
+
+      var notifications = 0;
+      env.downloads.addListener(() => notifications++);
+      env.downloads.retryAllFailed();
+
+      expect(env.downloads.summary.failed, 0);
+      expect(env.downloads.summary.pending, 200);
+      expect(env.downloadDao.all().first.attempts, 0);
+      expect(env.downloadDao.all().first.failure, isNull);
+      expect(notifications, 1);
+    });
+
+    test('a track with no length costs one search, not three', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Nightcall',
+        artist: 'Kavinsky',
+        album: 'OutRun',
+        // What an export gives us: a name and nothing to check it against.
+        duration: Duration.zero,
+        source: const SourceRef(provider: 'spotify', id: 'sp-nolength'),
+      );
+      env.audio.searchResults = [
+        const SourceTrackFixture(
+          id: 'ytnight',
+          title: 'Nightcall',
+          artist: 'Kavinsky',
+          seconds: 258,
+        ).build(),
+      ];
+      env.offerStream('ytnight');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(env.audio.searchCalls.length, 1);
+    });
+
+    test('a matched track finally learns how long it is', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Nightcall',
+        artist: 'Kavinsky',
+        duration: Duration.zero,
+        source: const SourceRef(provider: 'spotify', id: 'sp-len'),
+      );
+      env.audio.searchResults = [
+        const SourceTrackFixture(
+          id: 'ytlen',
+          title: 'Nightcall',
+          artist: 'Kavinsky',
+          seconds: 258,
+        ).build(),
+      ];
+      env.offerStream('ytlen');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(
+        env.library.track(track.id)!.duration,
+        const Duration(seconds: 258),
+      );
+    });
+
+    test('a known length is kept, not overwritten by the match', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Around the World',
+        artist: 'Daft Punk',
+        duration: const Duration(minutes: 7, seconds: 9),
+        source: const SourceRef(provider: 'spotify', id: 'sp-keep'),
+      );
+      env.audio.searchResults = [
+        const SourceTrackFixture(
+          id: 'ytatw',
+          title: 'Around the World',
+          artist: 'Daft Punk',
+          seconds: 427,
+        ).build(),
+      ];
+      env.offerStream('ytatw');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(
+        env.library.track(track.id)!.duration,
+        const Duration(minutes: 7, seconds: 9),
+      );
+    });
+  });
+
+  group('being refused by the provider', () {
+    test('the whole queue waits, and the track is not blamed', () async {
+      final env = await newTestEnv(
+        cooldownSteps: const [Duration(seconds: 30)],
+      );
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'limited'),
+      );
+      env.offerStream('limited');
+      env.audio.resolveFailureQueue['limited'] = [
+        const RateLimitFailure(service: 'YouTube'),
+      ];
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.downloads.isRateLimited,
+        describe: 'the queue to back off',
+      );
+
+      final job = env.downloadDao.byTrack(track.id)!;
+      expect(job.state, DownloadState.queued);
+      expect(job.attempts, 0, reason: 'a refusal is not the track\'s fault');
+      expect(job.failure, isNull, reason: 'nothing is wrong with this row');
+      expect(env.downloads.cooldownRemaining, isNotNull);
+      expect(env.downloads.isThrottled, isTrue);
+    });
+
+    test('nothing else is started while the queue is waiting', () async {
+      final env = await newTestEnv(
+        cooldownSteps: const [Duration(seconds: 30)],
+      );
+      for (var index = 0; index < 4; index++) {
+        final track = env.addTrack(
+          source: SourceRef(provider: 'youtube', id: 'v$index'),
+        );
+        env.offerStream('v$index');
+        env.downloads.enqueue(track);
+      }
+      env.audio.resolveFailures['v0'] = const RateLimitFailure(
+        service: 'YouTube',
+      );
+
+      await env.waitFor(() => env.downloads.isRateLimited);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(env.downloads.activeCount, 0);
+      expect(env.downloads.summary.completed, 0);
+    });
+
+    test('a wait can be cut short, but the throttle stays', () async {
+      final env = await newTestEnv(
+        cooldownSteps: const [Duration(seconds: 30)],
+      );
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'limited'),
+      );
+      env.offerStream('limited');
+      env.audio.resolveFailureQueue['limited'] = [
+        const RateLimitFailure(service: 'YouTube'),
+      ];
+
+      env.downloads.enqueue(track);
+      await env.waitFor(() => env.downloads.isRateLimited);
+
+      env.downloads.resumeNow();
+      expect(env.downloads.isRateLimited, isFalse);
+      expect(
+        env.downloads.isThrottled,
+        isTrue,
+        reason: 'the block was real; going straight back to full speed earns '
+            'it again',
+      );
+
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+      expect(env.stateOf(track.id), DownloadState.completed);
+    });
+
+    test('repeated refusals never mark the track failed', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'blocked'),
+      );
+      env.audio.resolveFailures['blocked'] = const RateLimitFailure(
+        service: 'YouTube',
+      );
+
+      env.downloads.enqueue(track);
+      await env.waitFor(() => env.audio.resolveCalls.length >= 3);
+
+      final job = env.downloadDao.byTrack(track.id)!;
+      expect(job.state, isNot(DownloadState.failed));
+      expect(job.attempts, 0);
+    });
+
+    test('the throttle eases after a run of clean downloads', () async {
+      final env = await newTestEnv();
+      final blocked = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'once'),
+      );
+      env.offerStream('once');
+      env.audio.resolveFailureQueue['once'] = [
+        const RateLimitFailure(service: 'YouTube'),
+      ];
+      env.downloads.enqueue(blocked);
+
+      for (var index = 0; index < 6; index++) {
+        final track = env.addTrack(
+          source: SourceRef(provider: 'youtube', id: 'ok$index'),
+        );
+        env.offerStream('ok$index');
+        env.downloads.enqueue(track);
+      }
+
+      await env.waitForIdle(timeout: const Duration(seconds: 20));
+
+      expect(env.downloads.summary.completed, 7);
+      expect(
+        env.downloads.isThrottled,
+        isFalse,
+        reason: 'a run of clean downloads means the block has lifted',
+      );
+    });
+  });
+
+  group('a second source to fall back on', () {
+    SourceTrack match(String id, {int seconds = 180}) => SourceTrackFixture(
+          id: id,
+          title: 'Nightcall',
+          artist: 'Kavinsky',
+          seconds: seconds,
+        ).build();
+
+    Track pending(TestEnv env) => env.addTrack(
+          title: 'Nightcall',
+          artist: 'Kavinsky',
+          duration: const Duration(minutes: 3),
+          source: const SourceRef(provider: 'spotify', id: 'sp-night'),
+        );
+
+    test('a refused search is answered by the next source', () async {
+      final env = await newTestEnv();
+      final track = pending(env);
+      env.audio.searchResults = const [];
+      env.audio.searchFailure = const RateLimitFailure(service: 'YouTube');
+      env.fallback.searchResults = [
+        SourceTrack(
+          ref: const SourceRef(provider: 'soundcloud', id: 'sc1'),
+          title: 'Nightcall',
+          artist: 'Kavinsky',
+          duration: const Duration(minutes: 3),
+        ),
+      ];
+      env.offerStream('sc1', from: env.fallback);
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.source!.provider, 'soundcloud');
+      expect(stored.audio, isNotNull);
+      expect(
+        env.fallback.resolveCalls,
+        ['sc1'],
+        reason: 'the source that matched is the one that serves the bytes',
+      );
+      expect(env.audio.resolveCalls, isEmpty);
+    });
+
+    test('the preferred source is not second-guessed when it answers',
+        () async {
+      final env = await newTestEnv();
+      final track = pending(env);
+      env.audio.searchResults = [match('ytnight')];
+      env.offerStream('ytnight');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(env.library.track(track.id)!.source!.provider, 'youtube');
+      expect(env.fallback.searchCalls, isEmpty);
+    });
+
+    test('nothing good anywhere still reads as "not found"', () async {
+      final env = await newTestEnv();
+      final track = pending(env);
+      env.audio.searchResults = const [];
+      env.fallback.searchResults = const [];
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.stateOf(track.id) == DownloadState.failed,
+        timeout: const Duration(seconds: 10),
+      );
+
+      expect(
+        env.downloadDao.byTrack(track.id)!.failure!.hint,
+        contains('Search for it manually'),
+      );
+    });
+
+    test('every source refusing is a rate limit, not a missing song',
+        () async {
+      final env = await newTestEnv(
+        cooldownSteps: const [Duration(seconds: 30)],
+      );
+      final track = pending(env);
+      env.audio.searchFailure = const RateLimitFailure(service: 'YouTube');
+      env.fallback.searchFailure = const RateLimitFailure(
+        service: 'SoundCloud',
+      );
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.downloads.isRateLimited,
+        describe: 'the queue to back off',
+      );
+
+      final job = env.downloadDao.byTrack(track.id)!;
+      expect(job.state, DownloadState.queued);
+      expect(job.failure, isNull);
     });
   });
 

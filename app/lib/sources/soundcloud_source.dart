@@ -1,0 +1,480 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import 'package:xplay_core/xplay_core.dart';
+
+import '../core/app_log.dart';
+import 'http_json.dart';
+import 'source_models.dart';
+import 'title_parser.dart';
+import 'track_source.dart';
+
+/// SoundCloud, via the API its own web player uses.
+///
+/// Here as the fallback for YouTube, which throttles hard: a large import is
+/// thousands of searches in an afternoon and Google starts refusing long
+/// before the queue is done. SoundCloud is far more tolerant of that pace, and
+/// its catalogue covers exactly what YouTube handles worst — remixes, slowed
+/// and sped-up edits, phonk, and everything else that lives on one upload
+/// rather than on a label's channel.
+///
+/// Measured against a real imported library, about three quarters of tracks
+/// can be fetched here. What cannot is mostly label-distributed releases,
+/// which are encrypted and are also the ones YouTube reliably has.
+///
+/// ## The client id
+///
+/// The web player authenticates with a public `client_id` baked into its
+/// JavaScript. There is no registration to do — SoundCloud closed public API
+/// signups years ago — so the id is read out of the player, cached for the
+/// session, and looked up again once if a request is refused.
+///
+/// It is read from the *mobile* site first. That is not an arbitrary
+/// preference: `soundcloud.com` is filtered by SNI on some networks — the
+/// connection opens and the TLS hello is then dropped — while
+/// `m.soundcloud.com` and `api-v2.soundcloud.com` answer normally. The mobile
+/// page also states the id outright, so it is one request rather than a page
+/// plus a walk through the player's bundles.
+///
+/// ## Why the audio comes out of a playlist
+///
+/// SoundCloud has moved streaming to HLS. Tracks still *advertise* a
+/// `progressive` transcoding, and asking for it now routinely answers `{}` —
+/// which is why this reads the legacy MP3 HLS variant, whose segments are
+/// plain MP3 frames and concatenate into an ordinary file. The AAC and
+/// `cbc-`/`ctr-encrypted-hls` variants are encrypted and are left alone.
+class SoundcloudSource implements TrackSource {
+  SoundcloudSource({http.Client? httpClient, JsonHttp? json})
+      : _injectedHttp = httpClient,
+        _json = json ?? JsonHttp(serviceName: 'SoundCloud', client: httpClient);
+
+  static const String _tag = 'soundcloud';
+  static const String _api = 'api-v2.soundcloud.com';
+
+  /// Below this, an upload is a preview rather than the song.
+  ///
+  /// Labels routinely put a thirty-second clip on SoundCloud for a track they
+  /// sell elsewhere. Those are indistinguishable from the real thing by name,
+  /// and a track imported from a Spotify export has no length of its own for
+  /// the matcher to check against — so without this a library ends up full of
+  /// thirty-second files that look downloaded.
+  static const Duration _shortestRealTrack = Duration(seconds: 45);
+
+  final http.Client? _injectedHttp;
+  http.Client? _ownHttp;
+  final JsonHttp _json;
+
+  http.Client get _http => _injectedHttp ?? (_ownHttp ??= http.Client());
+
+  String? _clientId;
+
+  @override
+  String get key => 'soundcloud';
+
+  @override
+  String get displayName => 'SoundCloud';
+
+  // --------------------------------------------------------------- searching
+
+  @override
+  Future<List<SourceTrack>> search(String query, {int limit = 20}) async {
+    if (query.trim().isEmpty) return const [];
+
+    final page = await _get('/search/tracks', {
+      'q': query,
+      'limit': '$limit',
+    });
+
+    final collection = page?['collection'];
+    if (collection is! List) return const [];
+
+    return [
+      for (final entry in collection)
+        if (entry is Map) ?_toSourceTrack(entry.cast<String, Object?>()),
+    ];
+  }
+
+  @override
+  Future<SourceTrack> details(SourceRef ref) async {
+    final json = await _get('/tracks/${ref.baseId}');
+    final track = json == null ? null : _toSourceTrack(json);
+    if (track == null) throw SourceFailure.unavailable(title: ref.id);
+    return track;
+  }
+
+  // -------------------------------------------------------------- streaming
+
+  @override
+  Future<List<StreamCandidate>> resolveStreams(SourceRef ref) async {
+    final json = await _get('/tracks/${ref.baseId}');
+    if (json == null) throw SourceFailure.unavailable(title: ref.id);
+
+    final title = json['title'] as String? ?? ref.id;
+
+    // A track can be public and still not streamable: `BLOCK` is a rights
+    // holder's takedown, and a snippet is the thirty seconds a subscription
+    // would unlock.
+    if (json['policy'] == 'BLOCK' || json['snipped'] == true) {
+      throw SourceFailure.regionBlocked(title: title);
+    }
+
+    final transcodings = (json['media'] as Map?)?['transcodings'];
+    if (transcodings is! List || transcodings.isEmpty) {
+      throw SourceFailure.noAudioStream(title: title);
+    }
+
+    // Signed alongside the client id, and required by the media endpoint.
+    final authorization = json['track_authorization'] as String?;
+    final durationMs = (json['duration'] as num?)?.toInt() ?? 0;
+
+    final hls = <StreamCandidate>[];
+    final progressive = <StreamCandidate>[];
+
+    for (final entry in transcodings) {
+      if (entry is! Map) continue;
+      final format = entry['format'];
+      final protocol = format is Map ? format['protocol'] as String? : null;
+      final mime = format is Map ? format['mime_type'] as String? : null;
+      final url = entry['url'] as String?;
+      final preset = entry['preset'] as String? ?? '';
+      if (url == null || protocol == null) continue;
+
+      // `cbc-encrypted-hls` and `ctr-encrypted-hls` are DRM and are left
+      // alone. They have to be excluded by protocol rather than by content
+      // type, because SoundCloud labels the encrypted adaptive variant
+      // `audio/mpegurl` — which contains "mpeg", and so passed for an MP3
+      // stream. Those got picked ahead of the real one, resolved to nothing
+      // and cost every track a wasted round trip before the fallback found
+      // the transcoding that works.
+      if (protocol.contains('encrypted')) continue;
+
+      // Of what is left, only MP3: an AAC HLS stream is fragmented MP4, whose
+      // segments do not concatenate into anything playable.
+      final isMp3 = preset.startsWith('mp3') || mime == 'audio/mpeg';
+      if (!isMp3) continue;
+
+      final candidate = StreamCandidate(
+        url: _withAuthorization(url, authorization),
+        codec: AudioCodec.mp3,
+        bitrateKbps: 128,
+        // SoundCloud never reports a byte count. Derived from the length, and
+        // marked derived, which is what keeps the import estimate honest and
+        // what stops the downloader treating a short file as truncated.
+        sizeBytes: durationMs <= 0 ? 0 : (durationMs / 1000 * 16000).round(),
+        container: 'mp3',
+        isSizeExact: false,
+        providerTag: protocol,
+      );
+
+      if (protocol == 'hls') {
+        hls.add(candidate);
+      } else if (protocol == 'progressive') {
+        progressive.add(candidate);
+      }
+    }
+
+    // HLS first, deliberately. Both are offered for most tracks and both are
+    // the same 128 kbps MP3, so the first one wins the tie — and asking for
+    // the progressive transcoding now answers an empty object far more often
+    // than it answers a URL.
+    final candidates = [...hls, ...progressive];
+    if (candidates.isEmpty) {
+      throw SourceFailure.noAudioStream(title: title);
+    }
+    return candidates;
+  }
+
+  @override
+  Stream<List<int>> download(SourceRef ref, StreamCandidate stream) async* {
+    // The transcoding URL is a redirector, not the audio: it answers with a
+    // one-off, short-lived link. Resolved at download time rather than when
+    // the streams were listed, so a job that waited in the queue does not
+    // start with a link that expired while it waited.
+    var protocol = stream.providerTag;
+    var media = await _mediaUrl(stream.url);
+
+    // `{}` rather than a URL means this particular transcoding is advertised
+    // but not served — which SoundCloud does often enough that giving up here
+    // would throw away tracks whose other variant works perfectly. The
+    // siblings are tried in turn before the track is called undownloadable.
+    if (media == null) {
+      for (final other in await resolveStreams(ref)) {
+        if (other.url == stream.url) continue;
+        media = await _mediaUrl(other.url);
+        if (media != null) {
+          protocol = other.providerTag;
+          log.debug(_tag, 'fell back to the ${other.providerTag} transcoding');
+          break;
+        }
+      }
+    }
+
+    if (media == null) {
+      throw SourceFailure.noAudioStream(title: ref.url ?? ref.id);
+    }
+
+    if (protocol == 'hls') {
+      yield* _segments(media);
+      return;
+    }
+    yield* _bytesOf(Uri.parse(media));
+  }
+
+  /// Streams an HLS playlist's segments, in order, as one file.
+  ///
+  /// The segments of the legacy MP3 variant are raw MP3 frames, so laying them
+  /// end to end produces an ordinary playable file with no remuxing.
+  Stream<List<int>> _segments(String playlistUrl) async* {
+    final playlist = await _text(Uri.parse(playlistUrl));
+    if (playlist == null) {
+      throw NetworkFailure.timeout(what: 'the SoundCloud playlist');
+    }
+
+    final segments = [
+      for (final raw in playlist.split('\n'))
+        if (raw.trim().isNotEmpty && !raw.startsWith('#')) raw.trim(),
+    ];
+    if (segments.isEmpty) {
+      throw SourceFailure.extractorBroken(
+        source: 'SoundCloud',
+        cause: 'the playlist listed no segments',
+      );
+    }
+
+    // A playlist still being written out covers only part of its track and
+    // says so by leaving off the end marker. Saving that gives a file that is
+    // silently short — the worst outcome available — so it is refused and the
+    // track is left for another source.
+    if (!playlist.contains('#EXT-X-ENDLIST')) {
+      throw SourceFailure.extractorBroken(
+        source: 'SoundCloud',
+        cause: 'the playlist is incomplete (${segments.length} segments, '
+            'no end marker)',
+      );
+    }
+
+    for (final segment in segments) {
+      yield* _bytesOf(Uri.parse(segment));
+    }
+  }
+
+  /// Streams one URL's body, mapping the failures the queue knows about.
+  Stream<List<int>> _bytesOf(Uri url) async* {
+    final request = http.Request('GET', url)
+      ..headers['User-Agent'] = JsonHttp.userAgent;
+
+    final http.StreamedResponse response;
+    try {
+      response = await _http.send(request).timeout(const Duration(seconds: 60));
+    } on TimeoutException catch (error, stackTrace) {
+      throw NetworkFailure.timeout(
+        what: 'SoundCloud',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } on SocketException catch (error, stackTrace) {
+      throw NetworkFailure.offline(cause: error, stackTrace: stackTrace);
+    }
+
+    if (response.statusCode == 429) {
+      await response.stream.drain<void>();
+      throw const RateLimitFailure(service: 'SoundCloud');
+    }
+    if (response.statusCode >= 400) {
+      await response.stream.drain<void>();
+      throw NetworkFailure.server(
+        service: 'SoundCloud',
+        statusCode: response.statusCode,
+      );
+    }
+
+    // A timeout on `send` covers the handshake and the headers, and nothing
+    // after them: a CDN that accepts the request and then stops sending would
+    // hold a download slot open for as long as the app runs. This bounds the
+    // gap between chunks, which is the thing that actually goes wrong.
+    yield* response.stream.timeout(
+      const Duration(seconds: 30),
+      onTimeout: (sink) => sink.addError(
+        NetworkFailure.timeout(what: 'the SoundCloud transfer'),
+      ),
+    );
+  }
+
+  /// Turns a transcoding URL into the link that serves the audio.
+  ///
+  /// Null when the service answers `{}`, which is how it declines a
+  /// transcoding it lists but will not serve — a normal outcome, not a fault.
+  Future<String?> _mediaUrl(String transcodingUrl) async {
+    final clientId = await _requireClientId();
+    final parsed = Uri.parse(transcodingUrl);
+    final json = await _json.getObject(
+      parsed.replace(
+        queryParameters: {...parsed.queryParameters, 'client_id': clientId},
+      ),
+    );
+    return json?['url'] as String?;
+  }
+
+  static String _withAuthorization(String url, String? authorization) {
+    if (authorization == null || authorization.isEmpty) return url;
+    final parsed = Uri.parse(url);
+    return parsed.replace(
+      queryParameters: {
+        ...parsed.queryParameters,
+        'track_authorization': authorization,
+      },
+    ).toString();
+  }
+
+  // ------------------------------------------------------------------ parsing
+
+  SourceTrack? _toSourceTrack(Map<String, Object?> json) {
+    final id = (json['id'] as num?)?.toInt();
+    final rawTitle = (json['title'] as String?)?.trim();
+    if (id == null || rawTitle == null || rawTitle.isEmpty) return null;
+
+    final duration = Duration(
+      milliseconds: (json['duration'] as num?)?.toInt() ?? 0,
+    );
+    if (duration < _shortestRealTrack) return null;
+
+    final uploader = (json['user'] as Map?)?['username'] as String?;
+
+    // SoundCloud titles carry the artist far more often than YouTube's do —
+    // "Artist - Song (Slowed)" is the house style — and the uploader is a
+    // reposting account as often as it is the musician. Parsed with the same
+    // reader used for video titles, and the uploader stands in only when the
+    // title had no artist in it.
+    final parsed = TitleParser.parse(rawTitle);
+    final published = (json['publisher_metadata'] as Map?)?['artist'] as String?;
+    final artist = parsed.artist != 'Unknown artist'
+        ? parsed.artist
+        : (published ?? uploader ?? 'Unknown artist');
+
+    return SourceTrack(
+      ref: SourceRef(
+        provider: key,
+        id: '$id',
+        url: json['permalink_url'] as String?,
+      ),
+      title: parsed.title,
+      artist: artist,
+      duration: duration,
+      // `t500x500` is the same image at a usable size; the default is 100px.
+      artworkUrl: (json['artwork_url'] as String?)
+          ?.replaceFirst('-large.', '-t500x500.'),
+      description: json['description'] as String?,
+      year: _yearOf(json['display_date'] ?? json['created_at']),
+      variant: parsed.variant,
+      uploaderName: uploader,
+      viewCount: (json['playback_count'] as num?)?.toInt(),
+    );
+  }
+
+  static int? _yearOf(Object? raw) {
+    if (raw is! String || raw.length < 4) return null;
+    return int.tryParse(raw.substring(0, 4));
+  }
+
+  // --------------------------------------------------------------- client id
+
+  /// Runs a GET against the v2 API, refreshing the client id once if it is
+  /// rejected.
+  Future<Map<String, Object?>?> _get(
+    String path, [
+    Map<String, String> query = const {},
+  ]) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final clientId = await _requireClientId();
+      try {
+        return await _json.getObject(
+          Uri.https(_api, path, {...query, 'client_id': clientId}),
+        );
+      } on XPlayFailure catch (failure) {
+        // 401 means the id we found has been rotated out. One fresh look, then
+        // the failure stands.
+        final rejected = failure.code == 'network.server.401' ||
+            failure.code == 'network.server.403';
+        if (!rejected || attempt == 1) rethrow;
+        log.info(_tag, 'client id rejected, looking up a fresh one');
+        _clientId = null;
+      }
+    }
+    return null;
+  }
+
+  Future<String> _requireClientId() async {
+    final cached = _clientId;
+    if (cached != null) return cached;
+    final found = await _discoverClientId();
+    if (found == null) {
+      throw SourceFailure.extractorBroken(
+        source: 'SoundCloud',
+        cause: 'no client id could be read from the web player',
+      );
+    }
+    _clientId = found;
+    log.info(_tag, 'client id acquired');
+    return found;
+  }
+
+  /// Finds the public client id, mobile site first.
+  Future<String?> _discoverClientId() async =>
+      await _clientIdFromMobileSite() ?? await _clientIdFromPlayerBundles();
+
+  /// The mobile site states it outright, in one request.
+  Future<String?> _clientIdFromMobileSite() async {
+    final page = await _text(Uri.https('m.soundcloud.com', '/'));
+    if (page == null) return null;
+    final match =
+        RegExp(r'clientId"\s*:\s*"([A-Za-z0-9]{32})"').firstMatch(page);
+    return match?.group(1);
+  }
+
+  /// The desktop player keeps it in one of its JavaScript bundles.
+  ///
+  /// Second choice because it is two requests at best and because the host it
+  /// lives on is the one that gets filtered.
+  Future<String?> _clientIdFromPlayerBundles() async {
+    final page = await _text(Uri.https('soundcloud.com', '/'));
+    if (page == null) return null;
+
+    final scripts = RegExp(r'src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"')
+        .allMatches(page)
+        .map((match) => match.group(1)!)
+        .toList();
+
+    // The id lives in one of the last bundles, so they are tried from the end.
+    for (final url in scripts.reversed) {
+      final script = await _text(Uri.parse(url));
+      if (script == null) continue;
+      final match =
+          RegExp(r'client_id\s*[:=]\s*"([A-Za-z0-9]{32})"').firstMatch(script);
+      if (match != null) return match.group(1);
+    }
+    return null;
+  }
+
+  Future<String?> _text(Uri url) async {
+    try {
+      final response = await _http.get(
+        url,
+        headers: const {'User-Agent': JsonHttp.userAgent},
+      ).timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) return null;
+      return utf8.decode(response.bodyBytes, allowMalformed: true);
+    } on Object catch (error) {
+      log.debug(_tag, 'could not read $url: $error');
+      return null;
+    }
+  }
+
+  @override
+  void close() {
+    _json.close();
+    _ownHttp?.close();
+    _ownHttp = null;
+  }
+}

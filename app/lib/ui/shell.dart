@@ -124,16 +124,29 @@ class _Sidebar extends ConsumerWidget {
             child: playlists.isEmpty
                 ? const _NoPlaylistsYet()
                 : XScrollbar(
-                    builder: (context, controller) => ListView.builder(
-                      controller: controller,
+                    builder: (context, controller) =>
+                        ReorderableListView.builder(
+                      scrollController: controller,
                       primary: false,
+                      // No visible handle: the rail is too narrow to give one a
+                      // column of its own beside the cover, the name and the
+                      // menu. Press and hold the row instead — a tap still
+                      // opens the playlist, which a plain drag listener would
+                      // have made unreliable.
+                      buildDefaultDragHandles: false,
                       padding: const EdgeInsets.only(bottom: XSpace.sm),
                       itemCount: playlists.length,
                       itemExtent: _PlaylistNavRow.height,
-                      itemBuilder: (context, index) => _PlaylistNavRow(
+                      itemBuilder: (context, index) =>
+                          ReorderableDelayedDragStartListener(
                         key: AppShell.playlistNavKey(playlists[index].id),
-                        playlist: playlists[index],
+                        index: index,
+                        child: _PlaylistNavRow(playlist: playlists[index]),
                       ),
+                      onReorderItem: (from, to) {
+                        ref.read(libraryProvider).reorderPlaylists(from, to);
+                        invalidateLibraryFrom(ref);
+                      },
                     ),
                   ),
           ),
@@ -314,7 +327,7 @@ class _NoPlaylistsYet extends StatelessWidget {
 /// without opening it, and reveals the row menu — the two things Spotify puts
 /// there and the reason its sidebar stays quiet until you reach for it.
 class _PlaylistNavRow extends ConsumerStatefulWidget {
-  const _PlaylistNavRow({required this.playlist, super.key});
+  const _PlaylistNavRow({required this.playlist});
 
   final Playlist playlist;
 
