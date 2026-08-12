@@ -1,0 +1,577 @@
+import 'dart:convert';
+
+import 'package:sqlite3/sqlite3.dart';
+import 'package:xplay_core/xplay_core.dart';
+
+import 'app_database.dart';
+
+/// Tag kinds stored in `track_tags`.
+///
+/// Artists live here as well as in the `artist` column: the column drives
+/// display, the tag rows drive filtering and the artist facet. [TrackDao.upsert]
+/// is the only writer of both, so they cannot drift apart.
+abstract final class TagKind {
+  static const String genre = 'genre';
+  static const String mood = 'mood';
+  static const String artist = 'artist';
+}
+
+/// All reads and writes of the `tracks` table.
+class TrackDao {
+  TrackDao(this._db);
+
+  final AppDatabase _db;
+
+  Database get _raw => _db.raw;
+
+  // ---------------------------------------------------------------- writing
+
+  /// Inserts or replaces [track], marking it dirty so the next sync pushes it.
+  ///
+  /// Set [dirty] false when applying a change that came *from* the server,
+  /// otherwise the client would immediately echo it back.
+  void upsert(Track track, {bool dirty = true}) =>
+      _db.transaction(() => _upsertInTransaction(track, dirty: dirty));
+
+  void upsertAll(Iterable<Track> tracks, {bool dirty = true}) =>
+      _db.transaction(() {
+        for (final track in tracks) {
+          _upsertInTransaction(track, dirty: dirty);
+        }
+      });
+
+  void _upsertInTransaction(Track track, {required bool dirty}) {
+    _raw.execute(
+      '''
+      INSERT INTO tracks (
+        id, title, artist, additional_artists, album, track_number, year,
+        duration_ms, variant, parent_track_id,
+        source_provider, source_id, source_url,
+        audio_path, audio_codec, audio_bitrate, audio_size, audio_quality,
+        audio_sample_rate, audio_channels, audio_downloaded_at,
+        audio_clip_start_ms, audio_clip_end_ms,
+        artwork_path, artwork_url,
+        favorite, play_count, last_played_at,
+        added_at, updated_at, deleted, dirty
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?,
+        ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?
+      )
+      ON CONFLICT (id) DO UPDATE SET
+        title = excluded.title,
+        artist = excluded.artist,
+        additional_artists = excluded.additional_artists,
+        album = excluded.album,
+        track_number = excluded.track_number,
+        year = excluded.year,
+        duration_ms = excluded.duration_ms,
+        variant = excluded.variant,
+        parent_track_id = excluded.parent_track_id,
+        source_provider = excluded.source_provider,
+        source_id = excluded.source_id,
+        source_url = excluded.source_url,
+        audio_path = excluded.audio_path,
+        audio_codec = excluded.audio_codec,
+        audio_bitrate = excluded.audio_bitrate,
+        audio_size = excluded.audio_size,
+        audio_quality = excluded.audio_quality,
+        audio_sample_rate = excluded.audio_sample_rate,
+        audio_channels = excluded.audio_channels,
+        audio_downloaded_at = excluded.audio_downloaded_at,
+        audio_clip_start_ms = excluded.audio_clip_start_ms,
+        audio_clip_end_ms = excluded.audio_clip_end_ms,
+        artwork_path = excluded.artwork_path,
+        artwork_url = excluded.artwork_url,
+        favorite = excluded.favorite,
+        play_count = excluded.play_count,
+        last_played_at = excluded.last_played_at,
+        updated_at = excluded.updated_at,
+        deleted = excluded.deleted,
+        dirty = excluded.dirty
+      ''',
+      [
+        track.id,
+        track.title,
+        track.artist,
+        jsonEncode(track.additionalArtists),
+        track.album,
+        track.trackNumber,
+        track.year,
+        track.duration.inMilliseconds,
+        track.variant.name,
+        track.parentTrackId,
+        track.source?.provider,
+        track.source?.id,
+        track.source?.url,
+        track.audio?.relativePath,
+        track.audio?.codec.name,
+        track.audio?.bitrateKbps,
+        track.audio?.sizeBytes,
+        track.audio?.quality.id,
+        track.audio?.sampleRate,
+        track.audio?.channels,
+        sqlTimeOrNull(track.audio?.downloadedAt),
+        track.audio?.clipStart?.inMilliseconds,
+        track.audio?.clipEnd?.inMilliseconds,
+        track.artworkPath,
+        track.artworkUrl,
+        track.favorite ? 1 : 0,
+        track.playCount,
+        sqlTimeOrNull(track.lastPlayedAt),
+        sqlTime(track.addedAt),
+        sqlTime(track.updatedAt),
+        track.deleted ? 1 : 0,
+        dirty ? 1 : 0,
+      ],
+    );
+
+    _replaceTags(track);
+  }
+
+  void _replaceTags(Track track) {
+    _raw.execute('DELETE FROM track_tags WHERE track_id = ?', [track.id]);
+    final statement = _raw.prepare(
+      'INSERT OR IGNORE INTO track_tags (track_id, kind, value) '
+      'VALUES (?, ?, ?)',
+    );
+    try {
+      for (final genre in track.genres) {
+        statement.execute([track.id, TagKind.genre, genre]);
+      }
+      for (final mood in track.moods) {
+        statement.execute([track.id, TagKind.mood, mood]);
+      }
+      for (final artist in {track.artist, ...track.additionalArtists}) {
+        if (artist.trim().isEmpty) continue;
+        statement.execute([track.id, TagKind.artist, artist]);
+      }
+    } finally {
+      statement.close();
+    }
+  }
+
+  /// Marks a track deleted without removing the row.
+  ///
+  /// The tombstone is what lets the delete propagate to other devices; the row
+  /// is only truly removed by [purgeTombstones] once every device has synced.
+  void softDelete(String trackId) {
+    _raw.execute(
+      'UPDATE tracks SET deleted = 1, dirty = 1, updated_at = ? WHERE id = ?',
+      [sqlTime(DateTime.now().toUtc()), trackId],
+    );
+  }
+
+  /// Permanently removes tombstones older than [olderThan].
+  int purgeTombstones({Duration olderThan = const Duration(days: 60)}) {
+    final cutoff = DateTime.now().toUtc().subtract(olderThan);
+    _raw.execute(
+      'DELETE FROM tracks WHERE deleted = 1 AND dirty = 0 AND updated_at < ?',
+      [sqlTime(cutoff)],
+    );
+    return _raw.updatedRows;
+  }
+
+  /// Records a play. Increments the count and stamps the time in one statement
+  /// so two quick plays cannot race.
+  void recordPlay(String trackId) {
+    _raw.execute(
+      '''
+      UPDATE tracks
+      SET play_count = play_count + 1,
+          last_played_at = ?,
+          updated_at = ?,
+          dirty = 1
+      WHERE id = ?
+      ''',
+      [
+        sqlTime(DateTime.now().toUtc()),
+        sqlTime(DateTime.now().toUtc()),
+        trackId,
+      ],
+    );
+  }
+
+  void setFavorite(String trackId, {required bool favorite}) {
+    _raw.execute(
+      'UPDATE tracks SET favorite = ?, updated_at = ?, dirty = 1 WHERE id = ?',
+      [favorite ? 1 : 0, sqlTime(DateTime.now().toUtc()), trackId],
+    );
+  }
+
+  // ---------------------------------------------------------------- reading
+
+  Track? byId(String id) {
+    final rows = _raw.select('SELECT * FROM tracks WHERE id = ?', [id]);
+    if (rows.isEmpty) return null;
+    return _hydrate(rows).single;
+  }
+
+  List<Track> byIds(Iterable<String> ids) {
+    final list = ids.toList();
+    if (list.isEmpty) return const [];
+    final placeholders = List.filled(list.length, '?').join(',');
+    final rows =
+        _raw.select('SELECT * FROM tracks WHERE id IN ($placeholders)', list);
+    final byId = {for (final track in _hydrate(rows)) track.id: track};
+    // Preserve the caller's order, which is the playlist order.
+    return [
+      for (final id in list)
+        if (byId[id] != null) byId[id]!,
+    ];
+  }
+
+  /// Looks up a track by its source, used to avoid importing duplicates.
+  Track? bySource(SourceRef source) {
+    final rows = _raw.select(
+      'SELECT * FROM tracks WHERE source_provider = ? AND source_id = ?',
+      [source.provider, source.id],
+    );
+    return rows.isEmpty ? null : _hydrate(rows).single;
+  }
+
+  /// Runs [query] against the database.
+  ///
+  /// This is the SQL counterpart of [LibraryQuery.matches], which is the
+  /// reference implementation. The two must stay in agreement: any change to
+  /// the filtering rules belongs in both, and `LibraryQuery.matches` is unit
+  /// tested in `xplay_core`.
+  List<Track> search(LibraryQuery query, {int? limit, int offset = 0}) {
+    final where = <String>['t.deleted = 0'];
+    final params = <Object?>[];
+
+    if (query.downloadedOnly) where.add('t.audio_path IS NOT NULL');
+    if (query.favouritesOnly) where.add('t.favorite = 1');
+
+    if (query.variants.isNotEmpty) {
+      final placeholders = List.filled(query.variants.length, '?').join(',');
+      where.add('t.variant IN ($placeholders)');
+      params.addAll(query.variants.map((variant) => variant.name));
+    }
+
+    void addTagFilter(String kind, Set<String> values) {
+      if (values.isEmpty) return;
+      final placeholders = List.filled(values.length, '?').join(',');
+      where.add(
+        'EXISTS (SELECT 1 FROM track_tags tt WHERE tt.track_id = t.id '
+        "AND tt.kind = '$kind' "
+        'AND tt.value COLLATE NOCASE IN ($placeholders))',
+      );
+      params.addAll(values);
+    }
+
+    addTagFilter(TagKind.genre, query.genres);
+    addTagFilter(TagKind.mood, query.moods);
+    addTagFilter(TagKind.artist, query.artists);
+
+    final needle = query.text.trim();
+    if (needle.isNotEmpty) {
+      // LIKE with a leading wildcard cannot use an index. For a personal
+      // library this stays well under a millisecond; if it ever matters, this
+      // is the one place to swap in FTS5.
+      where.add(
+        '(t.title LIKE ?1 ESCAPE \'\\\' '
+        'OR t.artist LIKE ?1 ESCAPE \'\\\' '
+        'OR t.album LIKE ?1 ESCAPE \'\\\' '
+        'OR t.additional_artists LIKE ?1 ESCAPE \'\\\')',
+      );
+      params.add('%${_escapeLike(needle)}%');
+    }
+
+    final sql = StringBuffer('SELECT t.* FROM tracks t WHERE ')
+      ..write(where.join(' AND '))
+      ..write(' ORDER BY ${_orderBy(query.sort)}');
+    if (limit != null) sql.write(' LIMIT $limit OFFSET $offset');
+
+    return _hydrate(_raw.select(sql.toString(), params));
+  }
+
+  /// Distinct values for a facet, with counts, most common first.
+  List<FacetCount> facets(String kind) {
+    final rows = _raw.select(
+      '''
+      SELECT tt.value AS value, COUNT(*) AS n
+      FROM track_tags tt
+      JOIN tracks t ON t.id = tt.track_id
+      WHERE tt.kind = ? AND t.deleted = 0
+      GROUP BY tt.value COLLATE NOCASE
+      ORDER BY n DESC, tt.value COLLATE NOCASE ASC
+      ''',
+      [kind],
+    );
+    return [
+      for (final row in rows)
+        FacetCount(value: row.string('value'), count: row.integer('n')),
+    ];
+  }
+
+  int countAll({bool downloadedOnly = false}) {
+    final rows = _raw.select(
+      'SELECT COUNT(*) AS n FROM tracks WHERE deleted = 0'
+      '${downloadedOnly ? ' AND audio_path IS NOT NULL' : ''}',
+    );
+    return rows.first.integer('n');
+  }
+
+  /// Total bytes of downloaded audio, for the storage readout in Settings.
+  ///
+  /// Counts each file once. Tracks cut from one long recording all point at
+  /// the same file, and summing their sizes naively would report a two-hour
+  /// mix thirty times over.
+  int totalAudioBytes() {
+    final rows = _raw.select(
+      '''
+      SELECT COALESCE(SUM(audio_size), 0) AS n FROM (
+        SELECT audio_path, MAX(audio_size) AS audio_size
+        FROM tracks
+        WHERE deleted = 0 AND audio_path IS NOT NULL
+        GROUP BY audio_path
+      )
+      ''',
+    );
+    return rows.first.integer('n');
+  }
+
+  /// A downloaded track that shares [source]'s underlying recording.
+  ///
+  /// Used when importing chapters: the first chapter downloads the file, and
+  /// every later one attaches to it instead of fetching the same two hours of
+  /// audio again.
+  Track? downloadedSharingSource(SourceRef source) {
+    final rows = _raw.select(
+      '''
+      SELECT * FROM tracks
+      WHERE source_provider = ?
+        AND (source_id = ? OR source_id LIKE ?)
+        AND audio_path IS NOT NULL
+        AND deleted = 0
+      LIMIT 1
+      ''',
+      [source.provider, source.baseId, '${source.baseId}#%'],
+    );
+    return rows.isEmpty ? null : _hydrate(rows).single;
+  }
+
+  /// How many live tracks reference [relativePath].
+  ///
+  /// The download is only safe to delete when this reaches zero.
+  int countUsingAudioPath(String relativePath) {
+    final rows = _raw.select(
+      'SELECT COUNT(*) AS n FROM tracks '
+      'WHERE audio_path = ? AND deleted = 0',
+      [relativePath],
+    );
+    return rows.first.integer('n');
+  }
+
+  /// Variants recorded for [parentTrackId], so the versions screen can show
+  /// which ones are already in the library.
+  List<Track> variantsOf(String parentTrackId) => _hydrate(
+        _raw.select(
+          'SELECT * FROM tracks WHERE parent_track_id = ? AND deleted = 0',
+          [parentTrackId],
+        ),
+      );
+
+  // ------------------------------------------------------------------- sync
+
+  /// Rows changed locally since the last successful push.
+  List<Track> dirty({int limit = 500}) => _hydrate(
+        _raw.select(
+          'SELECT * FROM tracks WHERE dirty = 1 ORDER BY updated_at LIMIT ?',
+          [limit],
+        ),
+      );
+
+  void clearDirty(Iterable<String> ids) {
+    final list = ids.toList();
+    if (list.isEmpty) return;
+    final placeholders = List.filled(list.length, '?').join(',');
+    _raw.execute(
+      'UPDATE tracks SET dirty = 0 WHERE id IN ($placeholders)',
+      list,
+    );
+  }
+
+  /// Applies a track received from the server, merging with any local copy.
+  ///
+  /// Returns true when the local row actually changed, so the caller knows
+  /// whether to refresh the UI.
+  bool applyRemote(Track remote) {
+    final local = byId(remote.id);
+    if (local == null) {
+      // Preserve nothing: the file simply is not downloaded on this device.
+      upsert(remote, dirty: false);
+      return true;
+    }
+
+    final merged = SyncMerge.track(local, remote);
+    // File locations never travel between devices, so whatever this device
+    // knows about local audio and artwork always wins.
+    final withLocalFiles = merged.copyWith(
+      audio: local.audio,
+      artworkPath: local.artworkPath,
+      updatedAt: merged.updatedAt,
+    );
+
+    // If the merge produced exactly what we already had, do not touch the row:
+    // that would mark it dirty and cause a pointless push next sync.
+    if (_isSameAs(local, withLocalFiles)) return false;
+
+    // The merged result already reflects the server, so it is only dirty when
+    // the local side won and therefore still needs pushing.
+    final localWon = merged.updatedAt.isAtSameMomentAs(local.updatedAt) &&
+        !local.updatedAt.isAtSameMomentAs(remote.updatedAt);
+    upsert(withLocalFiles, dirty: localWon);
+    return true;
+  }
+
+  bool _isSameAs(Track a, Track b) =>
+      a.title == b.title &&
+      a.artist == b.artist &&
+      a.album == b.album &&
+      a.favorite == b.favorite &&
+      a.playCount == b.playCount &&
+      a.deleted == b.deleted &&
+      a.updatedAt.isAtSameMomentAs(b.updatedAt);
+
+  // --------------------------------------------------------------- internal
+
+  /// SQL counterpart of [LibraryQuery.comparator].
+  ///
+  /// Every ordering ends in the same tie-break on title as the comparator
+  /// does, so the two produce identical lists for a library full of tracks
+  /// with the same length, play count or import date.
+  static String _orderBy(TrackSort sort) => switch (sort) {
+        TrackSort.recentlyAdded =>
+          't.added_at DESC, t.title COLLATE NOCASE ASC',
+        TrackSort.titleAsc =>
+          't.title COLLATE NOCASE ASC, t.artist COLLATE NOCASE ASC',
+        TrackSort.artistAsc =>
+          't.artist COLLATE NOCASE ASC, t.title COLLATE NOCASE ASC',
+        TrackSort.albumAsc => 't.album COLLATE NOCASE ASC, '
+            't.track_number ASC, t.title COLLATE NOCASE ASC',
+        // NULLs last: never-played tracks belong at the bottom, not the top.
+        TrackSort.recentlyPlayed => 't.last_played_at IS NULL, '
+            't.last_played_at DESC, t.title COLLATE NOCASE ASC',
+        TrackSort.mostPlayed => 't.play_count DESC, t.title COLLATE NOCASE ASC',
+        TrackSort.longest => 't.duration_ms DESC, t.title COLLATE NOCASE ASC',
+        TrackSort.shortest => 't.duration_ms ASC, t.title COLLATE NOCASE ASC',
+      };
+
+  static String _escapeLike(String input) => input
+      .replaceAll(r'\', r'\\')
+      .replaceAll('%', r'\%')
+      .replaceAll('_', r'\_');
+
+  /// Turns rows into [Track]s, fetching all their tags in one extra query
+  /// rather than one query per track.
+  List<Track> _hydrate(ResultSet rows) {
+    if (rows.isEmpty) return const [];
+
+    final ids = [for (final row in rows) row.string('id')];
+    final placeholders = List.filled(ids.length, '?').join(',');
+    final tagRows = _raw.select(
+      'SELECT track_id, kind, value FROM track_tags '
+      'WHERE track_id IN ($placeholders)',
+      ids,
+    );
+
+    final genres = <String, Set<String>>{};
+    final moods = <String, Set<String>>{};
+    for (final row in tagRows) {
+      final trackId = row.string('track_id');
+      final value = row.string('value');
+      switch (row.string('kind')) {
+        case TagKind.genre:
+          genres.putIfAbsent(trackId, () => <String>{}).add(value);
+        case TagKind.mood:
+          moods.putIfAbsent(trackId, () => <String>{}).add(value);
+        // Artist tags exist for filtering only; the columns drive display.
+      }
+    }
+
+    return [
+      for (final row in rows)
+        _fromRow(
+          row,
+          genres: genres[row.string('id')] ?? const {},
+          moods: moods[row.string('id')] ?? const {},
+        ),
+    ];
+  }
+
+  static Track _fromRow(
+    Row row, {
+    required Set<String> genres,
+    required Set<String> moods,
+  }) {
+    final audioPath = row.stringOrNull('audio_path');
+    final provider = row.stringOrNull('source_provider');
+
+    return Track(
+      id: row.string('id'),
+      title: row.string('title'),
+      artist: row.string('artist'),
+      additionalArtists: _decodeArtists(row.stringOrNull('additional_artists')),
+      album: row.stringOrNull('album'),
+      trackNumber: row.integerOrNull('track_number'),
+      year: row.integerOrNull('year'),
+      duration: Duration(milliseconds: row.integer('duration_ms')),
+      genres: genres,
+      moods: moods,
+      variant: TrackVariant.fromName(row.stringOrNull('variant')),
+      parentTrackId: row.stringOrNull('parent_track_id'),
+      source: provider == null
+          ? null
+          : SourceRef(
+              provider: provider,
+              id: row.stringOrNull('source_id') ?? '',
+              url: row.stringOrNull('source_url'),
+            ),
+      audio: audioPath == null
+          ? null
+          : LocalAudio(
+              relativePath: audioPath,
+              codec: AudioCodec.fromName(row.stringOrNull('audio_codec')),
+              bitrateKbps: row.integer('audio_bitrate'),
+              sizeBytes: row.integer('audio_size'),
+              quality: AudioQuality.fromId(row.stringOrNull('audio_quality')),
+              downloadedAt: row.dateTimeOrNull('audio_downloaded_at') ??
+                  DateTime.now().toUtc(),
+              sampleRate: row.integerOrNull('audio_sample_rate') ?? 48000,
+              channels: row.integerOrNull('audio_channels') ?? 2,
+              clipStart: _durationOrNull(row.integerOrNull('audio_clip_start_ms')),
+              clipEnd: _durationOrNull(row.integerOrNull('audio_clip_end_ms')),
+            ),
+      artworkPath: row.stringOrNull('artwork_path'),
+      artworkUrl: row.stringOrNull('artwork_url'),
+      favorite: row.boolean('favorite'),
+      playCount: row.integer('play_count'),
+      lastPlayedAt: row.dateTimeOrNull('last_played_at'),
+      addedAt: row.dateTime('added_at'),
+      updatedAt: row.dateTime('updated_at'),
+      deleted: row.boolean('deleted'),
+    );
+  }
+
+  static Duration? _durationOrNull(int? milliseconds) =>
+      milliseconds == null ? null : Duration(milliseconds: milliseconds);
+
+  static List<String> _decodeArtists(String? raw) {
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) return decoded.cast<String>();
+    } on FormatException {
+      // A corrupt value should not take down the whole library view.
+    }
+    return const [];
+  }
+}

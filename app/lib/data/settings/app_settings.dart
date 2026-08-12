@@ -1,0 +1,292 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:xplay_core/xplay_core.dart';
+
+import '../../core/app_log.dart';
+import '../../core/ids.dart';
+import '../db/app_database.dart';
+
+/// Which palette the app uses.
+///
+/// Mirrors Flutter's `ThemeMode` rather than reusing it so that this file, and
+/// the settings row it drives, stay free of a Material import.
+enum AppThemeMode {
+  system('Match system'),
+  light('Light'),
+  dark('Dark');
+
+  const AppThemeMode(this.label);
+
+  final String label;
+
+  static AppThemeMode fromName(String? name) => AppThemeMode.values.firstWhere(
+        (mode) => mode.name == name,
+        orElse: () => AppThemeMode.system,
+      );
+}
+
+/// Everything the app remembers between launches.
+///
+/// One immutable object rather than scattered keys: the whole thing is read
+/// once at startup and written as a single JSON row, so a save can never leave
+/// half the settings updated.
+@immutable
+class AppSettings {
+  const AppSettings({
+    required this.deviceId,
+    this.volume = 0.7,
+    this.volumeRangeDb = 60,
+    this.repeat = RepeatMode.off,
+    this.shuffle = ShuffleMode.off,
+    this.equalizer,
+    this.tempo = TempoSettings.normal,
+    this.reverb = ReverbSettings.off,
+    this.downloadQuality = AudioQuality.high,
+    this.maxConcurrentDownloads = 3,
+    this.mediaRootOverride,
+    this.autoFetchLyrics = true,
+    this.autoFetchArtwork = true,
+    this.librarySort = TrackSort.recentlyAdded,
+    this.themeMode = AppThemeMode.system,
+    this.syncServerUrl,
+    this.syncUsername,
+    this.syncToken,
+    this.allowInsecureSync = false,
+    this.deviceName = 'XPlay',
+    this.spotifyClientId,
+    this.spotifyClientSecret,
+  });
+
+  /// Stable per-install identifier used by the sync server.
+  final String deviceId;
+  final String deviceName;
+
+  /// Slider position in 0..1, not amplitude. [VolumeCurve] maps it.
+  final double volume;
+
+  /// How steep the volume curve is, in decibels of travel.
+  final double volumeRangeDb;
+
+  final RepeatMode repeat;
+  final ShuffleMode shuffle;
+
+  /// Null means "never configured", which is treated as flat and disabled.
+  final EqualizerSettings? equalizer;
+  final TempoSettings tempo;
+  final ReverbSettings reverb;
+
+  final AudioQuality downloadQuality;
+  final int maxConcurrentDownloads;
+
+  /// Custom library location, or null for the platform default.
+  final String? mediaRootOverride;
+
+  final bool autoFetchLyrics;
+  final bool autoFetchArtwork;
+  final TrackSort librarySort;
+
+  /// Light, dark, or whatever the OS is set to. Defaults to following the OS.
+  final AppThemeMode themeMode;
+
+  final String? syncServerUrl;
+  final String? syncUsername;
+
+  /// Bearer token from the last successful login. Not a password.
+  final String? syncToken;
+
+  /// Opt-in to sending credentials over plain http, for trusted LANs.
+  final bool allowInsecureSync;
+
+  /// Spotify app credentials from the user's own developer dashboard.
+  ///
+  /// Client Credentials flow only: this reads public playlist contents and
+  /// never signs in to, or touches, the user's Spotify account.
+  final String? spotifyClientId;
+  final String? spotifyClientSecret;
+
+  bool get hasSpotifyCredentials =>
+      (spotifyClientId?.isNotEmpty ?? false) &&
+      (spotifyClientSecret?.isNotEmpty ?? false);
+
+  EqualizerSettings get equalizerOrFlat => equalizer ?? EqualizerSettings.flat;
+
+  VolumeCurve get volumeCurve => VolumeCurve(dynamicRangeDb: volumeRangeDb);
+
+  bool get hasSyncServer =>
+      syncServerUrl != null && syncServerUrl!.trim().isNotEmpty;
+
+  bool get isSignedIn => hasSyncServer && (syncToken?.isNotEmpty ?? false);
+
+  AppSettings copyWith({
+    double? volume,
+    double? volumeRangeDb,
+    RepeatMode? repeat,
+    ShuffleMode? shuffle,
+    EqualizerSettings? equalizer,
+    TempoSettings? tempo,
+    ReverbSettings? reverb,
+    AudioQuality? downloadQuality,
+    int? maxConcurrentDownloads,
+    Object? mediaRootOverride = _unset,
+    bool? autoFetchLyrics,
+    bool? autoFetchArtwork,
+    TrackSort? librarySort,
+    AppThemeMode? themeMode,
+    Object? syncServerUrl = _unset,
+    Object? syncUsername = _unset,
+    Object? syncToken = _unset,
+    bool? allowInsecureSync,
+    String? deviceName,
+    Object? spotifyClientId = _unset,
+    Object? spotifyClientSecret = _unset,
+  }) =>
+      AppSettings(
+        deviceId: deviceId,
+        deviceName: deviceName ?? this.deviceName,
+        volume: volume ?? this.volume,
+        volumeRangeDb: volumeRangeDb ?? this.volumeRangeDb,
+        repeat: repeat ?? this.repeat,
+        shuffle: shuffle ?? this.shuffle,
+        equalizer: equalizer ?? this.equalizer,
+        tempo: tempo ?? this.tempo,
+        reverb: reverb ?? this.reverb,
+        downloadQuality: downloadQuality ?? this.downloadQuality,
+        maxConcurrentDownloads:
+            maxConcurrentDownloads ?? this.maxConcurrentDownloads,
+        mediaRootOverride: mediaRootOverride == _unset
+            ? this.mediaRootOverride
+            : mediaRootOverride as String?,
+        autoFetchLyrics: autoFetchLyrics ?? this.autoFetchLyrics,
+        autoFetchArtwork: autoFetchArtwork ?? this.autoFetchArtwork,
+        librarySort: librarySort ?? this.librarySort,
+        themeMode: themeMode ?? this.themeMode,
+        syncServerUrl: syncServerUrl == _unset
+            ? this.syncServerUrl
+            : syncServerUrl as String?,
+        syncUsername:
+            syncUsername == _unset ? this.syncUsername : syncUsername as String?,
+        syncToken: syncToken == _unset ? this.syncToken : syncToken as String?,
+        allowInsecureSync: allowInsecureSync ?? this.allowInsecureSync,
+        spotifyClientId: spotifyClientId == _unset
+            ? this.spotifyClientId
+            : spotifyClientId as String?,
+        spotifyClientSecret: spotifyClientSecret == _unset
+            ? this.spotifyClientSecret
+            : spotifyClientSecret as String?,
+      );
+
+  Map<String, Object?> toJson() => {
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'volume': volume,
+        'volumeRangeDb': volumeRangeDb,
+        'repeat': repeat.name,
+        'shuffle': shuffle.name,
+        if (equalizer != null) 'equalizer': equalizer!.toJson(),
+        'tempo': tempo.toJson(),
+        'reverb': reverb.toJson(),
+        'downloadQuality': downloadQuality.id,
+        'maxConcurrentDownloads': maxConcurrentDownloads,
+        if (mediaRootOverride != null) 'mediaRootOverride': mediaRootOverride,
+        'autoFetchLyrics': autoFetchLyrics,
+        'autoFetchArtwork': autoFetchArtwork,
+        'librarySort': librarySort.name,
+        'themeMode': themeMode.name,
+        if (syncServerUrl != null) 'syncServerUrl': syncServerUrl,
+        if (syncUsername != null) 'syncUsername': syncUsername,
+        if (syncToken != null) 'syncToken': syncToken,
+        'allowInsecureSync': allowInsecureSync,
+        if (spotifyClientId != null) 'spotifyClientId': spotifyClientId,
+        if (spotifyClientSecret != null)
+          'spotifyClientSecret': spotifyClientSecret,
+      };
+
+  static AppSettings fromJson(Map<String, Object?> json) => AppSettings(
+        deviceId: json['deviceId'] as String? ?? Ids.uuid(),
+        deviceName: json['deviceName'] as String? ?? 'XPlay',
+        volume: (json['volume'] as num?)?.toDouble().clamp(0.0, 1.0) ?? 0.7,
+        volumeRangeDb:
+            (json['volumeRangeDb'] as num?)?.toDouble().clamp(20.0, 100.0) ?? 60,
+        repeat: RepeatMode.fromName(json['repeat'] as String?),
+        shuffle: ShuffleMode.fromName(json['shuffle'] as String?),
+        equalizer: json['equalizer'] == null
+            ? null
+            : EqualizerSettings.fromJson(
+                (json['equalizer']! as Map).cast<String, Object?>(),
+              ),
+        tempo: json['tempo'] == null
+            ? TempoSettings.normal
+            : TempoSettings.fromJson(
+                (json['tempo']! as Map).cast<String, Object?>(),
+              ),
+        reverb: json['reverb'] == null
+            ? ReverbSettings.off
+            : ReverbSettings.fromJson(
+                (json['reverb']! as Map).cast<String, Object?>(),
+              ),
+        downloadQuality: AudioQuality.fromId(json['downloadQuality'] as String?),
+        maxConcurrentDownloads:
+            (json['maxConcurrentDownloads'] as num?)?.toInt().clamp(1, 8) ?? 3,
+        mediaRootOverride: json['mediaRootOverride'] as String?,
+        autoFetchLyrics: json['autoFetchLyrics'] as bool? ?? true,
+        autoFetchArtwork: json['autoFetchArtwork'] as bool? ?? true,
+        librarySort: TrackSort.fromName(json['librarySort'] as String?),
+        themeMode: AppThemeMode.fromName(json['themeMode'] as String?),
+        syncServerUrl: json['syncServerUrl'] as String?,
+        syncUsername: json['syncUsername'] as String?,
+        syncToken: json['syncToken'] as String?,
+        allowInsecureSync: json['allowInsecureSync'] as bool? ?? false,
+        spotifyClientId: json['spotifyClientId'] as String?,
+        spotifyClientSecret: json['spotifyClientSecret'] as String?,
+      );
+
+  /// Defaults for a fresh install.
+  static AppSettings initial() => AppSettings(deviceId: Ids.uuid());
+}
+
+const Object _unset = Object();
+
+/// Loads and saves [AppSettings] in the database.
+class SettingsStore {
+  SettingsStore(this._db);
+
+  final AppDatabase _db;
+
+  static const String _tag = 'settings';
+  static const String _key = 'app';
+
+  /// Reads settings, falling back to defaults if absent or unreadable.
+  ///
+  /// A corrupt settings row must never stop the app from starting: the user
+  /// would lose access to their whole library over a preference.
+  AppSettings load() {
+    final rows =
+        _db.raw.select('SELECT value FROM settings WHERE key = ?', [_key]);
+    if (rows.isEmpty) {
+      final fresh = AppSettings.initial();
+      save(fresh);
+      log.info(_tag, 'created default settings');
+      return fresh;
+    }
+
+    try {
+      final decoded = jsonDecode(rows.first.string('value'));
+      return AppSettings.fromJson((decoded as Map).cast<String, Object?>());
+    } catch (error, stackTrace) {
+      log.error(_tag, 'settings unreadable, resetting to defaults', error,
+          stackTrace);
+      final fresh = AppSettings.initial();
+      save(fresh);
+      return fresh;
+    }
+  }
+
+  void save(AppSettings settings) {
+    _db.raw.execute(
+      'INSERT INTO settings (key, value) VALUES (?, ?) '
+      'ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+      [_key, jsonEncode(settings.toJson())],
+    );
+  }
+}

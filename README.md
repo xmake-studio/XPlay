@@ -1,0 +1,456 @@
+# XPlay
+
+A music player for Windows and Android: everything stored locally, no
+subscriptions, no streaming, no telemetry. Import from YouTube and Spotify,
+download once at a quality you choose, and sync the library between your
+devices through a server you run yourself.
+
+---
+
+## Why it is built this way
+
+A few decisions shape everything else.
+
+**Downloads are never transcoded.** YouTube already serves Opus at roughly 50,
+70 and 160 kbps. XPlay copies the stream it wants straight to disk. Opus at
+160 kbps matches MP3 320 for quality at about half the size, so there is
+nothing to gain from re-encoding and plenty to lose. It also means the
+download screen can show a real byte total instead of a guess, because the
+source reports exact stream sizes.
+
+**One long video is downloaded once.** Compilation videos with a track list in
+the description are split into separate tracks that all point into the same
+file with their own start and end offsets. No ffmpeg, no bundled encoder, no
+thirty copies of the same two hours of audio.
+
+**Audio never leaves your devices.** The sync server holds the track list,
+track details and source links — not the music. That is what lets a library far
+larger than a small VPS's disk sync happily through one.
+
+**No animations except scrolling and the playing marker.** Route transitions
+are instant, ripples are off, `MediaQuery.disableAnimations` is set app-wide —
+which collapses Flutter's implicit animations to zero duration — and even
+switching theme is a cut rather than a 200 ms cross-fade.
+
+The one exception is the three little bars on whatever is playing, in the track
+list and on the playlist the queue came from. Held still they are
+indistinguishable from an icon, and "which of these forty rows is the one I am
+listening to" is the question they exist to answer. They are driven by an
+explicit controller with `AnimationBehavior.preserve`, because the app-wide
+`disableAnimations` would otherwise run them twenty times too fast rather than
+not at all. A widget test can freeze them with `stillPlayingBars()`: an
+animation that never settles turns `pumpAndSettle` into a timeout.
+
+**One palette, two brightnesses.** Every colour is named once, as a role
+(`textSecondary`, `accentWash`), and a widget asks the theme for it rather than
+hard-coding a hex value. That is what lets the same screens render in light or
+dark. XPlay follows the OS by default; *Settings → Appearance* overrides it.
+
+**Errors are written for a person.** Every failure carries a plain-language
+message *and* a hint about what to do. Layers below the UI never throw raw
+exceptions across their boundary.
+
+---
+
+## Layout
+
+```
+XPlay/
+├─ packages/xplay_core/   Pure Dart domain layer. No Flutter, no I/O.
+│                         Shared verbatim by the app and the server, which is
+│                         what stops their idea of a "track" drifting apart.
+├─ app/                   Flutter app for Windows and Android.
+├─ server/                Sync server. Compiles to one native binary.
+└─ tool/                  Setup scripts.
+```
+
+### Inside `app/lib`
+
+| Directory    | Holds                                                     |
+|--------------|-----------------------------------------------------------|
+| `core/`      | Theme, formatting, ids, logging. No feature logic.        |
+| `data/`      | SQLite DAOs, file storage, settings, repositories.        |
+| `sources/`   | External providers behind small interfaces.               |
+| `downloads/` | Queue runner and the byte-level downloader.               |
+| `imports/`   | Turning a pasted link into library entries.               |
+| `playback/`  | Audio engine, DSP, queue orchestration, OS media controls.|
+| `sync/`      | Client half of the sync protocol.                         |
+| `features/`  | One directory per screen.                                 |
+| `ui/`        | Shell and shared widgets.                                 |
+
+Dependencies point downward only: `features` may use `data`, `data` never uses
+`features`.
+
+---
+
+## Setup
+
+Requires **Flutter 3.44+**. On Windows you also need Visual Studio with the
+*Desktop development with C++* workload, and Developer Mode enabled
+(`start ms-settings:developers`) so Flutter can create plugin symlinks.
+
+```bash
+git clone <your-repo> XPlay && cd XPlay
+```
+
+For Android, without installing Android Studio:
+
+```bash
+powershell -ExecutionPolicy Bypass -File tool/install-android-sdk.ps1
+```
+
+The script stops and tells you what to run if the SDK licences have not been
+accepted yet — that step has to be done by a person:
+
+```bash
+D:\dev\android-sdk\cmdline-tools\latest\bin\sdkmanager.bat --licenses --sdk_root="D:\dev\android-sdk"
+```
+
+Building the Windows app also needs a Rust toolchain, because the Windows
+media-key integration (`smtc_windows`) is a Rust plugin. Nothing Rust ships
+inside the app:
+
+```bash
+winget install --id Rustlang.Rustup -e
+```
+
+### Run it
+
+The quickest path is the packaging script, which builds and then copies the
+result somewhere you can actually find:
+
+```bash
+powershell -ExecutionPolicy Bypass -File tool/package-windows.ps1
+```
+
+That produces `dist\windows\xplay.exe`. Double-click it, or make a shortcut.
+Copy the **whole** `dist\windows` folder if you move it — the exe needs the
+DLLs and `data` folder beside it.
+
+To build by hand instead, note that `cd app && flutter ...` does **not** work
+in Windows PowerShell: `&&` is a parse error there. Use two commands.
+
+```bash
+cd app
+```
+
+```bash
+flutter run -d windows
+```
+
+Flutter leaves its own output at
+`app\build\windows\x64\runner\Release\xplay.exe`, which is why it looks like
+nothing was produced if you only check the project root.
+
+For Android:
+
+```bash
+flutter build apk --release --split-per-abi
+```
+
+APKs land in `app\build\app\outputs\flutter-apk\`. Install
+`app-arm64-v8a-release.apk` on any phone from the last several years.
+
+### If the build or launch fails
+
+**"Building with plugins requires symlink support"** — turn on Developer Mode
+(`start ms-settings:developers`).
+
+**Rust or cargo not found** — `smtc_windows` is a Rust plugin. Install rustup
+and open a new terminal so `%USERPROFILE%\.cargo\bin` is on PATH.
+
+**"Couldn't resolve native function 'sqlite3_initialize'"** — `build\native_assets`
+was deleted or is stale. It holds the mapping from sqlite3's FFI asset to its
+DLL, and nothing regenerates it on an incremental build. Fix with a clean
+rebuild:
+
+```bash
+flutter clean
+```
+
+```bash
+flutter build windows --release
+```
+
+**libmpv "Integrity check failed"** — CMake's downloader silently wrote a
+zero-byte file. Delete
+`app\build\windows\x64\mpv-dev-*.7z` and build again. XPlay downloads a second,
+larger libmpv of its own; if that one is the one complaining the message names
+it, and the fix is the same file in the same folder.
+
+**The effects sheet says the reverb is unavailable, on Windows** — the bundle
+is running `media_kit`'s libmpv rather than the full one. Check
+*Settings → Diagnostics* for the line naming the backend, and rebuild: the swap
+happens at install time, so a bundle assembled before that change keeps the old
+DLL.
+
+### Tests
+
+```bash
+cd packages/xplay_core && dart test
+```
+
+```bash
+cd app && flutter test
+```
+
+```bash
+cd server && dart test
+```
+
+The app's suite runs offline and deterministically. It uses a real in-memory
+SQLite database, the real repository, the real queue runner and the real
+byte-level downloader against a throwaway media root — only the providers and
+the audio backend are faked, because those are the only genuine seams. Shared
+setup lives in `app/test/support/`.
+
+A second suite talks to the live services. It is skipped by default so an
+outage at YouTube never looks like a broken build:
+
+```bash
+cd app && flutter test test/manual --run-skipped
+```
+
+That one really downloads tracks end to end and checks the bytes landed. Its
+fixtures are deliberately awkward — a seventy-minute compilation with a
+twenty-track list in its description, imported, split and transferred in full —
+because the interesting YouTube failures only show up past the first megabyte,
+and a test that reads a short prefix passes straight through them.
+
+One suite in there talks to libmpv rather than to the network, because the fake
+audio engine cannot fail the way the real one did, and it skips itself unless
+the Windows app has been built at least once — that build is what downloads
+libmpv.
+
+The filter chains have their own harness, because unit tests cannot reach them:
+they are strings handed to another process, and every mistake in one fails
+silently, leaving an effect that looks switched on and does nothing. It renders
+audio through the real thing and measures what comes out — that a click grows a
+decaying tail, that 0.85x really runs 1.18 times longer with the pitch
+unmoved, that an octave up is 880 Hz. It needs the matching `mpv.exe` from the
+release named in `libmpv_full.cmake`:
+
+```bash
+cd app && dart run tool/verify_dsp.dart /path/to/mpv.com
+```
+
+The Spotify cases need your own app credentials and skip themselves without
+them:
+
+```bash
+$env:XPLAY_SPOTIFY_ID = "..."; $env:XPLAY_SPOTIFY_SECRET = "..."
+```
+
+---
+
+## The sync server
+
+Runs on anything with a few hundred megabytes of RAM. It stores metadata, so
+its disk use stays tiny however large your library gets.
+
+```bash
+cd server
+dart compile exe bin/xplay_server.dart -o xplay-server
+```
+
+Copy the single binary to your VPS, then:
+
+```bash
+./xplay-server adduser yourname
+```
+
+```bash
+./xplay-server serve --database /var/lib/xplay/xplay.db
+```
+
+It binds to `127.0.0.1` by default. **Put HTTPS in front of it** — Caddy or
+nginx as a reverse proxy. The app refuses to send your password over plain
+`http` to anything other than localhost unless you explicitly opt in, and that
+refusal is there for a reason.
+
+Then in the app: *Settings → Sync*, enter the address, username and password.
+
+### Security
+
+- Passwords hashed with PBKDF2-HMAC-SHA256, 210 000 iterations, per-password salt.
+- Session tokens are stored **hashed**; a stolen database cannot be used to impersonate anyone.
+- Unknown usernames and wrong passwords produce byte-identical responses, so the API never reveals which accounts exist.
+- Repeated failures lock an account out for fifteen minutes.
+- No endpoint that touches data is reachable without a valid token.
+- Changing a password signs out every device.
+- Uploads are refused unless an explicit per-account quota is set.
+
+### Commands
+
+| Command                              | Does                                        |
+|--------------------------------------|---------------------------------------------|
+| `serve`                              | Runs the server                             |
+| `adduser <name> [--quota MB]`        | Creates an account                          |
+| `passwd <name>`                      | Changes a password, signs out all devices   |
+| `quota <name> <MB>`                  | Sets the upload allowance                   |
+| `users`                              | Lists accounts and their usage              |
+
+---
+
+## Importing
+
+| Paste this                        | XPlay does                                            |
+|-----------------------------------|-------------------------------------------------------|
+| A YouTube video link              | Imports one track                                     |
+| A YouTube playlist link           | Imports the whole playlist, optionally as a playlist  |
+| A long video with a track list    | Offers three ways to treat it — see below             |
+| A Spotify playlist / album / track| Reads the track list, then finds each song to download|
+| Anything else                     | Searches, and you pick                                |
+
+Everything is ticked when the preview appears, and you can untick whatever you
+do not want before importing — for a playlist, a compilation or a search alike.
+
+Local files go through *Add files*, where the title and artist are guessed from
+the filename and you can correct them before importing.
+
+### One long video with a track list
+
+Three choices, because the obvious one is not always the right one:
+
+**Keep as one track** — the video becomes a single entry.
+
+**Split by timecodes** — the video is downloaded once and each song plays a
+slice of it. Exact, and by far the smallest download.
+
+**Use the track list only** — reads the names out of the description and finds
+each song at its own source, ignoring the video entirely. Timecodes in a
+description are typed by hand and are routinely a second or two out, and plenty
+of mixes are beat-matched or cross-faded so there is no clean cut to make at
+all. Both are barely noticeable played in order and ruinous on shuffle, where
+every track starts with the tail of whatever preceded it in the mix. This costs
+a bigger download and gets you separate, whole recordings.
+
+Spotify needs your own app credentials from
+[developer.spotify.com](https://developer.spotify.com) — free, and set in
+*Settings → Imports*. XPlay uses the Client Credentials flow: it reads public
+playlist contents and never signs in to your account.
+
+---
+
+## Notable pieces
+
+**Volume** uses a decibel curve rather than a linear one. At the halfway point
+the slider sits at −30 dB, roughly a third of the perceived loudness of full
+scale, so the whole travel is useful instead of just the top fifth.
+
+**Shuffle** has four modes: off, plain random, a smart shuffle that keeps the
+same artist apart, and a "rediscover" mode weighted toward tracks you have
+played least.
+
+**Effects** are realtime: a ten-band equaliser at the ISO frequencies, playback
+speed, pitch in semitones, and a reverb. Speed and pitch are independent — turn
+pitch preservation off and slowing a track lowers its key like tape, which is
+what people usually want for slowed edits.
+
+All of it is one libavfilter graph plus mpv's `speed` property, handed to
+libmpv. XPlay owns that graph exclusively, because `media_kit`'s own
+`setRate`/`setPitch` write the same property and would silently wipe the EQ.
+
+*Windows bundles its own libmpv*, from the same build the official Windows mpv
+ships, and that is why: the audio-only libmpv `media_kit` provides has exactly
+one usable audio filter compiled in. It has no `rubberband`, so the best
+stretcher available is `scaletempo2`, which warbles on dense music; and nothing
+in it can delay a sample, which is the one thing a reverb cannot be built
+without. The swap costs about 100 MB in the installed bundle. See
+`app/windows/libmpv_full.cmake`.
+
+**Changing speed** therefore goes down whichever of three paths fits, because
+they are not interchangeable:
+
+| What you asked for | How it is done | Why |
+| --- | --- | --- |
+| Speed, pitch preserved | `rubberband` | Phase-vocoded; no chopping |
+| Speed *and* pitch together (tape) | Resampling | Exact — no stretcher runs at all |
+| Pitch in semitones, tempo held | `rubberband`, same pass | One stage instead of two |
+
+Android has no equivalent libmpv to drop in, so it falls back to `scaletempo2`
+and hides the reverb; the app probes the backend at startup rather than
+assuming. *Settings → Diagnostics* says which one it found.
+
+**Reverb** is a convolution against an impulse response XPlay synthesises from
+the settings — decay, size, damping, pre-delay and stereo width — rather than a
+chain of echoes. Echo chains are what a filter graph makes easy, and they sound
+like echoes; a room's impulse response is noise under an envelope, with early
+reflections whose spacing is the size cue and a treble that dies before the
+bass does. Generating it takes a few milliseconds and no audio files ship with
+the app. The five presets are starting points, `Slowed` being the one the
+feature exists for.
+
+Moving a reverb slider rewrites the filter chain, which restarts the convolver,
+so those changes are coalesced to a few a second rather than applied per frame.
+mpv's `af-command` would avoid the rebuild, but it reports failure against this
+build for every filter and command tried, and a control that silently does
+nothing is worse than one that clicks.
+
+**Playlists** are the sidebar. Every one you have is listed down the left under
+*Library*, and settings, downloads and find-music sit as icons beside the
+wordmark rather than as destinations of their own — a music library is made of
+music, not of tools. Hovering a playlist turns its cover into a play button, so
+one can be started without being opened, and opening one happens *inside* the
+shell: the sidebar and the player bar stay exactly where they were.
+
+Imports write a playlist when you leave *Create a playlist* on, and you can make
+your own, rename them, drag tracks into a different order, and add or remove
+tracks from either the row menu or a selection. Deleting a playlist never
+touches the tracks in it.
+
+A playlist's cover is the thumbnail it was imported with, fetched once and
+stored beside the music so it still draws offline. Without one — anything made
+by hand — it is a mosaic of the first four *different* covers among its tracks:
+different, because every chapter cut out of one video carries the same still,
+and four copies of one image is not a preview of anything.
+
+**Space** plays and pauses from anywhere, unless what has focus is a text box,
+where a space is a space.
+
+**Selecting several tracks** works in the library and inside a playlist: press
+*Select tracks*, or long-press a row. Shift-click fills in the run between two
+ticks. A selection can be deleted, downloaded again, added to or taken out of a
+playlist, or sent back for another try at artwork and lyrics.
+
+**Lyrics** come from LRCLIB, time-synced where available, and follow along as
+the track plays. Scroll away and it stops fighting you for control.
+
+Both the lyrics lookup and the cover-art lookup ask several times, with the
+title loosened a step each time. This is not politeness: both services match on
+the literal string, and both answer *nothing at all* for a title still carrying
+a qualifier from its upload. `Never Gonna Give You Up [4K Remaster]` finds no
+lyrics and no cover; `Never Gonna Give You Up` finds both. Video titles are full
+of those, so an exact hit still costs one request and only a miss pays for the
+fallbacks.
+
+**Chapters** are windows onto one file, so playing one means starting libmpv
+partway into a recording — and that start position has to travel *with* the
+file, as mpv's own `start` option. A `seek` issued between opening a file and
+playing it is silently discarded, and playback then begins at zero: every
+chapter plays the first song in the compilation, with the position bar pinned
+at zero until the playhead reaches where the track was meant to begin. Every
+other length and offset in the player is in track coordinates rather than file
+coordinates for the same reason.
+
+**YouTube extraction** does not take the extractor's defaults, and the two
+places it departs are both worth knowing about, because both fail in disguise.
+The library fetches the ordinary watch page before resolving anything, and that
+page now answers a plain HTTP client with a captcha and HTTP 429 — which the
+library reads as rate limiting, so a fresh install reports being throttled
+before it has downloaded a byte. XPlay skips the watch page and asks the
+InnerTube player endpoint directly. Separately, the stream URLs handed to the
+phone and tablet clients serve roughly the first megabyte and then answer 403
+to every byte range past it; the headset client is the one whose URLs still
+serve a whole file, and it only answers when the request carries a visitor id
+fetched from `sw.js_data`. XPlay also walks the file in eight-megabyte ranges
+itself rather than using the library's reader, whose recovery path for a
+refused range goes back through the watch page.
+
+---
+
+## Licensing and use
+
+XPlay downloads from sources you point it at. Whether you may download a given
+track depends on its licence and where you live; that judgment is yours. The
+app has no built-in catalogue and ships no content.

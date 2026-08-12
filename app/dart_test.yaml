@@ -1,0 +1,9 @@
+# Tests tagged `manual` talk to live third-party services. They are skipped by
+# default so the ordinary `flutter test` run stays offline, deterministic and
+# fast, and so a YouTube outage never looks like a broken build.
+#
+# Run them deliberately when touching the download path:
+#   flutter test test/manual --run-skipped
+tags:
+  manual:
+    skip: "live network test — run: flutter test test/manual --run-skipped"

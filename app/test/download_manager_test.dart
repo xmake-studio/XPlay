@@ -1,0 +1,1063 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/domain/download_job.dart';
+import 'package:xplay/providers.dart';
+import 'package:xplay/sources/source_models.dart';
+import 'package:xplay/sources/track_source.dart';
+import 'package:xplay_core/xplay_core.dart';
+
+import 'support/env.dart';
+
+/// End-to-end tests for the download queue.
+///
+/// These run the real runner against a real SQLite database, a real byte-level
+/// downloader and a real media store on a throwaway directory. Only the
+/// provider is faked, so a passing test means bytes really landed on disk and
+/// the library row really points at them.
+void main() {
+  group('a successful download', () {
+    test('writes the file, fills in the library row and completes the job',
+        () async {
+          final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Breaking My Heart',
+        artist: 'Lucas Laze',
+        source: const SourceRef(provider: 'youtube', id: 'h8nwTmCRD0E'),
+      );
+      env.offerStream('h8nwTmCRD0E');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.audio, isNotNull, reason: 'the row must point at a file');
+      expect(
+        File(env.storage.absolutePath(stored.audio!.relativePath)).existsSync(),
+        isTrue,
+        reason: 'the committed file must exist on disk',
+      );
+      expect(stored.audio!.sizeBytes, 1024);
+      expect(stored.audio!.codec, AudioCodec.opus);
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(env.library.audioPath(stored), isNotNull);
+    });
+
+    test('leaves no partial file behind', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'vid1'),
+      );
+      env.offerStream('vid1');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      final partials = Directory('${env.tempRoot.path}/partial')
+          .listSync()
+          .whereType<File>()
+          .toList();
+      expect(partials, isEmpty);
+    });
+
+    test('picks the stream closest to the configured quality', () async {
+      final env = await newTestEnv(downloadQuality: AudioQuality.compact);
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'vid1'),
+      );
+      env.audio.streams['vid1'] = const [
+        StreamCandidate(
+          url: 'a',
+          codec: AudioCodec.opus,
+          bitrateKbps: 50,
+          sizeBytes: 1024,
+          container: 'webm',
+        ),
+        StreamCandidate(
+          url: 'b',
+          codec: AudioCodec.opus,
+          bitrateKbps: 160,
+          sizeBytes: 1024,
+          container: 'webm',
+        ),
+      ];
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      expect(env.library.track(track.id)!.audio!.bitrateKbps, 50);
+    });
+
+    test('skips a track that is already downloaded', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(downloaded: true);
+      expect(env.downloads.enqueue(track), isNull);
+      expect(env.downloads.jobs, isEmpty);
+    });
+
+    test('enqueueing the same track twice keeps one job', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'vid1'),
+      );
+      env.offerStream('vid1');
+
+      final first = env.downloads.enqueue(track);
+      final second = env.downloads.enqueue(track);
+
+      expect(second?.id, first?.id);
+      expect(env.downloads.jobs.length, 1);
+      await env.waitForIdle();
+    });
+  });
+
+  group('failures', () {
+    test('a permanent source failure is reported once and not retried',
+        () async {
+          final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Gone',
+        source: const SourceRef(provider: 'youtube', id: 'dead'),
+      );
+      env.audio.resolveFailures['dead'] =
+          SourceFailure.unavailable(title: 'Gone');
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.stateOf(track.id) == DownloadState.failed,
+        describe: 'the job to fail',
+      );
+
+      final job = env.downloadDao.byTrack(track.id)!;
+      expect(job.attempts, 1, reason: 'a permanent failure must not retry');
+      expect(job.failure!.message, contains('no longer available'));
+      expect(job.failure!.hint, isNotNull);
+      expect(env.audio.resolveCalls, ['dead']);
+    });
+
+    test('a retryable failure is retried up to the attempt limit', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'flaky'),
+      );
+      env.audio.resolveFailures['flaky'] =
+          NetworkFailure.timeout(what: 'YouTube');
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.stateOf(track.id) == DownloadState.failed,
+        describe: 'the job to exhaust its retries',
+      );
+
+      expect(
+        env.downloadDao.byTrack(track.id)!.attempts,
+        DownloadJob.maxAttempts,
+      );
+      expect(env.audio.resolveCalls.length, DownloadJob.maxAttempts);
+    });
+
+    test('being rate limited is retried, not reported as a bug', () async {
+      // The report: "Something went wrong while trying to search YouTube ←
+      // ClientException: Redirect limit exceeded ... google_abuse=...". That is
+      // Google's bot check, not a fault, and the same search worked minutes
+      // later — but as an unexpected failure it was never retried, so the
+      // download died on the spot.
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'limited'),
+      );
+      env.offerStream('limited');
+      env.audio.resolveFailureQueue['limited'] = [
+        const RateLimitFailure(service: 'YouTube'),
+      ];
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(
+        env.audio.resolveCalls,
+        ['limited', 'limited'],
+        reason: 'it backed off and tried again rather than giving up',
+      );
+    });
+
+    test('a transient failure that clears succeeds on a later attempt',
+        () async {
+          final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'blip'),
+      );
+      env.offerStream('blip');
+      env.audio.transientFailures['blip'] = 1;
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(env.library.track(track.id)!.audio, isNotNull);
+    });
+
+    test('a truncated transfer is rejected rather than stored', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'short'),
+      );
+      env.offerStream('short', sizeBytes: 100000);
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.stateOf(track.id) == DownloadState.failed,
+        describe: 'the short transfer to fail',
+      );
+
+      expect(env.library.track(track.id)!.audio, isNull);
+    });
+
+    test('retry() clears the stored failure and runs again', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'later'),
+      );
+      env.audio.resolveFailures['later'] =
+          SourceFailure.unavailable(title: 'Later');
+
+      env.downloads.enqueue(track);
+      await env.waitFor(() => env.stateOf(track.id) == DownloadState.failed);
+
+      env.audio.resolveFailures.remove('later');
+      env.offerStream('later');
+      env.downloads.retry(env.downloadDao.byTrack(track.id)!.id);
+      await env.waitForIdle();
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(env.downloadDao.byTrack(track.id)!.failure, isNull);
+    });
+  });
+
+  group('the queue keeps moving', () {
+    test('a track queued behind two failures still downloads', () async {
+      // Exactly the situation in the bug report: the top of the queue throws,
+      // and everything behind it must still be attempted.
+      final env = await newTestEnv(maxConcurrentDownloads: 1);
+
+      final broken1 = env.addTrack(
+        title: 'Broken one',
+        source: const SourceRef(provider: 'youtube', id: 'bad1'),
+      );
+      final broken2 = env.addTrack(
+        title: 'Broken two',
+        source: const SourceRef(provider: 'youtube', id: 'bad2'),
+      );
+      final good = env.addTrack(
+        title: 'Fine',
+        source: const SourceRef(provider: 'youtube', id: 'good'),
+      );
+
+      env.audio.resolveFailures['bad1'] =
+          NetworkFailure.timeout(what: 'YouTube');
+      env.audio.resolveFailures['bad2'] =
+          SourceFailure.unavailable(title: 'Broken two');
+      env.offerStream('good');
+
+      env.downloads.enqueueAll([broken1, broken2, good]);
+      await env.waitFor(
+        () => env.stateOf(good.id) == DownloadState.completed,
+        describe: 'the third track to download despite the two above it',
+        timeout: const Duration(seconds: 10),
+      );
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(env.stateOf(broken1.id), DownloadState.failed);
+      expect(env.stateOf(broken2.id), DownloadState.failed);
+    });
+
+    test('pausing and resuming finishes the interrupted download', () async {
+      final env = await newTestEnv(maxConcurrentDownloads: 1);
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'slow'),
+      );
+      env.offerStream('slow');
+
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.downloads.activeCount == 1,
+        describe: 'the download to start',
+      );
+
+      env.downloads.pause();
+      gate.complete();
+      await env.waitFor(
+        () => env.downloads.activeCount == 0,
+        describe: 'the paused transfer to unwind',
+      );
+
+      // Nothing may be left parked in a state the runner cannot pick up again.
+      expect(
+        env.stateOf(track.id)!.isActive,
+        isFalse,
+        reason: 'a paused job must not stay in an active state',
+      );
+
+      env.audio.gate = null;
+      env.downloads.resume();
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(env.library.track(track.id)!.audio, isNotNull);
+    });
+
+    test('resuming re-queues everything the pause stopped', () async {
+      final env = await newTestEnv(maxConcurrentDownloads: 3);
+      final tracks = [
+        for (var i = 0; i < 3; i++)
+          env.addTrack(source: SourceRef(provider: 'youtube', id: 'v$i')),
+      ];
+      for (var i = 0; i < 3; i++) {
+        env.offerStream('v$i');
+      }
+
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+
+      env.downloads.enqueueAll(tracks);
+      await env.waitFor(() => env.downloads.activeCount == 3);
+
+      env.downloads.pause();
+      gate.complete();
+      await env.waitFor(() => env.downloads.activeCount == 0);
+
+      env.audio.gate = null;
+      env.downloads.resume();
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      for (final track in tracks) {
+        expect(env.stateOf(track.id), DownloadState.completed, reason: track.id);
+      }
+    });
+
+    test('a job left paused when the app closed is re-queued at startup',
+        () async {
+      final env = await newTestEnv(maxConcurrentDownloads: 1);
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'crashed'),
+      );
+      env.offerStream('crashed');
+
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+      env.downloads.enqueue(track);
+      await env.waitFor(() => env.downloads.activeCount == 1);
+      env.downloads.pause();
+      gate.complete();
+      await env.waitFor(() => env.downloads.activeCount == 0);
+
+      expect(env.stateOf(track.id), DownloadState.paused);
+
+      // The pause flag only ever lived in memory, so the next launch has to
+      // rescue the row itself.
+      expect(env.downloadDao.recoverInterrupted(), 1);
+      expect(env.stateOf(track.id), DownloadState.queued);
+    });
+
+    test('removing an in-flight job does not free its slot early', () async {
+      final env = await newTestEnv(maxConcurrentDownloads: 1);
+      final first = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'one'),
+      );
+      final second = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'two'),
+      );
+      env.offerStream('one');
+      env.offerStream('two');
+
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+      final job = env.downloads.enqueue(first)!;
+      env.downloads.enqueue(second);
+      await env.waitFor(() => env.downloads.activeCount == 1);
+
+      env.downloads.remove(job.id);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(
+        env.downloads.activeCount,
+        1,
+        reason: 'the removed transfer is still unwinding and still holds the '
+            'only slot',
+      );
+
+      gate.complete();
+      env.audio.gate = null;
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+      expect(env.stateOf(second.id), DownloadState.completed);
+    });
+
+    test('a job cancelled by the user does not come back on its own',
+        () async {
+          final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'nope'),
+      );
+      env.offerStream('nope');
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+
+      final job = env.downloads.enqueue(track)!;
+      await env.waitFor(() => env.downloads.activeCount == 1);
+
+      env.downloads.cancel(job.id);
+      gate.complete();
+      await env.waitFor(() => env.downloads.activeCount == 0);
+
+      expect(env.stateOf(track.id), DownloadState.cancelled);
+    });
+
+    test('never starts more jobs than the concurrency limit', () async {
+      final env = await newTestEnv(maxConcurrentDownloads: 2);
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+
+      final tracks = [
+        for (var i = 0; i < 6; i++)
+          env.addTrack(source: SourceRef(provider: 'youtube', id: 'c$i')),
+      ];
+      for (var i = 0; i < 6; i++) {
+        env.offerStream('c$i');
+      }
+
+      env.downloads.enqueueAll(tracks);
+      await env.waitFor(() => env.downloads.activeCount == 2);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(env.downloads.activeCount, 2);
+
+      gate.complete();
+      env.audio.gate = null;
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+      expect(env.downloads.summary.completed, 6);
+    });
+  });
+
+  group('one long recording, many tracks', () {
+    test('chapters share a single download', () async {
+      final env = await newTestEnv();
+      const base = 'mix1';
+      env.offerStream(base, sizeBytes: 1024);
+
+      final chapters = [
+        for (var i = 0; i < 5; i++)
+          env.addTrack(
+            title: 'Chapter $i',
+            duration: const Duration(minutes: 2),
+            source: SourceRef(provider: 'youtube', id: '$base#${i * 120}'),
+          ),
+      ];
+
+      env.downloads.enqueueAll(chapters);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      final paths = {
+        for (final chapter in chapters)
+          env.library.track(chapter.id)!.audio!.relativePath,
+      };
+      expect(paths.length, 1, reason: 'all five must point at the same file');
+      expect(
+        env.audio.downloadCalls.length,
+        1,
+        reason: 'the recording must be fetched exactly once',
+      );
+
+      for (var i = 0; i < chapters.length; i++) {
+        final audio = env.library.track(chapters[i].id)!.audio!;
+        expect(audio.clipStart, Duration(seconds: i * 120));
+        expect(audio.clipEnd, Duration(seconds: i * 120 + 120));
+      }
+    });
+
+    test('every finished chapter announces itself', () async {
+      // The count the library views watch. They read the database once and
+      // hold what they read; the runner writes the finished file straight into
+      // it and has no way to tell them. Without a signal here, a track whose
+      // row said Done was still reported as never downloaded when played, and
+      // quietly queued all over again.
+      final env = await newTestEnv();
+      const base = 'mix2';
+      env.offerStream(base, sizeBytes: 1024);
+
+      final chapters = [
+        for (var i = 0; i < 4; i++)
+          env.addTrack(
+            title: 'Chapter $i',
+            duration: const Duration(minutes: 2),
+            source: SourceRef(provider: 'youtube', id: '$base#${i * 120}'),
+          ),
+      ];
+
+      expect(env.downloads.completions, 0);
+
+      env.downloads.enqueueAll(chapters);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(
+        env.downloads.completions,
+        chapters.length,
+        reason: 'the three that attached to the shared file count too — they '
+            'gained a playable track just as much as the one that pulled it',
+      );
+    });
+
+    test('a broken recording fails its chapters without re-resolving each one',
+        () async {
+          final env = await newTestEnv();
+      const base = 'deadmix';
+      env.audio.resolveFailures[base] =
+          SourceFailure.unavailable(title: 'Dead mix');
+
+      final chapters = [
+        for (var i = 0; i < 6; i++)
+          env.addTrack(
+            title: 'Chapter $i',
+            source: SourceRef(provider: 'youtube', id: '$base#${i * 60}'),
+          ),
+      ];
+
+      env.downloads.enqueueAll(chapters);
+      await env.waitFor(
+        () => chapters.every((c) => env.stateOf(c.id) == DownloadState.failed),
+        describe: 'every chapter to fail',
+        timeout: const Duration(seconds: 10),
+      );
+
+      expect(
+        env.audio.resolveCalls,
+        ['deadmix'],
+        reason: 'the same dead recording must be looked up exactly once, not '
+            'once per chapter',
+      );
+    });
+  });
+
+  group('what the screens are shown afterwards', () {
+    test('a finished download refreshes the library the UI reads', () async {
+      final env = await newTestEnv();
+      final container = ProviderContainer(
+        overrides: [servicesProvider.overrideWithValue(env.services)],
+      );
+      addTearDown(container.dispose);
+
+      final track = env.addTrack(
+        title: 'Waiting for its file',
+        source: const SourceRef(provider: 'youtube', id: 'song'),
+      );
+      env.offerStream('song', sizeBytes: 1024);
+
+      // A screen watching the list, as one always is in the running app, and
+      // holding the answer it got — which at this point says no file.
+      final subscription = container.listen(libraryTracksProvider, (_, _) {});
+      addTearDown(subscription.close);
+      expect(container.read(libraryTracksProvider).single.isDownloaded, isFalse);
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(
+        container.read(libraryTracksProvider).single.isDownloaded,
+        isTrue,
+        reason: 'the screen is still offering the copy it read before the file '
+            'existed, which is what made a downloaded track unplayable',
+      );
+    });
+  });
+
+  group('removal', () {
+    test('remove() takes the row out of the queue', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'r1'),
+      );
+      env.offerStream('r1');
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+
+      final job = env.downloads.enqueue(track)!;
+      await env.waitFor(() => env.downloads.activeCount == 1);
+
+      env.downloads.remove(job.id);
+      expect(env.downloadDao.byId(job.id), isNull);
+      expect(env.downloads.jobs, isEmpty);
+
+      gate.complete();
+      await env.waitFor(() => env.downloads.activeCount == 0);
+      expect(env.library.track(track.id)!.audio, isNull);
+    });
+
+    test('clearFinished keeps failures and pending work', () async {
+      final env = await newTestEnv();
+      final done = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'done'),
+      );
+      final broken = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'brk'),
+      );
+      env.offerStream('done');
+      env.audio.resolveFailures['brk'] =
+          SourceFailure.unavailable(title: 'Broken');
+
+      env.downloads.enqueueAll([done, broken]);
+      await env.waitFor(
+        () =>
+            env.stateOf(done.id) == DownloadState.completed &&
+            env.stateOf(broken.id) == DownloadState.failed,
+        timeout: const Duration(seconds: 10),
+      );
+
+      env.downloads.clearFinished();
+
+      expect(env.downloadDao.byTrack(done.id), isNull);
+      expect(env.stateOf(broken.id), DownloadState.failed);
+    });
+
+    test('a track deleted while queued drops its job silently', () async {
+      final env = await newTestEnv(maxConcurrentDownloads: 1);
+      final blocker = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'blocker'),
+      );
+      final doomed = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'doomed'),
+      );
+      env.offerStream('blocker');
+      env.offerStream('doomed');
+
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+      env.downloads.enqueueAll([blocker, doomed]);
+      await env.waitFor(() => env.downloads.activeCount == 1);
+
+      // The row disappears entirely, as a purge would do.
+      env.database.raw
+          .execute('DELETE FROM tracks WHERE id = ?', [doomed.id]);
+
+      gate.complete();
+      env.audio.gate = null;
+      await env.waitFor(
+        () => env.downloadDao.byTrack(doomed.id) == null,
+        describe: 'the orphaned job to be dropped',
+        timeout: const Duration(seconds: 10),
+      );
+      expect(env.stateOf(blocker.id), DownloadState.completed);
+    });
+  });
+
+  group('enrichment', () {
+    test('artwork and lyrics are fetched after the audio lands', () async {
+      final env = await newTestEnv(
+        autoFetchArtwork: false,
+        autoFetchLyrics: true,
+      );
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'rich'),
+      );
+      env.offerStream('rich');
+      env.lyrics.result = Lyrics(
+        trackId: track.id,
+        source: 'lrclib',
+        fetchedAt: DateTime.now().toUtc(),
+        plainText: 'la la la',
+      );
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+      await env.waitFor(
+        () => env.library.lyrics(track.id) != null,
+        describe: 'lyrics to be stored',
+      );
+
+      expect(env.library.lyrics(track.id)!.plainText, 'la la la');
+    });
+
+    test('the cover is cached even when the catalogue has never heard of it',
+        () async {
+      // The bug: artwork was only saved inside the "metadata came back" branch,
+      // so anything Deezer does not know — self-released tracks, mixes, every
+      // song cut out of a compilation — kept a perfectly good thumbnail URL
+      // and showed the placeholder note forever.
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final track = env.library.create(
+        title: 'Something obscure',
+        artist: 'Nobody in particular',
+        duration: const Duration(minutes: 3),
+        source: const SourceRef(provider: 'youtube', id: 'art1'),
+        artworkUrl: 'https://img.invalid/thumb.jpg',
+      );
+      env.library.save(track);
+      env.offerStream('art1');
+      // Deezer knows nothing about it.
+      env.metadata.result = null;
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+      await env.waitFor(
+        () => env.library.track(track.id)?.artworkPath != null,
+        describe: 'the cover to be cached',
+      );
+
+      final stored = env.library.track(track.id)!;
+      expect(env.artwork.requested, ['https://img.invalid/thumb.jpg']);
+      expect(
+        File(env.storage.absolutePath(stored.artworkPath!)).existsSync(),
+        isTrue,
+        reason: 'the bytes have to reach the disk, not just the row',
+      );
+    });
+
+    test("the catalogue's cover wins over the source's thumbnail", () async {
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final track = env.library.create(
+        title: 'Known song',
+        artist: 'Known artist',
+        duration: const Duration(minutes: 3),
+        source: const SourceRef(provider: 'youtube', id: 'art2'),
+        artworkUrl: 'https://img.invalid/video-still.jpg',
+      );
+      env.library.save(track);
+      env.offerStream('art2');
+      env.metadata.result = const TrackMetadata(
+        album: 'An Album',
+        artworkUrl: 'https://img.invalid/album-cover.jpg',
+      );
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+      await env.waitFor(
+        () => env.library.track(track.id)?.artworkPath != null,
+        describe: 'the cover to be cached',
+      );
+
+      expect(
+        env.artwork.requested,
+        ['https://img.invalid/album-cover.jpg'],
+        reason: 'square album art beats a video still with a face on it',
+      );
+    });
+
+    test('a cover that cannot be fetched is not fatal', () async {
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final track = env.library.create(
+        title: 'Gone cover',
+        artist: 'Someone',
+        duration: const Duration(minutes: 3),
+        source: const SourceRef(provider: 'youtube', id: 'art3'),
+        artworkUrl: 'https://img.invalid/404.jpg',
+      );
+      env.library.save(track);
+      env.offerStream('art3');
+      env.artwork.status = 404;
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(env.library.track(track.id)!.artworkPath, isNull);
+    });
+
+    test('an enrichment bumps the counter the views watch', () async {
+      // Artwork lands seconds after the download does, and nothing above the
+      // queue is told. Without a counter of its own the library went on
+      // drawing the placeholder until something unrelated forced a re-query.
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final track = env.library.create(
+        title: 'Late cover',
+        artist: 'Someone',
+        duration: const Duration(minutes: 3),
+        source: const SourceRef(provider: 'youtube', id: 'art4'),
+        artworkUrl: 'https://img.invalid/cover.jpg',
+      );
+      env.library.save(track);
+
+      final before = env.downloads.enrichments;
+      await env.downloads.enrich(track);
+
+      expect(env.downloads.enrichments, greaterThan(before));
+    });
+
+    test('a second pass fills in what the first one missed', () async {
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final track = env.library.create(
+        title: 'Retried',
+        artist: 'Someone',
+        duration: const Duration(minutes: 3),
+        source: const SourceRef(provider: 'youtube', id: 'art5'),
+        artworkUrl: 'https://img.invalid/cover.jpg',
+      );
+      env.library.save(track);
+
+      // The provider was down when the track was imported.
+      env.artwork.status = 500;
+      await env.downloads.enrich(track);
+      expect(env.library.track(track.id)!.artworkPath, isNull);
+
+      env.artwork.status = 200;
+      final touched = await env.downloads.enrichMissing([track]);
+
+      expect(touched, 1);
+      expect(env.library.track(track.id)!.artworkPath, isNotNull);
+    });
+
+    test("a playlist's own cover is cached beside the music", () async {
+      // The thumbnail the playlist was imported with is a better preview than
+      // any mosaic built out of its tracks, and it has to survive going
+      // offline, so it is fetched once and stored like every other cover.
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final playlist = env.library.createPlaylist(
+        name: 'Imported set',
+        origin: PlaylistOrigin.youtube,
+        artworkUrl: 'https://img.invalid/playlist.jpg',
+      );
+
+      await env.downloads.cachePlaylistArtwork(playlist);
+
+      final stored = env.library.playlist(playlist.id)!;
+      expect(env.artwork.requested, ['https://img.invalid/playlist.jpg']);
+      expect(stored.artworkPath, isNotNull);
+      expect(
+        File(env.storage.absolutePath(stored.artworkPath!)).existsSync(),
+        isTrue,
+      );
+    });
+
+    test('a playlist cover that will not download changes nothing', () async {
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final playlist = env.library.createPlaylist(
+        name: 'Imported set',
+        artworkUrl: 'https://img.invalid/gone.jpg',
+      );
+      env.artwork.status = 404;
+
+      await env.downloads.cachePlaylistArtwork(playlist);
+
+      expect(env.library.playlist(playlist.id)!.artworkPath, isNull);
+    });
+
+    test('a cover that lands mid-download survives the download finishing',
+        () async {
+      // Imports now start the artwork lookup immediately rather than waiting
+      // for the audio, so the two overlap. Each used to write the whole row
+      // from the copy it began with, so whichever finished second undid the
+      // other — usually leaving a downloaded track with no cover.
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final track = env.library.create(
+        title: 'Overlapping',
+        artist: 'Someone',
+        duration: const Duration(minutes: 3),
+        source: const SourceRef(provider: 'youtube', id: 'race1'),
+        artworkUrl: 'https://img.invalid/cover.jpg',
+      );
+      env.library.save(track);
+      env.offerStream('race1');
+
+      // The lookup wins the race, from the stale pre-download snapshot.
+      await env.downloads.enrich(track);
+      expect(env.library.track(track.id)!.artworkPath, isNotNull);
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.isDownloaded, isTrue);
+      expect(stored.artworkPath, isNotNull, reason: 'the cover must survive');
+    });
+
+    group('searching again for a cover that is wrong', () {
+      test('throws the stored one away and fetches a new one', () async {
+        // `enrichMissing` skips anything that already has a cover, which is
+        // right for the automatic pass and useless to someone looking at the
+        // wrong picture: it did nothing at all for them.
+        final env = await newTestEnv(autoFetchArtwork: true);
+        final track = env.library.create(
+          title: 'Murder In My Mind',
+          artist: 'Kordhell',
+          duration: const Duration(minutes: 3),
+          source: const SourceRef(provider: 'youtube', id: 'again1'),
+          artworkUrl: 'https://img.invalid/wrong.jpg',
+        );
+        env.library.save(track);
+        await env.downloads.enrich(track);
+
+        final wrongPath = env.library.track(track.id)!.artworkPath;
+        expect(wrongPath, isNotNull);
+        final wrongFile = File(env.storage.absolutePath(wrongPath!));
+        expect(wrongFile.existsSync(), isTrue);
+
+        env.metadata.result = const TrackMetadata(
+          artworkUrl: 'https://img.invalid/right.jpg',
+        );
+        env.artwork.requested.clear();
+
+        await env.downloads
+            .refetchArtworkAndLyrics([env.library.track(track.id)!]);
+
+        expect(env.artwork.requested, ['https://img.invalid/right.jpg']);
+        expect(env.library.track(track.id)!.artworkPath, isNotNull);
+      });
+
+      test('a stale "no lyrics here" verdict is cleared too', () async {
+        final env = await newTestEnv(autoFetchLyrics: true);
+        final track = env.addTrack(title: 'Retry me');
+        env.lyrics.result = null;
+        await env.downloads.enrich(track);
+        expect(env.library.lyricsChecked(track.id), isTrue);
+
+        env.lyrics.result = Lyrics(
+          trackId: track.id,
+          source: 'lrclib',
+          fetchedAt: DateTime.now().toUtc(),
+          plainText: 'found at last',
+        );
+        await env.downloads.refetchArtworkAndLyrics([track]);
+
+        expect(env.library.lyrics(track.id)?.plainText, 'found at last');
+      });
+
+      test('it runs even when the automatic lookups are switched off',
+          () async {
+        // The setting means "do this for me as tracks arrive". Someone who has
+        // pressed the button has asked for this track, now.
+        final env = await newTestEnv(
+          autoFetchArtwork: false,
+          autoFetchLyrics: false,
+        );
+        final track = env.library.create(
+          title: 'Manual',
+          artist: 'Someone',
+          duration: const Duration(minutes: 3),
+          source: const SourceRef(provider: 'youtube', id: 'manual1'),
+          artworkUrl: 'https://img.invalid/cover.jpg',
+        );
+        env.library.save(track);
+
+        await env.downloads.refetchArtworkAndLyrics([track]);
+
+        expect(env.library.track(track.id)!.artworkPath, isNotNull);
+      });
+    });
+
+    test('a lyrics lookup that throws does not fail the download', () async {
+      final env = await newTestEnv(autoFetchLyrics: true);
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'nolyr'),
+      );
+      env.offerStream('nolyr');
+      env.lyrics.throws = StateError('lrclib exploded');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+    });
+  });
+
+  group('matching a metadata-only source', () {
+    test('a Spotify track is matched to real audio before downloading',
+        () async {
+          final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Around the World',
+        artist: 'Daft Punk',
+        duration: const Duration(minutes: 7, seconds: 9),
+        source: const SourceRef(provider: 'spotify', id: 'sp1'),
+      );
+      env.audio.searchResults = [
+        const SourceTrackFixture(
+          id: 'ytmatch',
+          title: 'Around the World',
+          artist: 'Daft Punk',
+          seconds: 429,
+        ).build(),
+      ];
+      env.offerStream('ytmatch');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.source!.provider, 'youtube');
+      expect(stored.source!.id, 'ytmatch');
+      expect(stored.audio, isNotNull);
+    });
+
+    test('a track with no confident match fails with an actionable hint',
+        () async {
+          final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Very Obscure Song',
+        artist: 'Nobody',
+        source: const SourceRef(provider: 'spotify', id: 'sp2'),
+      );
+      env.audio.searchResults = const [];
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.stateOf(track.id) == DownloadState.failed,
+        timeout: const Duration(seconds: 10),
+      );
+
+      expect(
+        env.downloadDao.byTrack(track.id)!.failure!.hint,
+        contains('Search for it manually'),
+      );
+    });
+  });
+
+  group('queue summary', () {
+    test('counts pending, active, failed and completed separately', () async {
+      final env = await newTestEnv();
+      final ok = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 's-ok'),
+      );
+      final bad = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 's-bad'),
+      );
+      env.offerStream('s-ok');
+      env.audio.resolveFailures['s-bad'] =
+          SourceFailure.unavailable(title: 'Bad');
+
+      env.downloads.enqueueAll([ok, bad]);
+      await env.waitFor(
+        () => env.downloads.summary.completed == 1,
+        timeout: const Duration(seconds: 10),
+      );
+      await env.waitFor(() => env.downloads.summary.failed == 1);
+
+      final summary = env.downloads.summary;
+      expect(summary.pending, 0);
+      expect(summary.active, 0);
+      expect(summary.isIdle, isTrue);
+    });
+  });
+}
+
+/// Small builder so match tests read as data rather than constructor noise.
+class SourceTrackFixture {
+  const SourceTrackFixture({
+    required this.id,
+    required this.title,
+    required this.artist,
+    required this.seconds,
+  });
+
+  final String id;
+  final String title;
+  final String artist;
+  final int seconds;
+
+  SourceTrack build() => SourceTrack(
+        ref: SourceRef(provider: 'youtube', id: id),
+        title: title,
+        artist: artist,
+        duration: Duration(seconds: seconds),
+      );
+}

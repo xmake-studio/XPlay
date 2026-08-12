@@ -1,0 +1,35 @@
+# Packaged output
+dist/
+
+# Dart / Flutter
+.dart_tool/
+.packages
+build/
+pubspec.lock
+.flutter-plugins
+.flutter-plugins-dependencies
+*.iml
+
+# Android
+app/android/.gradle/
+app/android/local.properties
+app/android/key.properties
+*.jks
+*.keystore
+
+# Windows
+app/windows/flutter/ephemeral/
+app/windows/build/
+
+# Server
+server/build/
+server/data/
+server/*.db
+server/.env
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini

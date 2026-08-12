@@ -1,0 +1,518 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/core/ids.dart';
+import 'package:xplay/sources/chapter_parser.dart';
+import 'package:xplay/sources/source_models.dart';
+import 'package:xplay/sources/title_parser.dart';
+import 'package:xplay/sources/track_matcher.dart';
+import 'package:xplay_core/xplay_core.dart';
+
+SourceTrack _candidate({
+  required String title,
+  required String artist,
+  required int seconds,
+  String? uploader,
+  TrackVariant variant = TrackVariant.original,
+}) =>
+    SourceTrack(
+      ref: SourceRef(provider: 'youtube', id: 'aaaaaaaaaaa'),
+      title: title,
+      artist: artist,
+      duration: Duration(seconds: seconds),
+      uploaderName: uploader,
+      variant: variant,
+    );
+
+void main() {
+  group('TitleParser', () {
+    test('splits the common Artist - Title form', () {
+      final parsed = TitleParser.parse('Daft Punk - Around the World');
+      expect(parsed.artist, 'Daft Punk');
+      expect(parsed.title, 'Around the World');
+    });
+
+    test('strips official video noise', () {
+      final parsed =
+          TitleParser.parse('Gorillaz - Feel Good Inc. (Official Video) [HD]');
+      expect(parsed.artist, 'Gorillaz');
+      expect(parsed.title, 'Feel Good Inc.');
+    });
+
+    test('handles en and em dashes', () {
+      expect(TitleParser.parse('Air – La Femme d\'Argent').artist, 'Air');
+      expect(TitleParser.parse('Air — Sexy Boy').title, 'Sexy Boy');
+    });
+
+    test('uses a Topic channel as the artist', () {
+      final parsed = TitleParser.parse(
+        'Nightcall',
+        uploader: 'Kavinsky - Topic',
+      );
+      expect(parsed.artist, 'Kavinsky');
+      expect(parsed.title, 'Nightcall');
+    });
+
+    test('pulls out featured artists', () {
+      final parsed = TitleParser.parse(
+        'Calvin Harris - Feels (feat. Pharrell Williams, Katy Perry)',
+      );
+      expect(parsed.artist, 'Calvin Harris');
+      expect(parsed.title, 'Feels');
+      expect(parsed.featuring, ['Pharrell Williams', 'Katy Perry']);
+    });
+
+    group('a feature credit beside the artist', () {
+      // The `ft.` fragment runs to the next bracket, so lifting it out before
+      // the artist/title split swallowed the separator and the song name with
+      // it: "Sinatic Ft. Veela - Forever Blue" became the title "Sinatic",
+      // no separator was left to split on, and the uploader's channel name was
+      // filed as the artist.
+      test('does not swallow the separator and the title', () {
+        final parsed = TitleParser.parse(
+          'Sinatic Ft. Veela - Forever Blue (sage remix)',
+          uploader: 'Some Uploads Channel',
+        );
+        expect(parsed.artist, 'Sinatic');
+        expect(parsed.title, 'Forever Blue (sage remix)');
+        expect(parsed.featuring, ['Veela']);
+        expect(parsed.variant, TrackVariant.remix);
+      });
+
+      test('the uploader is not used when the title names the artist', () {
+        final parsed = TitleParser.parse(
+          'Artist ft. Someone Else - Song Name',
+          uploader: 'NoCopyrightUploads',
+        );
+        expect(parsed.artist, 'Artist');
+        expect(parsed.title, 'Song Name');
+      });
+
+      test('a credit on the title side is still lifted out', () {
+        final parsed =
+            TitleParser.parse('Artist - Song Name feat. Someone Else');
+        expect(parsed.artist, 'Artist');
+        expect(parsed.title, 'Song Name');
+        expect(parsed.featuring, ['Someone Else']);
+      });
+
+      test('credits on both sides are collected', () {
+        final parsed = TitleParser.parse(
+          'Artist ft. One - Song (feat. Two)',
+        );
+        expect(parsed.artist, 'Artist');
+        expect(parsed.title, 'Song');
+        expect(parsed.featuring, ['One', 'Two']);
+      });
+
+      test('still does not match ft inside an ordinary word', () {
+        final parsed = TitleParser.parse('Daft Punk - Aerodynamic');
+        expect(parsed.artist, 'Daft Punk');
+        expect(parsed.title, 'Aerodynamic');
+        expect(parsed.featuring, isEmpty);
+      });
+    });
+
+    test('falls back to the uploader when there is no separator', () {
+      final parsed = TitleParser.parse('Nightcall', uploader: 'Some Channel');
+      expect(parsed.artist, 'Some Channel');
+      expect(parsed.title, 'Nightcall');
+    });
+
+    test('reports Unknown artist when nothing is available', () {
+      expect(TitleParser.parse('Just A Title').artist, 'Unknown artist');
+    });
+
+    test('handles the quoted form', () {
+      final parsed = TitleParser.parse('Radiohead "Creep"');
+      expect(parsed.artist, 'Radiohead');
+      expect(parsed.title, 'Creep');
+    });
+
+    test('strips emoji', () {
+      final parsed = TitleParser.parse('Artist - Song 🔥🔥');
+      expect(parsed.title, 'Song');
+    });
+
+    group('links in track lists', () {
+      // Description track lists routinely append a streaming or download link
+      // to each line. Left in, the URL ends up in the library as part of the
+      // track name.
+      test('drops a bracketed link and the empty brackets', () {
+        final parsed = TitleParser.parse(
+          'LONOWN - Scorpion (https://soundcloud.com/ukowens1/scorpion)',
+        );
+        expect(parsed.artist, 'LONOWN');
+        expect(parsed.title, 'Scorpion');
+      });
+
+      test('drops a bare trailing link', () {
+        final parsed = TitleParser.parse(
+          'rivoices - sensitive https://soundcloud.com/rivoices/sensitive',
+        );
+        expect(parsed.artist, 'rivoices');
+        expect(parsed.title, 'sensitive');
+      });
+
+      test('drops a domain without a scheme', () {
+        final parsed =
+            TitleParser.parse('SHXPE - VICISSITUDE (soundcloud.com/shxpe/vic)');
+        expect(parsed.artist, 'SHXPE');
+        expect(parsed.title, 'VICISSITUDE');
+      });
+
+      test('keeps a genuine parenthetical', () {
+        final parsed = TitleParser.parse(
+          'hypxrtenshi - love me (++ baeldorf) '
+          '(https://soundcloud.com/hypertenshi/love-me-baeldorf)',
+        );
+        expect(parsed.artist, 'hypxrtenshi');
+        expect(parsed.title, 'love me (++ baeldorf)');
+      });
+    });
+
+    group('variant detection', () {
+      test('recognises the browsable variants', () {
+        const cases = {
+          'Song (Instrumental)': TrackVariant.instrumental,
+          'Song [slowed + reverb]': TrackVariant.slowed,
+          'Song (sped up)': TrackVariant.spedUp,
+          'Song (Nightcore)': TrackVariant.nightcore,
+          'Song (Acoustic)': TrackVariant.acoustic,
+          'Song - Live at Wembley': TrackVariant.live,
+          'Song (Someone Remix)': TrackVariant.remix,
+          'Song (cover by Someone)': TrackVariant.cover,
+        };
+        cases.forEach((input, expected) {
+          expect(
+            TitleParser.detectVariant(input),
+            expected,
+            reason: 'failed for "$input"',
+          );
+        });
+      });
+
+      test('a plain title is the original', () {
+        expect(
+          TitleParser.detectVariant('Artist - Ordinary Song'),
+          TrackVariant.original,
+        );
+      });
+
+      test('does not match remix inside another word', () {
+        expect(
+          TitleParser.detectVariant('Artist - Remixology Lessons'),
+          TrackVariant.original,
+        );
+      });
+    });
+  });
+
+  group('ChapterParser', () {
+    test('parses a normal track list', () {
+      final chapters = ChapterParser.fromDescription(
+        '''
+Tracklist:
+0:00 First Song
+3:12 Second Song
+7:45 Third Song
+11:02 Fourth Song
+''',
+        totalDuration: const Duration(minutes: 15),
+      );
+
+      expect(chapters, hasLength(4));
+      expect(chapters.first.start, Duration.zero);
+      expect(chapters.first.rawTitle, 'First Song');
+      expect(chapters[1].start, const Duration(minutes: 3, seconds: 12));
+      // Each chapter ends where the next begins.
+      expect(chapters.first.end, chapters[1].start);
+      // The last one runs to the end of the video.
+      expect(chapters.last.end, const Duration(minutes: 15));
+    });
+
+    test('handles hour-long timestamps', () {
+      final chapters = ChapterParser.fromDescription(
+        '0:00 A\n45:00 B\n1:12:30 C\n1:50:00 D',
+        totalDuration: const Duration(hours: 2),
+      );
+      expect(chapters, hasLength(4));
+      expect(
+        chapters[2].start,
+        const Duration(hours: 1, minutes: 12, seconds: 30),
+      );
+    });
+
+    test('strips list numbering and separators', () {
+      final chapters = ChapterParser.fromDescription(
+        '1. 0:00 - Artist One - Song One\n'
+        '2. 4:00 - Artist Two - Song Two\n'
+        '3. 8:00 - Artist Three - Song Three',
+        totalDuration: const Duration(minutes: 12),
+      );
+      expect(chapters.first.rawTitle, 'Artist One - Song One');
+      expect(chapters[1].rawTitle, 'Artist Two - Song Two');
+    });
+
+    test('sorts entries written out of order', () {
+      final chapters = ChapterParser.fromDescription(
+        '8:00 Third\n0:00 First\n4:00 Second',
+        totalDuration: const Duration(minutes: 12),
+      );
+      expect(
+        chapters.map((c) => c.rawTitle).toList(),
+        ['First', 'Second', 'Third'],
+      );
+    });
+
+    test('ignores a description with too few timestamps', () {
+      expect(
+        ChapterParser.fromDescription(
+          'Check out the drop at 1:35, it is great',
+          totalDuration: const Duration(minutes: 5),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('ignores timestamps past the end of the video', () {
+      // 4:00:00 is longer than the video and is not a real chapter.
+      final chapters = ChapterParser.fromDescription(
+        '0:00 A\n2:00 B\n4:00 C\n9:59:00 Nonsense',
+        totalDuration: const Duration(minutes: 10),
+      );
+      expect(chapters, hasLength(3));
+    });
+
+    test('drops decoration-only lines', () {
+      final chapters = ChapterParser.fromDescription(
+        '0:00 =========\n0:30 Real One\n4:00 Real Two\n8:00 Real Three',
+        totalDuration: const Duration(minutes: 12),
+      );
+      expect(chapters.every((c) => c.rawTitle.contains('Real')), isTrue);
+    });
+
+    test('chapter titles go through the same cleanup as video titles', () {
+      final chapters = ChapterParser.fromDescription(
+        '0:00 Artist One - Song (Official Video)\n'
+        '4:00 Artist Two - Other Song\n'
+        '8:00 Artist Three - Third Song',
+        totalDuration: const Duration(minutes: 12),
+      );
+      final parsed = chapters.first.parsed();
+      expect(parsed.artist, 'Artist One');
+      expect(parsed.title, 'Song');
+    });
+  });
+
+  group('TrackMatcher scoring', () {
+    int score(SourceTrack candidate, {TrackVariant wanted = TrackVariant.original}) =>
+        TrackMatcher.scoreCandidate(
+          candidate,
+          title: 'Blue Monday',
+          artist: 'New Order',
+          duration: const Duration(minutes: 7, seconds: 29),
+          wantedVariant: wanted,
+        );
+
+    test('an exact match scores highly', () {
+      expect(
+        score(_candidate(
+          title: 'Blue Monday',
+          artist: 'New Order',
+          seconds: 449,
+        )),
+        greaterThan(100),
+      );
+    });
+
+    test('a wildly different length is rejected', () {
+      expect(
+        score(_candidate(
+          title: 'Blue Monday',
+          artist: 'New Order',
+          seconds: 3600,
+        )),
+        lessThan(60),
+      );
+    });
+
+    test('an unrelated song scores low', () {
+      expect(
+        score(_candidate(
+          title: 'Bizarre Love Triangle',
+          artist: 'New Order',
+          seconds: 250,
+        )),
+        lessThan(60),
+      );
+    });
+
+    test('compilations and reactions are penalised', () {
+      expect(
+        score(_candidate(
+          title: 'Blue Monday',
+          artist: 'New Order',
+          seconds: 449,
+          uploader: 'Best 80s Full Album Mix',
+        )),
+        lessThan(
+          score(_candidate(
+            title: 'Blue Monday',
+            artist: 'New Order',
+            seconds: 449,
+            uploader: 'New Order Official',
+          )),
+        ),
+      );
+    });
+
+    test('a remix is rejected when the original was asked for', () {
+      final remix = score(_candidate(
+        title: 'Blue Monday',
+        artist: 'New Order',
+        seconds: 449,
+        variant: TrackVariant.remix,
+      ));
+      final original = score(_candidate(
+        title: 'Blue Monday',
+        artist: 'New Order',
+        seconds: 449,
+      ));
+      expect(remix, lessThan(original));
+    });
+
+    test('the original is rejected when a variant was asked for', () {
+      final original = score(
+        _candidate(title: 'Blue Monday', artist: 'New Order', seconds: 449),
+        wanted: TrackVariant.instrumental,
+      );
+      expect(original, lessThan(60));
+    });
+  });
+
+  group('TrackMatcher variant matching', () {
+    // The "other versions" browser used to fall back to the raw search results
+    // whenever nothing matched, so a tab for a variant nobody had ever made
+    // filled up with unrelated songs — a slowed edit of a different track by a
+    // different artist, offered under "Sped up".
+    bool plausible(
+      SourceTrack candidate, {
+      TrackVariant wanted = TrackVariant.slowed,
+      String title = 'Blue Monday',
+      String artist = 'New Order',
+    }) =>
+        TrackMatcher.isPlausibleVariant(
+          candidate,
+          title: title,
+          artist: artist,
+          wanted: wanted,
+        );
+
+    test('accepts the same song in the requested form', () {
+      expect(
+        plausible(_candidate(
+          title: 'Blue Monday (slowed + reverb)',
+          artist: 'New Order',
+          seconds: 520,
+          variant: TrackVariant.slowed,
+        )),
+        isTrue,
+      );
+    });
+
+    test('a length that differs is fine: that is what slowing down means', () {
+      expect(
+        plausible(_candidate(
+          title: 'Blue Monday [slowed]',
+          artist: 'New Order',
+          seconds: 700,
+          variant: TrackVariant.slowed,
+        )),
+        isTrue,
+      );
+    });
+
+    test('rejects a different song in the right form', () {
+      expect(
+        plausible(_candidate(
+          title: 'Sweater Weather (slowed + reverb)',
+          artist: 'The Neighbourhood',
+          seconds: 500,
+          variant: TrackVariant.slowed,
+        )),
+        isFalse,
+      );
+    });
+
+    test('rejects the right song by the wrong artist', () {
+      expect(
+        plausible(_candidate(
+          title: 'Blue Monday (slowed)',
+          artist: '8 Bit Arcade',
+          seconds: 500,
+          variant: TrackVariant.slowed,
+        )),
+        isFalse,
+      );
+    });
+
+    test('rejects a different variant than the one asked for', () {
+      expect(
+        plausible(
+          _candidate(
+            title: 'Blue Monday (slowed + reverb)',
+            artist: 'New Order',
+            seconds: 520,
+            variant: TrackVariant.slowed,
+          ),
+          wanted: TrackVariant.spedUp,
+        ),
+        isFalse,
+      );
+    });
+
+    test('the uploader can vouch for the artist', () {
+      expect(
+        plausible(_candidate(
+          title: 'Blue Monday (nightcore)',
+          artist: 'Nightcore Zone',
+          seconds: 300,
+          uploader: 'New Order fan uploads',
+          variant: TrackVariant.nightcore,
+        ), wanted: TrackVariant.nightcore),
+        isTrue,
+      );
+    });
+  });
+
+  group('Ids', () {
+    test('generates valid v4 uuids', () {
+      final uuid = Ids.uuid();
+      expect(
+        RegExp(
+          r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+        ).hasMatch(uuid),
+        isTrue,
+        reason: uuid,
+      );
+    });
+
+    test('uuids do not repeat', () {
+      final generated = {for (var i = 0; i < 500; i++) Ids.uuid()};
+      expect(generated, hasLength(500));
+    });
+
+    test('makes file names safe for Windows', () {
+      expect(Ids.safeFileName('AC/DC: Back in Black?'), 'AC-DC- Back in Black-');
+      expect(Ids.safeFileName('CON'), '_CON');
+      expect(Ids.safeFileName('trailing dots...'), 'trailing dots');
+      expect(Ids.safeFileName(''), 'untitled');
+    });
+
+    test('match keys ignore punctuation and bracketed noise', () {
+      expect(
+        Ids.matchKey("Don't Stop Me Now (Remastered 2011)"),
+        'dont stop me now',
+      );
+    });
+  });
+}

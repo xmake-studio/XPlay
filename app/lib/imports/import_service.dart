@@ -1,0 +1,612 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import 'package:xplay_core/xplay_core.dart';
+
+import '../core/app_log.dart';
+import '../core/ids.dart';
+import '../data/repositories/library_repository.dart';
+import '../downloads/download_manager.dart';
+import '../playback/audio_probe.dart';
+import '../sources/chapter_parser.dart';
+import '../sources/source_models.dart';
+import '../sources/source_registry.dart';
+import '../sources/title_parser.dart';
+import '../sources/track_matcher.dart';
+
+/// What to do with a long video that has a track list in its description.
+enum ChapterMode {
+  /// Import the video itself as one track.
+  wholeVideo(
+    'Keep as one track',
+    'The whole video becomes a single entry.',
+  ),
+
+  /// Split it, with every track playing out of the one downloaded file.
+  splitInPlace(
+    'Split by timecodes',
+    'The video is downloaded once and each song plays a slice of it. '
+        'Exact, and by far the smallest download.',
+  ),
+
+  /// Take only the names, and find each song at its own source.
+  ///
+  /// Timecodes in a description are written by hand and are routinely a second
+  /// or two out, and plenty of mixes are beat-matched or cross-faded so that
+  /// there is no clean cut to make at all. Both are barely noticeable played
+  /// in order and ruinous on shuffle, where every track starts with the tail
+  /// of whatever preceded it in the mix. This mode throws the video away and
+  /// keeps the track list, downloading each song separately.
+  separateSources(
+    'Use the track list only',
+    'Reads the names from the description and finds each song on its own, '
+        'ignoring the video. Bigger download, but no bleed from the mix and '
+        'no timecodes that are slightly off.',
+  );
+
+  const ChapterMode(this.label, this.blurb);
+
+  final String label;
+  final String blurb;
+
+  bool get usesChapters => this != ChapterMode.wholeVideo;
+}
+
+/// What an import will do, shown to the user before anything is downloaded.
+@immutable
+class ImportPreview {
+  const ImportPreview({
+    required this.title,
+    required this.kind,
+    required this.origin,
+    required this.tracks,
+    required this.alreadyInLibrary,
+    this.sourceUrl,
+    this.author,
+    this.artworkUrl,
+    this.chapters = const [],
+    this.chapterTracks = const [],
+    this.separateChapterTracks = const [],
+    this.calibratedBytesPerSecond,
+  });
+
+  final String title;
+  final LinkKind kind;
+  final PlaylistOrigin origin;
+  final String? sourceUrl;
+  final String? author;
+  final String? artworkUrl;
+
+  /// What will be imported if chapters are not used.
+  final List<SourceTrack> tracks;
+
+  /// Chapters detected inside a single long video, if any.
+  final List<Chapter> chapters;
+
+  /// The same chapters expressed as importable tracks, each pointing at its
+  /// slice of the one video.
+  final List<SourceTrack> chapterTracks;
+
+  /// The same chapters as tracks with no source at all, to be found
+  /// individually at download time.
+  final List<SourceTrack> separateChapterTracks;
+
+  /// How many of [tracks] the library already has.
+  final int alreadyInLibrary;
+
+  /// Real bytes per second measured from a sample of streams.
+  ///
+  /// Used to turn a duration-based guess into a close estimate. Null when no
+  /// sample could be taken.
+  final double? calibratedBytesPerSecond;
+
+  bool get canSplitChapters => chapters.length >= 3;
+
+  bool get isSingleTrack => tracks.length == 1 && !canSplitChapters;
+
+  int get newTrackCount => tracks.length - alreadyInLibrary;
+
+  /// What importing under [mode] would actually add.
+  List<SourceTrack> tracksFor(ChapterMode mode) {
+    if (!canSplitChapters) return tracks;
+    return switch (mode) {
+      ChapterMode.wholeVideo => tracks,
+      ChapterMode.splitInPlace => chapterTracks,
+      ChapterMode.separateSources => separateChapterTracks,
+    };
+  }
+
+  /// Estimated download size at [quality].
+  ///
+  /// Marked exact only when every track reported a real content length, which
+  /// happens for single-track imports. For a playlist the total is calibrated
+  /// against a sample and clearly presented as approximate.
+  DownloadEstimate estimateFor(
+    AudioQuality quality, {
+    ChapterMode mode = ChapterMode.wholeVideo,
+  }) {
+    // Splitting a video in place downloads the source exactly once, so the
+    // size is the video's own size — summing the parts would report a two-hour
+    // mix thirty times over. Sourcing each song separately is the opposite:
+    // there the parts really are separate downloads, and the total is their
+    // sum, which is roughly the same number for a well-cut mix and much larger
+    // for one with long gaps.
+    final measured =
+        mode == ChapterMode.separateSources && canSplitChapters
+            ? separateChapterTracks
+            : tracks;
+    if (measured.isEmpty) return const DownloadEstimate.empty();
+
+    final bytesPerSecond = calibratedBytesPerSecond ??
+        (quality.nominalKbps * 1000 / 8) * 1.02;
+
+    var estimate = const DownloadEstimate.empty();
+    for (final track in measured) {
+      estimate = estimate.add(
+        StreamCandidate(
+          url: '',
+          codec: AudioCodec.opus,
+          bitrateKbps: quality.nominalKbps,
+          sizeBytes: (track.duration.inSeconds * bytesPerSecond).round(),
+          container: 'webm',
+          isSizeExact: false,
+        ),
+        track.duration,
+      );
+    }
+    return estimate;
+  }
+}
+
+/// Result of committing an import.
+@immutable
+class ImportResult {
+  const ImportResult({
+    required this.added,
+    required this.skipped,
+    required this.queued,
+    this.playlist,
+  });
+
+  final int added;
+  final int skipped;
+  final int queued;
+  final Playlist? playlist;
+
+  String get summary {
+    final parts = <String>[
+      if (added > 0) '$added added',
+      if (skipped > 0) '$skipped already in library',
+      if (queued > 0) '$queued queued for download',
+    ];
+    return parts.isEmpty ? 'Nothing to import' : parts.join(' · ');
+  }
+}
+
+/// Turns a pasted link, a search result or a local file into library entries.
+class ImportService {
+  ImportService({
+    required LibraryRepository library,
+    required SourceRegistry sources,
+    required DownloadManager downloads,
+    AudioProbe? probe,
+  })  : _library = library,
+        _sources = sources,
+        _downloads = downloads,
+        _probe = probe ?? AudioProbe();
+
+  final LibraryRepository _library;
+  final SourceRegistry _sources;
+  final DownloadManager _downloads;
+  final AudioProbe _probe;
+
+  static const String _tag = 'import';
+
+  /// How many streams to resolve when calibrating a playlist size estimate.
+  ///
+  /// Each one is a network round trip, so this trades a second of waiting for
+  /// a total that is close instead of theoretical.
+  static const int _calibrationSample = 4;
+
+  // ---------------------------------------------------------------- preview
+
+  /// Inspects [input] and describes what importing it would do.
+  Future<ImportPreview> preview(String input) async {
+    final trimmed = input.trim();
+    if (trimmed.isEmpty) {
+      throw const ValidationFailure(field: 'Link', problem: 'is empty');
+    }
+
+    final kind = _sources.classify(trimmed);
+    log.info(_tag, 'input classified as ${kind.name}');
+
+    return switch (kind) {
+      LinkKind.youtubeVideo => _previewVideo(trimmed),
+      LinkKind.youtubePlaylist ||
+      LinkKind.spotifyPlaylist ||
+      LinkKind.spotifyAlbum ||
+      LinkKind.spotifyTrack =>
+        _previewCollection(trimmed, kind),
+      LinkKind.searchQuery => _previewSearch(trimmed),
+      LinkKind.unknown => throw ImportFailure.unrecognisedLink(input: trimmed),
+    };
+  }
+
+  Future<ImportPreview> _previewVideo(String url) async {
+    final videoId = _sources.audio.handles(url)
+        ? SourceRef(provider: _sources.audioSource.key, id: _requireVideoId(url))
+        : throw ImportFailure.unrecognisedLink(input: url);
+
+    final details = await _sources.audio.details(videoId);
+
+    // A long video with a track list in its description is almost always a
+    // compilation, so offer to split it.
+    final chapters = ChapterParser.fromDescription(
+      details.description ?? '',
+      totalDuration: details.duration,
+    );
+
+    final chapterTracks = [
+      for (final chapter in chapters)
+        _chapterToSourceTrack(chapter, details),
+    ];
+
+    final separateChapterTracks = [
+      for (final chapter in chapters)
+        _chapterToSourceTrack(chapter, details, separate: true),
+    ];
+
+    final streams = await _sources.audio.resolveStreams(videoId);
+
+    return ImportPreview(
+      title: details.title,
+      kind: LinkKind.youtubeVideo,
+      origin: PlaylistOrigin.chapters,
+      sourceUrl: url,
+      author: details.artist,
+      artworkUrl: details.artworkUrl,
+      tracks: [details],
+      chapters: chapters,
+      chapterTracks: chapterTracks,
+      separateChapterTracks: separateChapterTracks,
+      alreadyInLibrary: _countExisting([details]),
+      calibratedBytesPerSecond: _bytesPerSecondFrom(
+        streams,
+        details.duration,
+      ),
+    );
+  }
+
+  Future<ImportPreview> _previewCollection(String url, LinkKind kind) async {
+    final source = _sources.collectionSourceFor(url);
+    if (source == null) throw ImportFailure.unrecognisedLink(input: url);
+
+    final collection = await source.collection(url);
+
+    return ImportPreview(
+      title: collection.title,
+      kind: kind,
+      origin: collection.origin,
+      sourceUrl: url,
+      author: collection.author,
+      artworkUrl: collection.artworkUrl,
+      tracks: collection.tracks,
+      alreadyInLibrary: _countExisting(collection.tracks),
+      calibratedBytesPerSecond: await _calibrate(collection.tracks),
+    );
+  }
+
+  Future<ImportPreview> _previewSearch(String query) async {
+    final results = await _sources.audioSource.search(query, limit: 20);
+    if (results.isEmpty) {
+      throw NotFoundFailure(
+        what: '"$query"',
+        hint: 'Try a different spelling, or paste a link instead.',
+      );
+    }
+    return ImportPreview(
+      title: query,
+      kind: LinkKind.searchQuery,
+      origin: PlaylistOrigin.manual,
+      tracks: results,
+      alreadyInLibrary: _countExisting(results),
+    );
+  }
+
+  /// Resolves a handful of real streams to learn the true bytes per second.
+  Future<double?> _calibrate(List<SourceTrack> tracks) async {
+    final sample = tracks
+        .where((track) => track.duration.inSeconds > 30)
+        .take(_calibrationSample)
+        .toList();
+    if (sample.isEmpty) return null;
+
+    var totalBytes = 0;
+    var totalSeconds = 0;
+
+    for (final track in sample) {
+      try {
+        final streams = await _sources.audioSource.resolveStreams(track.ref);
+        final chosen = StreamCandidate.pickBest(streams, AudioQuality.high);
+        if (chosen == null) continue;
+        totalBytes += chosen.sizeBytes;
+        totalSeconds += track.duration.inSeconds;
+      } on XPlayFailure catch (failure) {
+        // Calibration is a nicety; a failure here just means a rougher
+        // estimate, never a failed import.
+        log.debug(_tag, 'calibration skipped: ${failure.code}');
+      }
+    }
+
+    if (totalSeconds == 0) return null;
+    return totalBytes / totalSeconds;
+  }
+
+  double? _bytesPerSecondFrom(List<StreamCandidate> streams, Duration duration) {
+    if (streams.isEmpty || duration.inSeconds == 0) return null;
+    final chosen = StreamCandidate.pickBest(streams, AudioQuality.high);
+    if (chosen == null) return null;
+    return chosen.sizeBytes / duration.inSeconds;
+  }
+
+  /// Turns one chapter into an importable track.
+  ///
+  /// [separate] chooses between the two ways to own a compilation. The default
+  /// points every chapter at the same recording with its own offsets, which is
+  /// one download for the lot. [separate] instead keeps only the name, artist
+  /// and length and leaves the source to be found per track, which is what the
+  /// user wants when the timecodes are approximate or the mix is cross-faded.
+  ///
+  /// The separate form deliberately does *not* use a `#start` suffix on a
+  /// shared base id. That suffix is precisely how the download queue
+  /// recognises siblings cut out of one file and attaches them all to the
+  /// first download — the behaviour this mode exists to avoid.
+  SourceTrack _chapterToSourceTrack(
+    Chapter chapter,
+    SourceTrack video, {
+    bool separate = false,
+  }) {
+    final parsed = chapter.parsed(fallbackArtist: video.artist);
+    return SourceTrack(
+      // The `#start` suffix keeps each chapter's id distinct while still
+      // pointing at the one underlying recording.
+      ref: separate
+          ? SourceRef.pending('${video.ref.baseId}-${chapter.start.inSeconds}')
+          : video.ref.clipAt(chapter.start),
+      title: parsed.title,
+      artist: parsed.artist,
+      // Only the in-place split really belongs to the video. A separately
+      // sourced track is its own recording, and filing it under the mix's
+      // title would put a made-up album on every one of them.
+      album: separate ? null : video.title,
+      duration: chapter.duration,
+      // Same reasoning: the compilation's thumbnail is not this song's cover,
+      // and leaving it off lets the metadata lookup supply a real one.
+      artworkUrl: separate ? null : video.artworkUrl,
+      year: video.year,
+      variant: parsed.variant,
+      uploaderName: separate ? null : video.uploaderName,
+    );
+  }
+
+  int _countExisting(List<SourceTrack> tracks) =>
+      tracks.where((track) => _library.trackBySource(track.ref) != null).length;
+
+  static String _requireVideoId(String url) {
+    final match = RegExp(
+      r'(?:v=|youtu\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})',
+    ).firstMatch(url);
+    if (match != null) return match.group(1)!;
+    if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(url.trim())) return url.trim();
+    throw ImportFailure.unrecognisedLink(input: url);
+  }
+
+  // ----------------------------------------------------------------- commit
+
+  /// Creates the library entries described by [preview] and queues downloads.
+  ///
+  /// [only] narrows the import to a chosen subset. It must come from the list
+  /// [mode] selects, which is what the import screen hands back.
+  Future<ImportResult> commit(
+    ImportPreview preview, {
+    required AudioQuality quality,
+    ChapterMode mode = ChapterMode.wholeVideo,
+    bool createPlaylist = true,
+    bool startDownloads = true,
+    String? playlistName,
+    List<SourceTrack>? only,
+  }) async {
+    final incoming = only ?? preview.tracksFor(mode);
+
+    if (incoming.isEmpty) {
+      return const ImportResult(added: 0, skipped: 0, queued: 0);
+    }
+
+    final tracks = <Track>[];
+    var skipped = 0;
+
+    for (final source in incoming) {
+      final existing = _library.trackBySource(source.ref);
+      if (existing != null) {
+        skipped++;
+        tracks.add(existing);
+        continue;
+      }
+      final track = source.toTrack(id: Ids.uuid());
+      _library.save(track);
+      tracks.add(track);
+    }
+
+    Playlist? playlist;
+    // A search used to be excluded here, so the "Create a playlist" switch was
+    // offered for a multi-result import, left on, and then quietly ignored.
+    // The switch is the user saying what they want; nothing about the results
+    // having come from a search box makes that request less valid.
+    final shouldCreatePlaylist = createPlaylist && tracks.length > 1;
+
+    if (shouldCreatePlaylist) {
+      playlist = _library.createPlaylist(
+        name: playlistName ?? preview.title,
+        trackIds: [for (final track in tracks) track.id],
+        origin: mode.usesChapters ? PlaylistOrigin.chapters : preview.origin,
+        sourceUrl: preview.sourceUrl,
+        description: preview.author,
+        // The playlist's own thumbnail, which is what the lists of playlists
+        // show. Cached in the background: an import must not wait on a picture.
+        artworkUrl: preview.artworkUrl,
+      );
+      unawaited(_downloads.cachePlaylistArtwork(playlist));
+    }
+
+    var queued = 0;
+    if (startDownloads) {
+      final pending = tracks.where((track) => !track.isDownloaded).toList();
+      _downloads.enqueueAll(pending, quality: quality);
+      queued = pending.length;
+    }
+
+    // Cover art and lyrics used to be looked up only when a download finished,
+    // which meant an imported playlist showed placeholder notes for as long as
+    // its queue took — and forever for anything whose download failed or was
+    // never started. The lookups are cheap, independent of the audio, and the
+    // setting that turns them on says "as each track is added". Backgrounded:
+    // an import must not wait on a catalogue. `enrichMissing` is the one that
+    // consults the settings and skips what is already complete, so calling it
+    // unconditionally costs nothing when the feature is off.
+    unawaited(
+      _downloads.enrichMissing(tracks).catchError((Object error) {
+        log.debug(_tag, 'import enrichment skipped: $error');
+        return 0;
+      }),
+    );
+
+    log.info(
+      _tag,
+      'imported ${tracks.length - skipped} new, $skipped existing, '
+      '$queued queued',
+    );
+
+    return ImportResult(
+      added: tracks.length - skipped,
+      skipped: skipped,
+      queued: queued,
+      playlist: playlist,
+    );
+  }
+
+  // ------------------------------------------------------------ local files
+
+  /// Imports an audio file already on the device.
+  ///
+  /// [title] and [artist] override whatever the filename suggests, which is
+  /// what makes importing a pile of badly named mp3s bearable.
+  Future<Track> importLocalFile(
+    String path, {
+    String? title,
+    String? artist,
+    String? album,
+  }) async {
+    final file = File(path);
+    if (!file.existsSync()) {
+      throw StorageFailure.io(operation: 'read $path');
+    }
+
+    final extension =
+        p.extension(path).replaceFirst('.', '').toLowerCase();
+    const supported = {'mp3', 'm4a', 'aac', 'opus', 'ogg', 'oga', 'flac', 'wav', 'webm'};
+    if (!supported.contains(extension)) {
+      throw ImportFailure.unsupportedFile(extension: extension);
+    }
+
+    // Fall back to the filename, parsed the same way a video title is.
+    final basename = p.basenameWithoutExtension(path);
+    final parsed = TitleParser.parse(basename);
+
+    final duration = await _probe.durationOf(path);
+    final size = await file.length();
+
+    final track = _library.create(
+      title: title?.trim().isNotEmpty ?? false ? title!.trim() : parsed.title,
+      artist:
+          artist?.trim().isNotEmpty ?? false ? artist!.trim() : parsed.artist,
+      album: album,
+      duration: duration,
+      source: SourceRef.local,
+      variant: parsed.variant,
+    );
+
+    // Copy into the library so it survives the original being moved.
+    final relativePath =
+        _library.storage.audioPathFor(track, extension);
+    await _library.storage.writeBytes(relativePath, await file.readAsBytes());
+
+    final stored = track.copyWith(
+      audio: LocalAudio(
+        relativePath: relativePath,
+        codec: AudioCodec.fromName(extension),
+        bitrateKbps: duration.inSeconds > 0
+            ? (size * 8 / duration.inSeconds / 1000).round()
+            : 0,
+        sizeBytes: size,
+        quality: AudioQuality.best,
+        downloadedAt: DateTime.now().toUtc(),
+      ),
+    );
+    _library.save(stored);
+    log.info(_tag, 'imported local file ${p.basename(path)}');
+
+    unawaited(_downloads.enrich(stored));
+    return stored;
+  }
+
+  // -------------------------------------------------------------- variants
+
+  /// Finds other versions of [track]: instrumental, slowed, remix and so on.
+  ///
+  /// Returns an empty list when nothing plausible comes back. It used to fall
+  /// back to the raw search results, which meant the tab for a variant nobody
+  /// had ever made filled up with unrelated songs by unrelated artists — a
+  /// slowed edit of something else offered under "Sped up". Showing nothing is
+  /// the honest answer, and the only one a user can act on.
+  Future<List<SourceTrack>> findVariants(
+    Track track,
+    TrackVariant variant, {
+    int limit = 12,
+  }) async {
+    final query = '${track.artist} ${track.title} ${variant.searchTerm}';
+    final results = await _sources.audioSource.search(query, limit: limit * 3);
+
+    return [
+      for (final result in results)
+        if (TrackMatcher.isPlausibleVariant(
+          result,
+          title: track.title,
+          artist: track.artist,
+          wanted: variant,
+        ))
+          result,
+    ].take(limit).toList();
+  }
+
+  /// Adds a chosen variant, linked back to the original.
+  Future<Track> addVariant(
+    Track original,
+    SourceTrack chosen,
+    TrackVariant variant, {
+    required AudioQuality quality,
+  }) async {
+    final existing = _library.trackBySource(chosen.ref);
+    if (existing != null) return existing;
+
+    final track = chosen
+        .toTrack(id: Ids.uuid(), parentTrackId: original.id)
+        .copyWith(variant: variant);
+    _library.save(track);
+    _downloads.enqueue(track, quality: quality, priority: 10);
+    return track;
+  }
+
+  void close() => _probe.dispose();
+}

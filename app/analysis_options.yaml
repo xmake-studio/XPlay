@@ -1,0 +1,33 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  language:
+    strict-casts: true
+    strict-inference: true
+  errors:
+    unused_import: error
+    unused_local_variable: error
+    dead_code: error
+  exclude:
+    - "build/**"
+    - "**/*.g.dart"
+
+linter:
+  rules:
+    # Disabled project-wide: XPlay's services take their collaborators as
+    # named parameters and store them in private fields. The rule's suggested
+    # fix (`required this._foo`) does not compile, because Dart forbids named
+    # parameters beginning with an underscore. Every report is a false
+    # positive, so the rule is off rather than suppressed line by line.
+    prefer_initializing_formals: false
+
+    # Enabled on top of flutter_lints.
+    avoid_dynamic_calls: true
+    cancel_subscriptions: true
+    close_sinks: true
+    directives_ordering: true
+    prefer_final_locals: true
+    prefer_single_quotes: true
+    require_trailing_commas: true
+    unawaited_futures: true
+    use_super_parameters: true

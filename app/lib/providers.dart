@@ -1,0 +1,201 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:xplay_core/xplay_core.dart';
+
+import 'app_services.dart';
+import 'data/repositories/library_repository.dart';
+import 'data/settings/app_settings.dart';
+import 'data/settings/settings_controller.dart';
+import 'downloads/download_manager.dart';
+import 'imports/import_service.dart';
+import 'playback/player_controller.dart';
+import 'sources/source_registry.dart';
+import 'sync/sync_service.dart';
+
+/// The service container. Overridden in `main` with the booted instance.
+///
+/// Reading it without that override is a programming error, hence the throw:
+/// it fails loudly at the first read rather than handing out a half-built app.
+final servicesProvider = Provider<AppServices>(
+  (ref) => throw StateError(
+    'servicesProvider was read before AppServices.boot() supplied it. '
+    'Override it in the root ProviderScope.',
+  ),
+);
+
+final libraryProvider = Provider<LibraryRepository>(
+  (ref) => ref.watch(servicesProvider).library,
+);
+
+final playerProvider = ChangeNotifierProvider<PlayerController>(
+  (ref) => ref.watch(servicesProvider).player,
+);
+
+final settingsControllerProvider = ChangeNotifierProvider<SettingsController>(
+  (ref) => ref.watch(servicesProvider).settings,
+);
+
+/// Current settings value, so widgets can watch settings without watching the
+/// controller's every notification.
+final settingsProvider = Provider<AppSettings>(
+  (ref) => ref.watch(settingsControllerProvider).value,
+);
+
+/// Bumped after any write to the library.
+///
+/// The library is a synchronous SQLite database rather than a stream, so this
+/// is what tells dependent providers to re-query. Explicit invalidation beats
+/// a reactive query layer here: it is one integer, it is obvious in a stack
+/// trace, and it costs nothing when nothing changes.
+final libraryRevisionProvider = StateProvider<int>((ref) => 0);
+
+/// Call after any mutation so the visible lists refresh.
+void invalidateLibrary(Ref ref) =>
+    ref.read(libraryRevisionProvider.notifier).state++;
+
+/// Same, from a widget.
+void invalidateLibraryFrom(WidgetRef ref) =>
+    ref.read(libraryRevisionProvider.notifier).state++;
+
+/// Everything that means "the library may have changed since you last read it".
+///
+/// Two things can change it, and only one of them announces itself. Widgets
+/// call [invalidateLibrary] after a write; the download queue cannot, because
+/// it runs below the widget layer and has no `ref` — so it writes the finished
+/// file straight into the database and nothing above notices. The library then
+/// goes on handing out the copies it read before the file existed, which is how
+/// a track whose row said *Done* was still reported as never downloaded when it
+/// was played, and quietly queued all over again.
+///
+/// Recomputed on every download notification, which is several times a second
+/// during a transfer, but the value only *changes* when a track gains a file
+/// or gains cover art, a genre or lyrics. Dependents therefore re-query when
+/// something moved and not otherwise.
+final libraryChangedProvider = Provider<(int, int, int)>(
+  (ref) => (
+    ref.watch(libraryRevisionProvider),
+    ref.watch(downloadManagerProvider).completions,
+    ref.watch(downloadManagerProvider).enrichments,
+  ),
+);
+
+/// The filter currently applied to the library view.
+///
+/// The stored sort is the *starting* value and is deliberately read rather
+/// than watched. Watching it rebuilds this provider — discarding the search
+/// text and every active filter — whenever any unrelated setting changes, and
+/// settings change constantly: every frame of a volume drag, every repeat or
+/// shuffle toggle, and the sort menu's own write. Picking a sort order would
+/// have cleared the filters the user had just set.
+final libraryQueryProvider = StateProvider<LibraryQuery>(
+  (ref) => LibraryQuery(sort: ref.read(settingsProvider).librarySort),
+);
+
+/// Tracks matching [libraryQueryProvider].
+final libraryTracksProvider = Provider<List<Track>>((ref) {
+  ref.watch(libraryChangedProvider);
+  final query = ref.watch(libraryQueryProvider);
+  return ref.watch(libraryProvider).search(query);
+});
+
+final playlistsProvider = Provider<List<Playlist>>((ref) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).playlists();
+});
+
+/// One playlist, or null once it has been deleted.
+final playlistProvider = Provider.family<Playlist?, String>((ref, id) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).playlist(id);
+});
+
+/// A playlist's tracks, in playlist order.
+final playlistTracksProvider = Provider.family<List<Track>, String>((ref, id) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).playlistTracks(id);
+});
+
+/// Cover paths for a playlist's preview mosaic.
+///
+/// Kept apart from [playlistTracksProvider] because the sidebar draws every
+/// playlist at once: loading each one's whole track list to look at four
+/// covers would re-query the library end to end on every download that
+/// finishes.
+final playlistCoversProvider = Provider.family<List<String>, String>((ref, id) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).playlistCoverPaths(id);
+});
+
+/// The playlists a track belongs to, for ticking the ones it is already in.
+final playlistsContainingProvider =
+    Provider.family<Set<String>, String>((ref, trackId) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).playlistIdsContaining(trackId);
+});
+
+final genreFacetsProvider = Provider<List<FacetCount>>((ref) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).genres();
+});
+
+final moodFacetsProvider = Provider<List<FacetCount>>((ref) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).moods();
+});
+
+final artistFacetsProvider = Provider<List<FacetCount>>((ref) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).artists();
+});
+
+final libraryStatsProvider = Provider<LibraryStats>((ref) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).stats();
+});
+
+final downloadManagerProvider = ChangeNotifierProvider<DownloadManager>(
+  (ref) => ref.watch(servicesProvider).downloadManager,
+);
+
+final importServiceProvider = Provider<ImportService>(
+  (ref) => ref.watch(servicesProvider).imports,
+);
+
+final sourceRegistryProvider = Provider<SourceRegistry>(
+  (ref) => ref.watch(servicesProvider).sources,
+);
+
+final syncServiceProvider = ChangeNotifierProvider<SyncService>(
+  (ref) => ref.watch(servicesProvider).sync,
+);
+
+/// The id of whatever is playing, and nothing else about it.
+///
+/// The player notifies on every position tick, so anything that watches it
+/// wholesale re-runs several times a second. Narrowing to the id keeps the
+/// providers below from doing that work when nothing they care about moved.
+final currentTrackIdProvider = Provider<String?>(
+  (ref) => ref.watch(playerProvider.select((player) => player.currentTrack?.id)),
+);
+
+/// Whether the engine is running, and nothing else about it.
+///
+/// Narrow for the same reason as [currentTrackIdProvider]: the playing marker
+/// on every row and every playlist watches this, and watching the whole player
+/// would rebuild all of them on every position tick.
+final isPlayingProvider = Provider<bool>(
+  (ref) => ref.watch(playerProvider.select((player) => player.isPlaying)),
+);
+
+/// The playlist the current queue was started from, if any.
+final playingPlaylistIdProvider = Provider<String?>(
+  (ref) =>
+      ref.watch(playerProvider.select((player) => player.playingCollectionId)),
+);
+
+/// Lyrics for the track that is currently playing, if any have been stored.
+final currentLyricsProvider = Provider<Lyrics?>((ref) {
+  ref.watch(libraryChangedProvider);
+  final trackId = ref.watch(currentTrackIdProvider);
+  if (trackId == null) return null;
+  return ref.watch(libraryProvider).lyrics(trackId);
+});

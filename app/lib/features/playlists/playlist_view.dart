@@ -1,0 +1,427 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:xplay_core/xplay_core.dart';
+
+import '../../core/formatting.dart';
+import '../../core/theme.dart';
+import '../../providers.dart';
+import '../../ui/navigation.dart';
+import '../../ui/widgets/playlist_artwork.dart';
+import '../../ui/widgets/selection_toolbar.dart';
+import '../../ui/widgets/track_row.dart';
+import '../library/bulk_actions.dart';
+import '../library/track_menu.dart';
+import 'add_to_playlist.dart';
+import 'playlist_actions.dart';
+
+/// One playlist: its tracks, in order, with everything you can do to them.
+///
+/// Part of the shell rather than a route pushed over it. As a route it covered
+/// the navigation *and* the player bar, so opening a playlist took away the
+/// transport controls for the music it was about to start — the one screen
+/// where they are most likely to be wanted.
+class PlaylistView extends ConsumerStatefulWidget {
+  const PlaylistView({required this.playlistId, super.key});
+
+  final String playlistId;
+
+  @override
+  ConsumerState<PlaylistView> createState() => _PlaylistViewState();
+}
+
+class _PlaylistViewState extends ConsumerState<PlaylistView> {
+  final Set<String> _selected = {};
+  bool _selecting = false;
+
+  void _toggle(String trackId) {
+    setState(() {
+      if (!_selected.remove(trackId)) _selected.add(trackId);
+      if (_selected.isEmpty) _selecting = false;
+    });
+  }
+
+  void _startSelecting(String trackId) {
+    setState(() {
+      _selecting = true;
+      _selected.add(trackId);
+    });
+  }
+
+  void _clearSelection() {
+    setState(() {
+      _selecting = false;
+      _selected.clear();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final playlist = ref.watch(playlistProvider(widget.playlistId));
+    final tracks = ref.watch(playlistTracksProvider(widget.playlistId));
+
+    if (playlist == null) {
+      return const Center(child: Text('This playlist is gone'));
+    }
+
+    // A track deleted from the library while the selection was open must not
+    // stay in it, or a bulk action operates on something that no longer exists.
+    final visible = tracks.map((track) => track.id).toSet();
+    _selected.removeWhere((id) => !visible.contains(id));
+
+    final chosen = [
+      for (final track in tracks)
+        if (_selected.contains(track.id)) track,
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_selecting)
+          SelectionToolbar(
+            count: _selected.length,
+            total: tracks.length,
+            onSelectAll: () => setState(() {
+              if (_selected.length >= tracks.length) {
+                _selected.clear();
+              } else {
+                _selected
+                  ..clear()
+                  ..addAll(visible);
+              }
+            }),
+            onClear: _clearSelection,
+            actions: [
+              SelectionAction(
+                icon: Icons.playlist_remove,
+                label: 'Remove from playlist',
+                onPressed: chosen.isEmpty
+                    ? null
+                    : () {
+                        final removed =
+                            ref.read(libraryProvider).removeFromPlaylist(
+                                  playlist.id,
+                                  chosen.map((track) => track.id),
+                                );
+                        invalidateLibraryFrom(ref);
+                        _clearSelection();
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Removed ${Fmt.count(removed, 'track')} from '
+                              '"${playlist.name}"',
+                            ),
+                          ),
+                        );
+                      },
+              ),
+              SelectionAction(
+                icon: Icons.playlist_add,
+                label: 'Add to playlist',
+                onPressed: chosen.isEmpty
+                    ? null
+                    : () => showAddToPlaylistSheet(
+                          context,
+                          ref,
+                          [for (final track in chosen) track.id],
+                          excludePlaylistId: playlist.id,
+                        ),
+              ),
+              SelectionAction(
+                icon: Icons.download,
+                label: 'Download again',
+                onPressed: chosen.isEmpty
+                    ? null
+                    : () => BulkActions.redownload(context, ref, chosen),
+              ),
+              // The library offered this and a playlist did not, which made no
+              // sense: a playlist is where a missing cover is most visible.
+              SelectionAction(
+                icon: Icons.image_search,
+                label: 'Find artwork and lyrics',
+                onPressed: chosen.isEmpty
+                    ? null
+                    : () =>
+                        BulkActions.findArtworkAndLyrics(context, ref, chosen),
+              ),
+              SelectionAction(
+                icon: Icons.delete_outline,
+                label: 'Delete',
+                destructive: true,
+                onPressed: chosen.isEmpty
+                    ? null
+                    : () async {
+                        if (await BulkActions.delete(context, ref, chosen)) {
+                          _clearSelection();
+                        }
+                      },
+              ),
+            ],
+          )
+        else
+          _Header(
+            playlist: playlist,
+            tracks: tracks,
+            onSelect: tracks.isEmpty
+                ? null
+                : () => setState(() => _selecting = true),
+          ),
+        const Divider(height: 1),
+        Expanded(
+          child: tracks.isEmpty
+              ? _EmptyState(playlist: playlist)
+              : _TrackList(
+                  playlistId: playlist.id,
+                  tracks: tracks,
+                  selecting: _selecting,
+                  selected: _selected,
+                  onToggle: _toggle,
+                  onStartSelecting: _startSelecting,
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+class _Header extends ConsumerWidget {
+  const _Header({
+    required this.playlist,
+    required this.tracks,
+    required this.onSelect,
+  });
+
+  final Playlist playlist;
+  final List<Track> tracks;
+  final VoidCallback? onSelect;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final player = ref.watch(playerProvider);
+    final isWide =
+        MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
+    final total = tracks.fold(
+      Duration.zero,
+      (sum, track) => sum + track.duration,
+    );
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        XSpace.lg,
+        XSpace.md,
+        XSpace.lg,
+        XSpace.md,
+      ),
+      child: Row(
+        children: [
+          // The sidebar is the way back on a wide window; on a narrow one this
+          // is the only one there is.
+          if (!isWide) ...[
+            IconButton(
+              tooltip: 'All playlists',
+              iconSize: 20,
+              icon: const Icon(Icons.arrow_back),
+              onPressed: () => closePlaylist(ref),
+            ),
+            const SizedBox(width: XSpace.xs),
+          ],
+          PlaylistArtwork(playlist: playlist, size: 56),
+          const SizedBox(width: XSpace.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  playlist.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                Text(
+                  tracks.isEmpty
+                      ? 'Empty · ${playlist.origin.label}'
+                      : '${Fmt.count(tracks.length, 'track')} · '
+                          '${Fmt.durationLong(total)} · '
+                          '${playlist.origin.label}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+          if (tracks.isNotEmpty) ...[
+            // Selecting and shuffling are reachable from the row menu and the
+            // playlist menu on a narrow window, where four controls and a name
+            // do not fit beside each other.
+            if (isWide) ...[
+              Tooltip(
+                message: 'Select tracks',
+                child: OutlinedButton.icon(
+                  onPressed: onSelect,
+                  icon: const Icon(Icons.check_box_outlined, size: 17),
+                  label: const Text('Select'),
+                ),
+              ),
+              const SizedBox(width: XSpace.sm),
+              OutlinedButton.icon(
+                onPressed: () {
+                  player
+                    ..setShuffle(ShuffleMode.random)
+                    ..playAll(tracks, collectionId: playlist.id);
+                },
+                icon: const Icon(Icons.shuffle, size: 17),
+                label: const Text('Shuffle'),
+              ),
+              const SizedBox(width: XSpace.sm),
+            ],
+            FilledButton.icon(
+              onPressed: () =>
+                  player.playAll(tracks, collectionId: playlist.id),
+              icon: const Icon(Icons.play_arrow, size: 19),
+              label: const Text('Play'),
+            ),
+          ],
+          PlaylistMenuButton(playlist: playlist, ref: ref),
+        ],
+      ),
+    );
+  }
+}
+
+/// The ordered list.
+///
+/// Reorderable while nothing is selected, and a plain list once something is:
+/// dragging a row you are also ticking is ambiguous, and the drag handle would
+/// sit exactly where the tick box goes.
+class _TrackList extends ConsumerWidget {
+  const _TrackList({
+    required this.playlistId,
+    required this.tracks,
+    required this.selecting,
+    required this.selected,
+    required this.onToggle,
+    required this.onStartSelecting,
+  });
+
+  final String playlistId;
+  final List<Track> tracks;
+  final bool selecting;
+  final Set<String> selected;
+  final void Function(String trackId) onToggle;
+  final void Function(String trackId) onStartSelecting;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final player = ref.watch(playerProvider);
+
+    Widget rowFor(int index, {Widget? handle}) {
+      final track = tracks[index];
+      return TrackRow(
+        key: ValueKey('${track.id}-$index'),
+        track: track,
+        isCurrent: player.currentTrack?.id == track.id,
+        isPlaying: player.isPlaying,
+        selectable: selecting,
+        selected: selected.contains(track.id),
+        onToggleSelected: () => onToggle(track.id),
+        onLongPress: () => onStartSelecting(track.id),
+        leading: handle,
+        onTap: () => player.playAll(
+          tracks,
+          startIndex: index,
+          collectionId: playlistId,
+        ),
+        onMenu: (position) => _openMenu(context, ref, track, position),
+        onContextMenu: (position) => _openMenu(context, ref, track, position),
+      );
+    }
+
+    if (selecting) {
+      return ListView.builder(
+        primary: false,
+        itemCount: tracks.length,
+        itemExtent: XSpace.rowHeight,
+        itemBuilder: (context, index) => rowFor(index),
+      );
+    }
+
+    return ReorderableListView.builder(
+      primary: false,
+      buildDefaultDragHandles: false,
+      itemCount: tracks.length,
+      itemBuilder: (context, index) => rowFor(
+        index,
+        handle: ReorderableDragStartListener(
+          index: index,
+          child: Padding(
+            padding: const EdgeInsets.only(right: XSpace.xs),
+            child: Icon(
+              Icons.drag_indicator,
+              size: 17,
+              color: context.colors.textTertiary,
+            ),
+          ),
+        ),
+      ),
+      // `onReorderItem` rather than the older `onReorder`: it reports the
+      // destination in the list as it will be *after* the row is lifted out,
+      // so a downward move does not need the off-by-one correction that the
+      // deprecated callback demanded.
+      onReorderItem: (from, to) {
+        ref.read(libraryProvider).reorderPlaylist(playlistId, from, to);
+        invalidateLibraryFrom(ref);
+      },
+    );
+  }
+
+  void _openMenu(
+    BuildContext context,
+    WidgetRef ref,
+    Track track,
+    Offset position,
+  ) =>
+      showTrackMenu(
+        context,
+        ref,
+        track,
+        position: position,
+        playlistId: playlistId,
+        onSelect: () => onStartSelecting(track.id),
+      );
+}
+
+class _EmptyState extends StatelessWidget {
+  const _EmptyState({required this.playlist});
+
+  final Playlist playlist;
+
+  @override
+  Widget build(BuildContext context) => Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.queue_music,
+                size: 34,
+                color: context.colors.textTertiary,
+              ),
+              const SizedBox(height: XSpace.lg),
+              Text(
+                'Nothing in "${playlist.name}" yet',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: XSpace.sm),
+              Text(
+                'Select tracks in your library and choose "Add to playlist".',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ],
+          ),
+        ),
+      );
+}

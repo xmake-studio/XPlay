@@ -1,0 +1,235 @@
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import 'package:xplay_core/xplay_core.dart';
+
+import 'core/app_log.dart';
+import 'data/db/app_database.dart';
+import 'data/db/download_dao.dart';
+import 'data/db/lyrics_dao.dart';
+import 'data/db/playlist_dao.dart';
+import 'data/db/track_dao.dart';
+import 'data/repositories/library_repository.dart';
+import 'data/settings/app_settings.dart';
+import 'data/settings/settings_controller.dart';
+import 'data/storage/media_store.dart';
+import 'downloads/download_manager.dart';
+import 'imports/import_service.dart';
+import 'playback/audio_engine.dart';
+import 'playback/media_controls.dart';
+import 'playback/media_controls_binder.dart';
+import 'playback/media_kit_engine.dart';
+import 'playback/player_controller.dart';
+import 'sources/source_registry.dart';
+import 'sync/sync_service.dart';
+
+/// Everything the app needs, constructed once at startup.
+///
+/// Built eagerly in `main` rather than lazily through providers so that a
+/// failure to open the database or the media folder happens before the first
+/// frame, where it can be shown as a proper error screen instead of a red
+/// widget somewhere deep in the tree.
+class AppServices {
+  AppServices._({
+    required this.database,
+    required this.storage,
+    required this.settings,
+    required this.library,
+    required this.engine,
+    required this.player,
+    required this.downloads,
+    required this.mediaControls,
+    required this.sources,
+    required this.downloadManager,
+    required this.imports,
+    required this.sync,
+  });
+
+  /// Assembles a container from parts a test already built.
+  ///
+  /// The widget layer reaches almost everything through this object, so
+  /// without a seam here a screen test would have to override a provider per
+  /// service and would still miss the ones a screen reads directly.
+  @visibleForTesting
+  factory AppServices.forTesting({
+    required AppDatabase database,
+    required MediaStore storage,
+    required SettingsController settings,
+    required LibraryRepository library,
+    required AudioEngine engine,
+    required PlayerController player,
+    required DownloadDao downloads,
+    required SourceRegistry sources,
+    required DownloadManager downloadManager,
+    required ImportService imports,
+    required SyncService sync,
+    MediaControlsBinder? mediaControls,
+  }) =>
+      AppServices._(
+        database: database,
+        storage: storage,
+        settings: settings,
+        library: library,
+        engine: engine,
+        player: player,
+        downloads: downloads,
+        mediaControls: mediaControls ??
+            MediaControlsBinder(
+              player: player,
+              library: library,
+              controls: const NoopMediaControls(),
+            ),
+        sources: sources,
+        downloadManager: downloadManager,
+        imports: imports,
+        sync: sync,
+      );
+
+  final AppDatabase database;
+  final MediaStore storage;
+  final SettingsController settings;
+  final LibraryRepository library;
+  final AudioEngine engine;
+  final PlayerController player;
+  final DownloadDao downloads;
+
+  /// Bridge to the OS media controls: SMTC on Windows, the notification on
+  /// Android.
+  final MediaControlsBinder mediaControls;
+
+  /// Every external provider XPlay can reach.
+  final SourceRegistry sources;
+
+  final DownloadManager downloadManager;
+  final ImportService imports;
+
+  /// Talks to the self-hosted server. Metadata only; audio never leaves the
+  /// device.
+  final SyncService sync;
+
+  static const String _tag = 'boot';
+
+  /// Boots every service in dependency order.
+  ///
+  /// Throws [XPlayFailure] on anything the user could plausibly fix, so the
+  /// caller can render a readable startup error.
+  /// [platformMediaControls] is supplied by `main` on Android, where the media
+  /// session has to be created before the app starts. Other platforms leave it
+  /// null and the binder picks its own implementation.
+  static Future<AppServices> boot({MediaControls? platformMediaControls}) async {
+    final stopwatch = Stopwatch()..start();
+
+    // The database has to come first: settings live in it, and settings say
+    // where the media root is.
+    final storageRootProbe = await MediaStore.open();
+    final databasePath = p.join(storageRootProbe.root.path, 'library.db');
+    log.info(_tag, 'database: $databasePath');
+
+    final database = AppDatabase.open(databasePath);
+    final settingsStore = SettingsStore(database);
+    final settings = SettingsController(settingsStore);
+
+    // Re-open the store if the user has pointed the library somewhere else.
+    final override = settings.value.mediaRootOverride;
+    final storage = override == null
+        ? storageRootProbe
+        : await MediaStore.open(overrideRoot: override);
+
+    final tracks = TrackDao(database);
+    final playlists = PlaylistDao(database);
+    final lyrics = LyricsDao(database);
+    final downloads = DownloadDao(database);
+
+    final library = LibraryRepository(
+      database: database,
+      tracks: tracks,
+      playlists: playlists,
+      lyrics: lyrics,
+      storage: storage,
+    );
+
+    final engine = MediaKitEngine();
+    await engine.initialize();
+
+    // Downloads are built before the player so that pressing play on a track
+    // that was never downloaded can queue it, rather than just complaining.
+    final sources = SourceRegistry(settings: settings.value);
+    final downloadManager = DownloadManager(
+      dao: downloads,
+      library: library,
+      sources: sources,
+      settings: settings,
+    );
+
+    final player = PlayerController(
+      engine: engine,
+      library: library,
+      settings: settings,
+      onNeedsDownload: (track) =>
+          downloadManager.enqueue(track, priority: 100),
+    );
+    await player.restoreSettings();
+
+    final mediaControls = MediaControlsBinder(
+      player: player,
+      library: library,
+      controls: platformMediaControls,
+    );
+    await mediaControls.start();
+    final imports = ImportService(
+      library: library,
+      sources: sources,
+      downloads: downloadManager,
+    );
+    final sync = SyncService(
+      database: database,
+      tracks: tracks,
+      playlists: playlists,
+      settings: settings,
+    );
+
+    // Startup housekeeping. None of it is allowed to prevent the app opening,
+    // so failures are logged and swallowed.
+    try {
+      library.tidy();
+      final recovered = downloads.recoverInterrupted();
+      if (recovered > 0) {
+        log.info(_tag, 're-queued $recovered interrupted download(s)');
+      }
+      await storage.cleanPartials();
+    } catch (error, stackTrace) {
+      log.error(_tag, 'startup housekeeping failed', error, stackTrace);
+    }
+
+    log.info(_tag, 'booted in ${stopwatch.elapsedMilliseconds} ms');
+
+    return AppServices._(
+      database: database,
+      storage: storage,
+      settings: settings,
+      library: library,
+      engine: engine,
+      player: player,
+      downloads: downloads,
+      mediaControls: mediaControls,
+      sources: sources,
+      downloadManager: downloadManager,
+      imports: imports,
+      sync: sync,
+    );
+  }
+
+  /// Releases everything, in reverse order of construction.
+  Future<void> shutdown() async {
+    log.info(_tag, 'shutting down');
+    settings.flush();
+    await mediaControls.stop();
+    sync.dispose();
+    imports.close();
+    downloadManager.dispose();
+    sources.close();
+    player.dispose();
+    await engine.dispose();
+    settings.dispose();
+    database.close();
+  }
+}

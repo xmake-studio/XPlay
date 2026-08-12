@@ -1,0 +1,18 @@
+name: xplay_core
+description: >-
+  Pure-Dart domain layer for XPlay: entities, value objects, failures and the
+  client/server sync protocol. Contains no Flutter, no I/O and no platform code,
+  so it can be shared verbatim between the app and the VPS sync server.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+
+dependencies:
+  collection: ^1.18.0
+  meta: ^1.15.0
+
+dev_dependencies:
+  lints: ^4.0.0
+  test: ^1.25.0

@@ -1,0 +1,653 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:http/http.dart' as http;
+import 'package:xplay_core/xplay_core.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
+
+import '../core/app_log.dart';
+import 'source_models.dart';
+import 'title_parser.dart';
+import 'track_source.dart';
+
+/// YouTube, via a pure-Dart extractor.
+///
+/// Chosen over shelling out to yt-dlp because it works identically on Windows
+/// and Android with no bundled Python and no external process, and because it
+/// reports exact stream sizes — which is what makes the pre-download total on
+/// the import screen a real number rather than an estimate.
+///
+/// Nothing here transcodes. YouTube already serves Opus at roughly 50, 70 and
+/// 160 kbps, so XPlay copies the stream it wants straight to disk.
+///
+/// ## Why the extraction is spelled out rather than left to the library
+///
+/// The extractor's defaults stopped working, in two separate places, and both
+/// failures looked like something they were not:
+///
+///  * Before resolving anything the library fetches the ordinary watch page.
+///    That page now answers a plain HTTP client with a captcha and HTTP 429 —
+///    on the first request, from an address that has downloaded nothing. The
+///    library reads 429 as rate limiting, which is how a fresh install came to
+///    report "YouTube is temporarily limiting requests" before a single byte
+///    had been transferred. [_manifest] passes `requireWatchPage: false`, and
+///    the InnerTube player endpoint answers happily without it.
+///
+///  * The player endpoint still hands stream URLs to the phone and tablet
+///    clients, but those URLs now serve roughly the first megabyte and answer
+///    403 to every byte range past it, unless the request carries a
+///    proof-of-origin token this app has no way to mint. That is a nasty shape
+///    of bug: a test that reads a short prefix passes, and every real download
+///    of the same video dies a second later. The headset client
+///    (`ANDROID_VR`) is the one whose URLs still serve a whole file, and it
+///    only answers at all when the player request carries a visitor id — which
+///    is why [_visitorId] exists.
+class YoutubeSource implements AudioSource {
+  YoutubeSource({http.Client? httpClient}) : _injectedHttp = httpClient;
+
+  static const String _tag = 'youtube';
+
+  /// Supplied by a test that wants to see the requests. Never closed here —
+  /// whoever passed it in owns it.
+  final http.Client? _injectedHttp;
+
+  http.Client? _ownHttp;
+
+  /// Used for the visitor-id lookup and for reading stream bytes. Kept apart
+  /// from the extractor's own client because these requests are ours.
+  http.Client get _http => _injectedHttp ?? (_ownHttp ??= http.Client());
+
+  yt.YoutubeExplode? _client;
+
+  yt.YoutubeExplode get _yt => _client ??= yt.YoutubeExplode();
+
+  @override
+  String get key => 'youtube';
+
+  @override
+  String get displayName => 'YouTube';
+
+  @override
+  Future<List<SourceTrack>> search(String query, {int limit = 20}) async {
+    if (query.trim().isEmpty) return const [];
+    return _guard('search YouTube', () async {
+      final results = await _yt.search.search(query);
+      return [
+        for (final video in results.take(limit)) _toSourceTrack(video),
+      ];
+    });
+  }
+
+  @override
+  Future<SourceTrack> details(SourceRef ref) => _guard(
+        'read video details',
+        () async => _toSourceTrack(await _yt.videos.get(ref.baseId)),
+      );
+
+  /// Stream metadata from the last manifest, keyed `videoId:itag`.
+  ///
+  /// [download] needs the extractor's own `StreamInfo` object, not just a URL,
+  /// so it is kept from the resolve step. Bounded so a long import cannot grow
+  /// it without limit.
+  final Map<String, yt.AudioOnlyStreamInfo> _streamInfoCache = {};
+
+  static const int _streamCacheLimit = 200;
+
+  @override
+  Future<List<StreamCandidate>> resolveStreams(SourceRef ref) =>
+      _guard('find audio for this video', () async {
+        final audio = await _audioStreams(ref);
+        return [
+          for (final stream in audio)
+            StreamCandidate(
+              url: stream.url.toString(),
+              codec: AudioCodec.fromName(stream.audioCodec),
+              // Kilobits, decimal — the unit bitrates are quoted in.
+              bitrateKbps: (stream.bitrate.bitsPerSecond / 1000).round(),
+              sizeBytes: stream.size.totalBytes,
+              container: stream.container.name,
+              // YouTube always decodes Opus at 48 kHz.
+              sampleRate: 48000,
+              // The manifest reports a real content length, so playlist size
+              // totals are exact rather than guessed.
+              isSizeExact: true,
+              providerTag: stream.tag.toString(),
+            ),
+        ];
+      });
+
+  Future<List<yt.AudioOnlyStreamInfo>> _audioStreams(SourceRef ref) async {
+    // baseId, not id: a chapter's id carries a `#start` suffix that only
+    // XPlay understands.
+    final manifest = await _manifest(ref.baseId);
+    final audio = manifest.audioOnly;
+
+    if (audio.isEmpty) {
+      throw SourceFailure.noAudioStream(title: ref.baseId);
+    }
+
+    if (_streamInfoCache.length > _streamCacheLimit) _streamInfoCache.clear();
+    for (final stream in audio) {
+      _streamInfoCache['${ref.baseId}:${stream.tag}'] = stream;
+    }
+    return audio;
+  }
+
+  /// Resolves the stream manifest for [videoId].
+  ///
+  /// The headset client is asked on its own first, because it is the only one
+  /// whose URLs serve a whole file and because keeping it alone means the
+  /// manifest cannot end up holding another client's crippled URL for a tag
+  /// the headset client also offered.
+  ///
+  /// A refusal is usually a stale visitor id, so the second attempt mints a
+  /// fresh one and widens the net: the phone and tablet clients still cover
+  /// short videos, and between them they reach a few uploads the headset
+  /// client will not play.
+  Future<yt.StreamManifest> _manifest(String videoId) async {
+    Object? lastError;
+    StackTrace? lastStack;
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final clients = <yt.YoutubeApiClient>[
+        await _headsetClient(),
+        if (attempt > 0) ...[
+          yt.YoutubeApiClient.androidSdkless,
+          yt.YoutubeApiClient.ios,
+          yt.YoutubeApiClient.tv,
+        ],
+      ];
+
+      try {
+        return await _yt.videos.streamsClient.getManifest(
+          videoId,
+          ytClients: clients,
+          requireWatchPage: false,
+        );
+      } catch (error, stackTrace) {
+        lastError = error;
+        lastStack = stackTrace;
+        // Whatever went wrong, a visitor id we have been reusing is the
+        // cheapest suspect and the cheapest thing to replace.
+        _visitorId = null;
+      }
+    }
+
+    Error.throwWithStackTrace(lastError!, lastStack!);
+  }
+
+  // ------------------------------------------------------------- api clients
+
+  /// Oculus build string. YouTube matches on it, so it travels with the
+  /// player request and is not a decoration.
+  static const String _headsetUserAgent =
+      'com.google.android.apps.youtube.vr.oculus/1.62.27 '
+      '(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+
+  /// The InnerTube client whose stream URLs still serve whole files.
+  Future<yt.YoutubeApiClient> _headsetClient() async {
+    final visitorId = await _visitorData();
+    return yt.YoutubeApiClient(
+      {
+        'context': {
+          'client': {
+            'clientName': 'ANDROID_VR',
+            'clientVersion': '1.62.27',
+            'deviceMake': 'Oculus',
+            'deviceModel': 'Quest 3',
+            'osName': 'Android',
+            'osVersion': '12L',
+            'androidSdkVersion': 32,
+            'userAgent': _headsetUserAgent,
+            'visitorData': ?visitorId,
+            'hl': 'en',
+            'timeZone': 'UTC',
+            'utcOffsetMinutes': 0,
+          },
+        },
+        'contentCheckOk': true,
+        'racyCheckOk': true,
+      },
+      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+      headers: {
+        'User-Agent': _headsetUserAgent,
+        'X-Goog-Visitor-Id': ?visitorId,
+      },
+    );
+  }
+
+  /// An anonymous session id, as YouTube's own service worker collects one.
+  ///
+  /// Without it the headset client answers `LOGIN_REQUIRED` — "sign in to
+  /// confirm you're not a bot" — and no streams come back at all. Cached for
+  /// the life of the process and dropped whenever a resolve fails, so a
+  /// rejected id costs one extra round trip rather than every later download.
+  String? _visitorId;
+  Future<String?>? _visitorIdInFlight;
+
+  /// When the lookup last failed outright.
+  ///
+  /// It normally answers in a tenth of a second, but when the network is
+  /// having a bad minute it does not answer at all. Without this, every one of
+  /// thirty chapter jobs sits out the timeout separately to learn the same
+  /// thing, and an import that would have taken seconds takes several minutes.
+  DateTime? _visitorFailedAt;
+
+  static const Duration _visitorRetryAfter = Duration(seconds: 60);
+
+  Future<String?> _visitorData() {
+    final cached = _visitorId;
+    if (cached != null) return Future.value(cached);
+
+    final failedAt = _visitorFailedAt;
+    if (failedAt != null &&
+        DateTime.now().difference(failedAt) < _visitorRetryAfter) {
+      return Future<String?>.value();
+    }
+
+    // Thirty chapter jobs resolving at once must mint one id between them.
+    return _visitorIdInFlight ??= _fetchVisitorData()
+        .whenComplete(() => _visitorIdInFlight = null);
+  }
+
+  Future<String?> _fetchVisitorData() async {
+    try {
+      final response = await _http
+          .get(
+            Uri.parse('https://www.youtube.com/sw.js_data'),
+            headers: const {
+              'User-Agent': _headsetUserAgent,
+              'Content-Type': 'application/json',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (response.statusCode != 200) {
+        _visitorFailedAt = DateTime.now();
+        return null;
+      }
+
+      // The response is JSON behind an anti-hijacking prefix.
+      var body = response.body;
+      if (body.startsWith(")]}'")) body = body.substring(4);
+
+      // An unlabelled nest of arrays, indexed exactly as youtube.com's own
+      // service worker indexes it. A shape change shows up as a cast error
+      // here, which the catch below turns into "carry on without one".
+      final root = jsonDecode(body) as List<Object?>;
+      final entry = (((root[0] as List<Object?>)[2] as List<Object?>)[0]
+          as List<Object?>)[0] as List<Object?>;
+      _visitorFailedAt = null;
+      return _visitorId = entry[13] as String;
+    } on Object catch (error) {
+      _visitorFailedAt = DateTime.now();
+      // Not fatal on its own: resolving still works for short videos, and the
+      // failure that follows says something more useful than this would.
+      log.debug(_tag, 'visitor id lookup failed: $error');
+      return null;
+    }
+  }
+
+  // --------------------------------------------------------------- transfer
+
+  /// How much of a file one request may ask for.
+  ///
+  /// YouTube stops answering somewhere above ten megabytes — a larger window
+  /// does not error, it simply never completes — so the transfer is a walk of
+  /// windows rather than one long read. Eight leaves room under the ceiling
+  /// while still costing only nine round trips for an hour of Opus.
+  static const int _windowBytes = 8 * 1024 * 1024;
+
+  /// How many times a refused window may be answered with a fresh URL.
+  static const int _maxUrlRefreshes = 3;
+
+  @override
+  Stream<List<int>> download(SourceRef ref, StreamCandidate stream) async* {
+    final info = await _guard(
+      'prepare this download',
+      () async {
+        final key = '${ref.baseId}:${stream.providerTag}';
+        final cached = _streamInfoCache[key];
+        if (cached != null) return cached;
+
+        // The manifest was resolved a while ago and has aged out, or this is a
+        // fresh process. Re-resolve and match by itag.
+        final streams = await _audioStreams(ref);
+        final match = _streamInfoCache[key] ??
+            streams.firstWhere(
+              (candidate) => candidate.tag.toString() == stream.providerTag,
+              orElse: () => streams.first,
+            );
+        return match;
+      },
+    );
+
+    yield* _read(ref, info);
+  }
+
+  /// Reads [info] in ranged windows, refreshing the URL when one is refused.
+  ///
+  /// The extractor has a reader of its own, and it is not used, for one
+  /// reason: when a window comes back 4xx it recovers by asking for a fresh
+  /// manifest through its own defaults — which means the watch page, which
+  /// means the captcha. A transfer that hits a single expired URL would
+  /// therefore die reporting a rate limit that was never real. Refreshing is
+  /// this class's job because only this class knows how to ask.
+  Stream<List<int>> _read(SourceRef ref, yt.AudioOnlyStreamInfo info) async* {
+    final total = info.size.totalBytes;
+    var url = info.url;
+    var position = 0;
+    var refreshes = 0;
+    var emptyWindows = 0;
+
+    while (position < total) {
+      final end = math.min(position + _windowBytes, total) - 1;
+
+      final http.StreamedResponse response;
+      try {
+        final request = http.Request('GET', url)
+          ..headers['Range'] = 'bytes=$position-$end'
+          ..headers['User-Agent'] = _headsetUserAgent;
+        response = await _http
+            .send(request)
+            .timeout(const Duration(seconds: 60));
+      } on TimeoutException catch (error, stackTrace) {
+        throw NetworkFailure.timeout(
+          what: 'YouTube',
+          cause: error,
+          stackTrace: stackTrace,
+        );
+      } on SocketException catch (error, stackTrace) {
+        throw NetworkFailure.offline(cause: error, stackTrace: stackTrace);
+      }
+
+      // 403 and 410 are what an expired or revoked URL looks like; the fix for
+      // both is a new one.
+      if (response.statusCode == 403 || response.statusCode == 410) {
+        await response.stream.drain<void>();
+        if (refreshes++ >= _maxUrlRefreshes) {
+          throw SourceFailure.extractorBroken(
+            source: 'YouTube',
+            cause: 'refused byte range $position-$end after '
+                '$refreshes fresh URLs (HTTP ${response.statusCode})',
+          );
+        }
+        log.debug(_tag, 'window refused at $position, re-resolving');
+        url = await _freshUrl(ref, info.tag);
+        continue;
+      }
+
+      if (response.statusCode == 429) {
+        await response.stream.drain<void>();
+        throw const RateLimitFailure(service: 'YouTube');
+      }
+
+      if (response.statusCode >= 400) {
+        await response.stream.drain<void>();
+        throw NetworkFailure.server(
+          service: 'YouTube',
+          statusCode: response.statusCode,
+        );
+      }
+
+      // 200 rather than 206 means the range was ignored and the body starts
+      // at byte zero. Appending that to what is already written would leave a
+      // file that is the right length nowhere and plays as noise partway
+      // through, so the overlap is dropped as it arrives.
+      var skip = response.statusCode == 200 ? position : 0;
+      if (skip > 0) {
+        log.debug(_tag, 'range ignored at $position, skipping the overlap');
+      }
+
+      final windowStart = position;
+      await for (final chunk in response.stream) {
+        if (skip > 0) {
+          if (skip >= chunk.length) {
+            skip -= chunk.length;
+            continue;
+          }
+          final kept = chunk.sublist(skip);
+          skip = 0;
+          position += kept.length;
+          yield kept;
+          continue;
+        }
+        position += chunk.length;
+        yield chunk;
+      }
+
+      // A window that ends early is a dropped connection, and the next pass
+      // simply resumes from wherever it stopped. One that moves the position
+      // nowhere would loop forever, so it is counted.
+      if (position == windowStart) {
+        if (++emptyWindows > _maxUrlRefreshes) {
+          throw NetworkFailure.timeout(
+            what: 'The download',
+            cause: 'YouTube stopped sending data at $position of $total bytes',
+          );
+        }
+        url = await _freshUrl(ref, info.tag);
+      } else {
+        emptyWindows = 0;
+      }
+    }
+  }
+
+  /// Resolves a new URL for one itag of one video.
+  Future<Uri> _freshUrl(SourceRef ref, int tag) => _guard(
+        'refresh this download link',
+        () async {
+          final streams = await _audioStreams(ref);
+          final match = streams.firstWhere(
+            (candidate) => candidate.tag == tag,
+            orElse: () => streams.first,
+          );
+          return match.url;
+        },
+      );
+
+  // -------------------------------------------------------------- playlists
+
+  @override
+  bool handles(String url) => _playlistId(url) != null || _videoId(url) != null;
+
+  @override
+  Future<SourceCollection> collection(String url) {
+    final playlistId = _playlistId(url);
+    if (playlistId == null) {
+      throw ImportFailure.unrecognisedLink(input: url);
+    }
+
+    return _guard('read this YouTube playlist', () async {
+      final playlist = await _yt.playlists.get(playlistId);
+      final tracks = <SourceTrack>[];
+      await for (final video in _yt.playlists.getVideos(playlistId)) {
+        tracks.add(_toSourceTrack(video));
+      }
+
+      if (tracks.isEmpty) {
+        throw ImportFailure.privatePlaylist(service: 'YouTube');
+      }
+
+      log.info(_tag, 'playlist "${playlist.title}": ${tracks.length} videos');
+
+      return SourceCollection(
+        title: playlist.title,
+        author: playlist.author,
+        description: playlist.description,
+        sourceUrl: url,
+        tracks: tracks,
+        origin: PlaylistOrigin.youtube,
+      );
+    });
+  }
+
+  // ------------------------------------------------------------- conversion
+
+  SourceTrack _toSourceTrack(yt.Video video) {
+    final parsed = TitleParser.parse(video.title, uploader: video.author);
+    return SourceTrack(
+      ref: SourceRef(
+        provider: key,
+        id: video.id.value,
+        url: 'https://www.youtube.com/watch?v=${video.id.value}',
+      ),
+      title: parsed.title,
+      artist: parsed.artist,
+      duration: video.duration ?? Duration.zero,
+      artworkUrl: video.thumbnails.highResUrl,
+      description: video.description,
+      year: video.uploadDate?.year,
+      variant: parsed.variant,
+      uploaderName: video.author,
+      viewCount: video.engagement.viewCount,
+    );
+  }
+
+  // ------------------------------------------------------------- url parsing
+
+  /// Extracts a playlist id from any of YouTube's URL shapes.
+  static String? _playlistId(String url) {
+    final match = RegExp(r'[?&]list=([A-Za-z0-9_-]+)').firstMatch(url);
+    if (match != null) return match.group(1);
+    // A bare id pasted on its own.
+    if (RegExp(r'^(PL|UU|LL|OL|RD|FL)[A-Za-z0-9_-]{10,}$').hasMatch(url.trim())) {
+      return url.trim();
+    }
+    return null;
+  }
+
+  /// Extracts a video id from watch, youtu.be, shorts and embed URLs.
+  static String? videoIdOf(String url) => _videoId(url);
+
+  static String? _videoId(String url) {
+    final trimmed = url.trim();
+    for (final pattern in [
+      RegExp(r'[?&]v=([A-Za-z0-9_-]{11})'),
+      RegExp(r'youtu\.be/([A-Za-z0-9_-]{11})'),
+      RegExp(r'/shorts/([A-Za-z0-9_-]{11})'),
+      RegExp(r'/embed/([A-Za-z0-9_-]{11})'),
+      RegExp(r'/live/([A-Za-z0-9_-]{11})'),
+    ]) {
+      final match = pattern.firstMatch(trimmed);
+      if (match != null) return match.group(1);
+    }
+    if (RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(trimmed)) return trimmed;
+    return null;
+  }
+
+  // ------------------------------------------------------- error translation
+
+  /// Runs [body], converting extractor and network errors into failures that
+  /// say something useful.
+  Future<T> _guard<T>(String what, Future<T> Function() body) async {
+    try {
+      return await body();
+    } on XPlayFailure {
+      rethrow;
+    } on yt.VideoRequiresPurchaseException catch (error) {
+      throw SourceFailure.unavailable(title: _titleOf(error));
+    } on yt.VideoUnavailableException catch (error) {
+      throw SourceFailure.unavailable(title: _titleOf(error));
+    } on yt.VideoUnplayableException catch (error) {
+      // Covers age gates and regional blocks; the message is the only way to
+      // tell them apart.
+      final message = error.toString().toLowerCase();
+      if (message.contains('age')) {
+        throw SourceFailure.ageRestricted(title: _titleOf(error));
+      }
+      if (message.contains('country') || message.contains('region')) {
+        throw SourceFailure.regionBlocked(title: _titleOf(error));
+      }
+      throw SourceFailure.unavailable(title: _titleOf(error));
+    } on yt.RequestLimitExceededException catch (error, stackTrace) {
+      throw RateLimitFailure(
+        service: 'YouTube',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } on yt.TransientFailureException catch (error, stackTrace) {
+      throw NetworkFailure.timeout(
+        what: 'YouTube',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } on yt.YoutubeExplodeException catch (error, stackTrace) {
+      // Anything else from the extractor means YouTube changed something.
+      log.error(_tag, 'extractor failed while trying to $what', error,
+          stackTrace);
+      throw SourceFailure.extractorBroken(
+        source: 'YouTube',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } on http.ClientException catch (error, stackTrace) {
+      // Google answers a client it has decided is a bot with a redirect to its
+      // abuse-exemption page, which redirects again, and the HTTP client gives
+      // up with "Redirect limit exceeded". Nothing here is broken — the same
+      // search works again minutes later — but reported as an unexpected error
+      // it reads as an XPlay bug, and an unexpected failure is not retried, so
+      // the job died on the spot instead of backing off.
+      if (_looksRateLimited(error.message)) {
+        throw RateLimitFailure(
+          service: 'YouTube',
+          cause: error,
+          stackTrace: stackTrace,
+        );
+      }
+      throw NetworkFailure.timeout(
+        what: 'YouTube',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } on SocketException catch (error, stackTrace) {
+      throw NetworkFailure.offline(cause: error, stackTrace: stackTrace);
+    } on HttpException catch (error, stackTrace) {
+      throw NetworkFailure.timeout(
+        what: 'YouTube',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } catch (error, stackTrace) {
+      throw UnexpectedFailure(
+        context: what,
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  /// Whether an HTTP client error is Google's bot check rather than a fault.
+  ///
+  /// Visible for testing: the shapes below are the ones observed in the wild,
+  /// and the mapping is worth pinning down without a live request.
+  @visibleForTesting
+  static bool looksRateLimited(String message) => _looksRateLimited(message);
+
+  static bool _looksRateLimited(String message) {
+    final lower = message.toLowerCase();
+    return lower.contains('redirect limit exceeded') ||
+        lower.contains('google_abuse') ||
+        lower.contains('/sorry/') ||
+        lower.contains('too many requests');
+  }
+
+  static String _titleOf(Object error) {
+    // The exception messages embed the video id; showing that is better than
+    // showing nothing, but a real title is better still when we have one.
+    final match = RegExp(r'[A-Za-z0-9_-]{11}').firstMatch(error.toString());
+    return match?.group(0) ?? 'this video';
+  }
+
+  @override
+  void close() {
+    _client?.close();
+    _client = null;
+    _ownHttp?.close();
+    _ownHttp = null;
+    _visitorId = null;
+  }
+}

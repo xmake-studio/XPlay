@@ -1,0 +1,27 @@
+name: xplay_server
+description: >-
+  Self-hosted sync server for XPlay. Stores the track list, track metadata and
+  source links so a library can be shared between devices. Audio stays on the
+  devices; only small user-supplied files are ever uploaded, and only within a
+  configured quota.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+
+dependencies:
+  args: ^2.5.0
+  crypto: ^3.0.5
+  shelf: ^1.4.2
+  shelf_router: ^1.1.4
+  sqlite3: ^2.4.0
+  xplay_core:
+    path: ../packages/xplay_core
+
+dev_dependencies:
+  lints: ^4.0.0
+  test: ^1.25.0
+
+executables:
+  xplay-server: xplay_server
