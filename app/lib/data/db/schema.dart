@@ -175,5 +175,132 @@ abstract final class Schema {
       )
       ''',
     ],
+
+    // ---- v4: Liked Songs becomes the app's own playlist -------------------
+    // Starring a track is what puts it in here and unstarring is what takes it
+    // out, exactly as on Spotify. It therefore has a fixed id — the same one in
+    // every library — and it is never dirty: the membership is derived from
+    // `tracks.favorite`, which already syncs, so pushing the list as well would
+    // be sending the same fact twice and inviting the two copies to disagree.
+    //
+    // The awkward part is the libraries that already imported Liked Songs from
+    // a Spotify export, where those songs are in an ordinary playlist and not
+    // one of them is starred. This migration is what carries them across: every
+    // track in such a playlist gets its star, the membership moves over in the
+    // order it was in, and the imported copy becomes a tombstone so the change
+    // reaches the other devices rather than the playlist coming straight back.
+    [
+      '''
+      INSERT INTO playlists (
+        id, name, description, origin, source_url,
+        artwork_path, artwork_url, created_at, updated_at,
+        deleted, dirty, sort_order
+      )
+      SELECT
+        'liked-songs',
+        'Liked Songs',
+        NULL,
+        'liked',
+        NULL,
+        NULL,
+        NULL,
+        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+        strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+        0,
+        0,
+        -1
+      WHERE NOT EXISTS (SELECT 1 FROM playlists WHERE id = 'liked-songs')
+      ''',
+
+      // Every playlist that came out of a Spotify export under the name Liked
+      // Songs. Matched on the name because that is all the export gives it, and
+      // restricted to imported ones so a hand-made playlist somebody happened
+      // to call the same thing is left alone.
+      '''
+      CREATE TEMP TABLE imported_liked AS
+      SELECT id FROM playlists
+      WHERE deleted = 0
+        AND origin = 'spotify'
+        AND name = 'Liked Songs'
+      ''',
+
+      // The stars. `dirty = 1` so every one of them is offered to the server:
+      // this is a real change to the tracks, not a local rearrangement.
+      '''
+      UPDATE tracks
+      SET favorite = 1,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+          dirty = 1
+      WHERE deleted = 0
+        AND favorite = 0
+        AND id IN (
+          SELECT track_id FROM playlist_tracks
+          WHERE playlist_id IN (SELECT id FROM imported_liked)
+        )
+      ''',
+
+      // The membership. Two sources in one statement: the imported playlist,
+      // which keeps the order it was in, and anything that was already starred
+      // without being in it, which follows in the order it was added. Written
+      // as one insert because positions are numbered by the statement itself,
+      // and a second insert that had to read the highest position back while
+      // writing to the same table is exactly the sort of thing that ends in
+      // two rows claiming position 906.
+      //
+      // The playlist was created empty a few statements ago, so numbering from
+      // zero cannot collide with anything.
+      '''
+      INSERT INTO playlist_tracks (playlist_id, position, track_id)
+      SELECT
+        'liked-songs',
+        ROW_NUMBER() OVER (ORDER BY source, ordinal, track_id) - 1,
+        track_id
+      FROM (
+        SELECT track_id, MIN(source) AS source, MIN(ordinal) AS ordinal
+        FROM (
+          SELECT pt.track_id AS track_id, 0 AS source, pt.position AS ordinal
+          FROM playlist_tracks AS pt
+          WHERE pt.playlist_id IN (SELECT id FROM imported_liked)
+            AND pt.track_id IN (SELECT id FROM tracks WHERE deleted = 0)
+
+          UNION ALL
+
+          -- Anything starred that was never in the imported playlist. There is
+          -- nothing of the sort today, since nothing kept the two in step, but
+          -- the invariant is "starred means in here" and this is where it
+          -- starts holding.
+          --
+          -- Explicitly *not* in the playlist, because by now the statement
+          -- above has starred everything that is: without this the two branches
+          -- would both describe the same track, and grouping them would take
+          -- the lowest position from one and the lowest ordinal from the other,
+          -- which is how nine hundred songs end up in an order nobody chose.
+          SELECT t.id, 1, 0
+          FROM tracks AS t
+          WHERE t.deleted = 0
+            AND t.favorite = 1
+            AND t.id NOT IN (
+              SELECT track_id FROM playlist_tracks
+              WHERE playlist_id IN (SELECT id FROM imported_liked)
+            )
+        )
+        GROUP BY track_id
+      )
+      ''',
+
+      // The imported copy goes. A tombstone rather than a delete, so the other
+      // devices lose it too instead of syncing it back on the next pull.
+      '''
+      UPDATE playlists
+      SET deleted = 1,
+          dirty = 1,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE id IN (SELECT id FROM imported_liked)
+      ''',
+      'DELETE FROM playlist_tracks WHERE playlist_id IN '
+          '(SELECT id FROM imported_liked)',
+
+      'DROP TABLE imported_liked',
+    ],
   ];
 }

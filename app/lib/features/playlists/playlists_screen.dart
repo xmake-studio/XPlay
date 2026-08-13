@@ -134,17 +134,23 @@ class _PlaylistRow extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: XSpace.lg),
             child: Row(
               children: [
-                ReorderableDragStartListener(
-                  index: index,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: XSpace.xs),
-                    child: Icon(
-                      Icons.drag_indicator,
-                      size: 17,
-                      color: context.colors.textTertiary,
+                // Liked Songs is pinned to the top, so it shows no handle —
+                // and the space is still reserved, or its cover would sit a
+                // handle's width to the left of every other playlist's.
+                if (playlist.isLiked)
+                  const SizedBox(width: 17 + XSpace.xs)
+                else
+                  ReorderableDragStartListener(
+                    index: index,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: XSpace.xs),
+                      child: Icon(
+                        Icons.drag_indicator,
+                        size: 17,
+                        color: context.colors.textTertiary,
+                      ),
                     ),
                   ),
-                ),
                 PlaylistArtwork(playlist: playlist, size: 44),
                 const SizedBox(width: XSpace.md),
                 Expanded(

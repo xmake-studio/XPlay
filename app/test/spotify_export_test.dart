@@ -288,16 +288,75 @@ void main() {
       final playlists = env.library.playlists();
       expect(
         playlists.map((playlist) => playlist.name).toSet(),
-        {'Coding', 'Chill', 'Liked Songs'},
+        {'Coding', 'Chill', Playlist.likedName},
       );
       expect(
-        playlists.every((playlist) => playlist.origin == PlaylistOrigin.spotify),
+        playlists
+            .where((playlist) => !playlist.isLiked)
+            .every((playlist) => playlist.origin == PlaylistOrigin.spotify),
         isTrue,
       );
       // 2 from Coding, 2 from Chill after the duplicate is dropped, 2 liked.
       expect(result.added, 6);
       expect(result.queued, 0);
-      expect(result.playlistsCreated, 3);
+      // Liked Songs is not created by the import: it is the app's own, and the
+      // liked half of the export goes into it by starring.
+      expect(result.playlistsCreated, 2);
+      expect(result.starred, 2);
+    });
+
+    test('liked songs are starred and land in the app\'s Liked Songs',
+        () async {
+      final env = await newTestEnv();
+      final root = await writeExportFolder();
+      addTearDown(() => root.deleteSync(recursive: true));
+
+      final export = await env.imports.readSpotifyExport(root.path);
+      await env.imports.importSpotifyExport(
+        export,
+        quality: AudioQuality.high,
+        playlists: const [],
+        startDownloads: false,
+      );
+
+      final liked = env.library.playlists().single;
+      expect(liked.id, Playlist.likedId);
+      expect(liked.origin, PlaylistOrigin.liked);
+      expect(liked.length, 2);
+
+      final tracks = env.library.playlistTracks(Playlist.likedId);
+      expect(tracks.map((track) => track.title), ['This Girl', 'Dämonen']);
+      expect(tracks.every((track) => track.favorite), isTrue);
+
+      // Unstarring is the way out, and it works on an imported track like any
+      // other.
+      env.library.setFavorite(tracks.first.id, favorite: false);
+      expect(
+        env.library.playlistTracks(Playlist.likedId).map((t) => t.title),
+        ['Dämonen'],
+      );
+    });
+
+    test('a liked song already in the library is starred where it is',
+        () async {
+      final env = await newTestEnv();
+      final root = await writeExportFolder();
+      addTearDown(() => root.deleteSync(recursive: true));
+
+      final export = await env.imports.readSpotifyExport(root.path);
+      // Import the liked songs once, then again: the second pass adds nothing
+      // but must not lose the stars or double up the membership.
+      for (var pass = 0; pass < 2; pass++) {
+        await env.imports.importSpotifyExport(
+          export,
+          quality: AudioQuality.high,
+          playlists: const [],
+          startDownloads: false,
+        );
+      }
+
+      expect(env.library.playlist(Playlist.likedId)!.length, 2);
+      expect(env.library.stats().trackCount, 2);
     });
 
     test('a playlist that lists a song twice gets it once', () async {
@@ -337,7 +396,7 @@ void main() {
       expect(env.library.stats().trackCount, 2);
     });
 
-    test('liked songs can go to the library without a playlist', () async {
+    test('an import with nothing liked in it creates no Liked Songs', () async {
       final env = await newTestEnv();
       final root = await writeExportFolder();
       addTearDown(() => root.deleteSync(recursive: true));
@@ -346,13 +405,15 @@ void main() {
       await env.imports.importSpotifyExport(
         export,
         quality: AudioQuality.high,
-        playlists: const [],
-        likedSongsAsPlaylist: false,
+        playlists: [export.playlists.first],
+        includeLikedSongs: false,
         startDownloads: false,
       );
 
-      expect(env.library.playlists(), isEmpty);
-      expect(env.library.stats().trackCount, 2);
+      expect(
+        env.library.playlists().map((playlist) => playlist.name),
+        ['Coding'],
+      );
     });
 
     test('a song in two playlists is stored once and shared', () async {

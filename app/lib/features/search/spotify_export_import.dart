@@ -45,7 +45,6 @@ class _SpotifyExportDialogState extends ConsumerState<_SpotifyExportDialog> {
   /// Playlists the user has ticked, by their position in the export.
   final Set<int> _chosen = {};
   bool _includeLiked = true;
-  bool _likedAsPlaylist = true;
   bool _startDownloads = true;
 
   // ------------------------------------------------------------------ input
@@ -128,7 +127,6 @@ class _SpotifyExportDialogState extends ConsumerState<_SpotifyExportDialog> {
                 export.playlists[index],
             ],
             includeLikedSongs: _includeLiked,
-            likedSongsAsPlaylist: _likedAsPlaylist,
             startDownloads: _startDownloads,
             onProgress: (name, done, total) {
               if (!mounted) return;
@@ -199,7 +197,6 @@ class _SpotifyExportDialogState extends ConsumerState<_SpotifyExportDialog> {
                       export: export,
                       chosen: _chosen,
                       includeLiked: _includeLiked,
-                      likedAsPlaylist: _likedAsPlaylist,
                       startDownloads: _startDownloads,
                       enabled: !_busy,
                       onToggle: (index) => setState(() {
@@ -221,8 +218,6 @@ class _SpotifyExportDialogState extends ConsumerState<_SpotifyExportDialog> {
                       }),
                       onIncludeLiked: (value) =>
                           setState(() => _includeLiked = value),
-                      onLikedAsPlaylist: (value) =>
-                          setState(() => _likedAsPlaylist = value),
                       onStartDownloads: (value) =>
                           setState(() => _startDownloads = value),
                     ),
@@ -320,26 +315,22 @@ class _Contents extends StatelessWidget {
     required this.export,
     required this.chosen,
     required this.includeLiked,
-    required this.likedAsPlaylist,
     required this.startDownloads,
     required this.enabled,
     required this.onToggle,
     required this.onToggleAll,
     required this.onIncludeLiked,
-    required this.onLikedAsPlaylist,
     required this.onStartDownloads,
   });
 
   final SpotifyExport export;
   final Set<int> chosen;
   final bool includeLiked;
-  final bool likedAsPlaylist;
   final bool startDownloads;
   final bool enabled;
   final ValueChanged<int> onToggle;
   final VoidCallback onToggleAll;
   final ValueChanged<bool> onIncludeLiked;
-  final ValueChanged<bool> onLikedAsPlaylist;
   final ValueChanged<bool> onStartDownloads;
 
   @override
@@ -389,10 +380,11 @@ class _Contents extends StatelessWidget {
                     onChanged: enabled
                         ? (value) => onIncludeLiked(value ?? false)
                         : null,
-                    secondary: const Icon(Icons.favorite_border, size: 18),
+                    secondary: const Icon(Icons.favorite, size: 18),
                     title: const Text('Liked Songs'),
                     subtitle: Text(
-                      Fmt.count(export.likedSongs.length, 'track'),
+                      '${Fmt.count(export.likedSongs.length, 'track')} · '
+                      'starred, into your Liked Songs',
                     ),
                   ),
                 for (final (index, playlist) in export.playlists.indexed)
@@ -425,17 +417,12 @@ class _Contents extends StatelessWidget {
         ),
         const Divider(height: XSpace.md),
         if (includeLiked)
-          SwitchListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            value: likedAsPlaylist,
-            onChanged: enabled ? onLikedAsPlaylist : null,
-            title: Text(
-              'Keep Liked Songs as a playlist',
-              style: theme.textTheme.labelLarge,
-            ),
-            subtitle: Text(
-              'Off puts the tracks in your library and nowhere else.',
+          Padding(
+            padding: const EdgeInsets.only(bottom: XSpace.sm),
+            child: Text(
+              'Every liked song is starred as it arrives, which is what puts '
+              'it in your Liked Songs here. Unstar one and it leaves, exactly '
+              'as it would on Spotify.',
               style: theme.textTheme.bodySmall,
             ),
           ),

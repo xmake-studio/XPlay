@@ -13,6 +13,13 @@ class PlaylistDao {
 
   void upsert(Playlist playlist, {bool dirty = true}) =>
       _db.transaction(() {
+        // Liked Songs is never offered to the server. Its membership is the set
+        // of starred tracks, and `tracks.favorite` already syncs — pushing the
+        // list as well would send the same fact twice, and the two copies would
+        // only have to disagree once for a star and a membership to contradict
+        // each other. Enforced here rather than at each call site so no future
+        // path can quietly make it dirty.
+        final isLiked = playlist.id == Playlist.likedId;
         _raw.execute(
           '''
           INSERT INTO playlists (
@@ -48,7 +55,7 @@ class PlaylistDao {
             sqlTime(playlist.createdAt),
             sqlTime(playlist.updatedAt),
             playlist.deleted ? 1 : 0,
-            dirty ? 1 : 0,
+            dirty && !isLiked ? 1 : 0,
           ],
         );
 
@@ -77,11 +84,24 @@ class PlaylistDao {
     return _fromRow(rows.first, _trackIdsFor(id));
   }
 
+  /// Every playlist, Liked Songs first.
+  ///
+  /// Liked Songs is pinned by the query rather than by its `sort_order`, so no
+  /// amount of dragging the others about can push it down: it is the app's
+  /// playlist, and it is where it always is.
+  ///
+  /// While it holds nothing it is left out entirely. A library where nobody has
+  /// starred anything yet has no Liked Songs to show, and a permanent empty row
+  /// at the top would take the place of the note explaining where playlists
+  /// come from — which is the one thing that screen has to say to a new user.
   List<Playlist> all({bool includeDeleted = false}) {
     final rows = _raw.select(
       'SELECT * FROM playlists '
-      '${includeDeleted ? '' : 'WHERE deleted = 0 '}'
-      'ORDER BY sort_order, name COLLATE NOCASE',
+      '${includeDeleted ? 'WHERE 1 = 1 ' : 'WHERE deleted = 0 '}'
+      'AND (id != ? OR EXISTS '
+      '(SELECT 1 FROM playlist_tracks WHERE playlist_id = ?)) '
+      "ORDER BY origin = 'liked' DESC, sort_order, name COLLATE NOCASE",
+      [Playlist.likedId, Playlist.likedId],
     );
     if (rows.isEmpty) return const [];
 
@@ -129,6 +149,131 @@ class PlaylistDao {
         }
       });
 
+  // ------------------------------------------------------------ liked songs
+
+  /// Appends [trackIds] to Liked Songs, skipping any it already holds.
+  ///
+  /// Incremental rather than a rewrite through [upsert]: a star is one row, and
+  /// re-writing nine hundred membership rows every time somebody taps one is
+  /// the sort of thing that makes a list stutter.
+  void addToLiked(Iterable<String> trackIds) {
+    final ids = trackIds.toList();
+    if (ids.isEmpty) return;
+
+    _db.transaction(() {
+      var position = _raw
+              .select(
+                'SELECT COALESCE(MAX(position), -1) AS top '
+                'FROM playlist_tracks WHERE playlist_id = ?',
+                [Playlist.likedId],
+              )
+              .first
+              .integer('top') +
+          1;
+
+      final held = {
+        for (final row in _raw.select(
+          'SELECT track_id FROM playlist_tracks WHERE playlist_id = ?',
+          [Playlist.likedId],
+        ))
+          row.string('track_id'),
+      };
+
+      final statement = _raw.prepare(
+        'INSERT INTO playlist_tracks (playlist_id, position, track_id) '
+        'VALUES (?, ?, ?)',
+      );
+      try {
+        for (final id in ids) {
+          if (!held.add(id)) continue;
+          statement.execute([Playlist.likedId, position++, id]);
+        }
+      } finally {
+        statement.close();
+      }
+      _touchLiked();
+    });
+  }
+
+  void removeFromLiked(Iterable<String> trackIds) {
+    final ids = trackIds.toList();
+    if (ids.isEmpty) return;
+
+    _db.transaction(() {
+      final placeholders = List.filled(ids.length, '?').join(',');
+      _raw.execute(
+        'DELETE FROM playlist_tracks WHERE playlist_id = ? '
+        'AND track_id IN ($placeholders)',
+        [Playlist.likedId, ...ids],
+      );
+      _touchLiked();
+    });
+  }
+
+  /// Makes Liked Songs agree with the stars again.
+  ///
+  /// Everything that stars a track goes through the repository, which keeps the
+  /// two in step as it writes. This is for the paths that cannot: a sync pull
+  /// applies a remote track's `favorite` straight to the row, and a restore or
+  /// a hand-edited database has never been through either. Cheap enough to run
+  /// at startup and after every pull, and it costs nothing when nothing drifted.
+  ///
+  /// Gaps in `position` are left alone: it only ever decides the order.
+  void reconcileLiked() => _db.transaction(() {
+        _raw.execute(
+          '''
+          DELETE FROM playlist_tracks
+          WHERE playlist_id = ?
+            AND track_id NOT IN (
+              SELECT id FROM tracks WHERE favorite = 1 AND deleted = 0
+            )
+          ''',
+          [Playlist.likedId],
+        );
+        final removed = _raw.updatedRows;
+
+        // The highest position is read first and passed in, rather than being a
+        // subquery over the very table the statement is writing to: whether
+        // that subquery is evaluated once or once per row is not something to
+        // rely on, and getting it wrong means two rows claiming one position.
+        final top = _raw
+            .select(
+              'SELECT COALESCE(MAX(position), -1) AS top '
+              'FROM playlist_tracks WHERE playlist_id = ?',
+              [Playlist.likedId],
+            )
+            .first
+            .integer('top');
+
+        _raw.execute(
+          '''
+          INSERT INTO playlist_tracks (playlist_id, position, track_id)
+          SELECT
+            ?,
+            ? + ROW_NUMBER() OVER (ORDER BY t.added_at, t.id),
+            t.id
+          FROM tracks AS t
+          WHERE t.deleted = 0
+            AND t.favorite = 1
+            AND t.id NOT IN (
+              SELECT track_id FROM playlist_tracks WHERE playlist_id = ?
+            )
+          ''',
+          [Playlist.likedId, top, Playlist.likedId],
+        );
+        final added = _raw.updatedRows;
+
+        if (removed > 0 || added > 0) _touchLiked();
+      });
+
+  /// Stamps Liked Songs as changed. Never dirty: see [upsert].
+  void _touchLiked() {
+    _raw.execute(
+      'UPDATE playlists SET updated_at = ? WHERE id = ?',
+      [sqlTime(DateTime.now().toUtc()), Playlist.likedId],
+    );
+  }
+
   void softDelete(String id) {
     _raw.execute(
       'UPDATE playlists SET deleted = 1, dirty = 1, updated_at = ? WHERE id = ?',
@@ -171,6 +316,11 @@ class PlaylistDao {
   }
 
   bool applyRemote(Playlist remote) {
+    // Liked Songs is local: it is rebuilt from the stars that arrive with the
+    // tracks in this same pull. A server that has an older client's copy of it
+    // must not be allowed to write over that.
+    if (remote.id == Playlist.likedId) return false;
+
     final local = byId(remote.id);
     if (local == null) {
       upsert(remote, dirty: false);

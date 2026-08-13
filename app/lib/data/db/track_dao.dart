@@ -198,11 +198,32 @@ class TrackDao {
     );
   }
 
-  void setFavorite(String trackId, {required bool favorite}) {
-    _raw.execute(
-      'UPDATE tracks SET favorite = ?, updated_at = ?, dirty = 1 WHERE id = ?',
-      [favorite ? 1 : 0, sqlTime(DateTime.now().toUtc()), trackId],
-    );
+  void setFavorite(String trackId, {required bool favorite}) =>
+      setFavoriteAll([trackId], favorite: favorite);
+
+  /// Stars or unstars many tracks in one transaction.
+  ///
+  /// Importing a Spotify export stars nine hundred songs in a row; one commit
+  /// per track there is the difference between an import that takes a moment
+  /// and one that takes a minute.
+  void setFavoriteAll(Iterable<String> trackIds, {required bool favorite}) {
+    final ids = trackIds.toList();
+    if (ids.isEmpty) return;
+
+    _db.transaction(() {
+      final statement = _raw.prepare(
+        'UPDATE tracks SET favorite = ?, updated_at = ?, dirty = 1 '
+        'WHERE id = ? AND favorite != ?',
+      );
+      try {
+        final now = sqlTime(DateTime.now().toUtc());
+        for (final id in ids) {
+          statement.execute([favorite ? 1 : 0, now, id, favorite ? 1 : 0]);
+        }
+      } finally {
+        statement.close();
+      }
+    });
   }
 
   // ---------------------------------------------------------------- reading

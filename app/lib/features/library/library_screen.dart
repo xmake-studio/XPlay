@@ -12,6 +12,7 @@ import '../../ui/widgets/x_scrollbar.dart';
 import '../playlists/add_to_playlist.dart';
 import 'bulk_actions.dart';
 import 'filter_bar.dart';
+import 'selection_menu.dart';
 import 'track_menu.dart';
 
 /// The library: everything in one list, narrowed with filters.
@@ -190,19 +191,37 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     );
   }
 
+  /// A right-click on a ticked row is about the whole selection, not the one
+  /// row under the pointer.
   void _openMenu(
     BuildContext context,
     int index,
     Track track,
     Offset position,
-  ) =>
-      showTrackMenu(
+  ) {
+    if (_selecting && _selected.contains(track.id)) {
+      final tracks = ref.read(libraryTracksProvider);
+      showSelectionMenu(
         context,
         ref,
-        track,
+        [
+          for (final candidate in tracks)
+            if (_selected.contains(candidate.id)) candidate,
+        ],
         position: position,
-        onSelect: () => _startSelecting(index, track.id),
+        onClearSelection: _clearSelection,
       );
+      return;
+    }
+
+    showTrackMenu(
+      context,
+      ref,
+      track,
+      position: position,
+      onSelect: () => _startSelecting(index, track.id),
+    );
+  }
 }
 
 class _Header extends ConsumerWidget {

@@ -52,6 +52,19 @@ Future<void> showTrackMenu(
         onSelected: () => player.addToQueue(track),
       ),
       ContextMenuEntry(
+        icon: track.favorite ? Icons.star_border : Icons.star,
+        label: track.favorite ? 'Remove star' : 'Star',
+        detail: track.favorite
+            ? 'Takes it out of Liked Songs'
+            : 'Puts it in Liked Songs',
+        onSelected: () {
+          ref
+              .read(libraryProvider)
+              .setFavorite(track.id, favorite: !track.favorite);
+          invalidateLibraryFrom(ref);
+        },
+      ),
+      ContextMenuEntry(
         icon: Icons.playlist_add,
         label: 'Add to playlist',
         onSelected: () => showAddToPlaylistSheet(
@@ -86,7 +99,10 @@ Future<void> showTrackMenu(
         label: 'Download again',
         onSelected: () => BulkActions.redownload(context, ref, [track]),
       ),
-      if (playlistId != null)
+      // Not offered inside Liked Songs: the star above is what takes a track
+      // out of it, and a second entry claiming to do the same thing another way
+      // would be a lie.
+      if (playlistId != null && playlistId != Playlist.likedId)
         ContextMenuEntry(
           icon: Icons.playlist_remove,
           label: 'Remove from this playlist',

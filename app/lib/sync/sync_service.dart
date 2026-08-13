@@ -221,6 +221,9 @@ class SyncService extends ChangeNotifier {
           for (final playlist in pull.playlists) {
             if (_playlists.applyRemote(playlist)) applied++;
           }
+          // A pulled track carries its star, written straight to the row. Liked
+          // Songs is not synced — it is rebuilt from those stars, here.
+          if (pull.tracks.isNotEmpty) _playlists.reconcileLiked();
         });
         pulledTotal += applied;
 

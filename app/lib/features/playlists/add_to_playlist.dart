@@ -44,7 +44,9 @@ class _AddToPlaylistSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final playlists = [
       for (final playlist in ref.watch(playlistsProvider))
-        if (playlist.id != excludePlaylistId) playlist,
+        // Liked Songs is never a destination: the only way into it is the star,
+        // and an entry here would be a promise this sheet cannot keep.
+        if (playlist.id != excludePlaylistId && !playlist.isLiked) playlist,
     ];
 
     return SafeArea(

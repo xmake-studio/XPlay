@@ -95,18 +95,22 @@ Future<void> showPlaylistMenu(
         onSelected: () =>
             BulkActions.findArtworkAndLyrics(context, ref, tracks),
       ),
-      ContextMenuEntry(
-        icon: Icons.drive_file_rename_outline,
-        label: 'Rename',
-        onSelected: () => renamePlaylist(context, ref, playlist),
-      ),
-      ContextMenuEntry(
-        icon: Icons.delete_outline,
-        label: 'Delete playlist',
-        detail: 'The tracks stay in your library',
-        destructive: true,
-        onSelected: () => deletePlaylist(ref, playlist),
-      ),
+      // Liked Songs is the app's, not the user's: there is no name to change
+      // and nothing to delete, since unstarring is what empties it.
+      if (!playlist.isLiked) ...[
+        ContextMenuEntry(
+          icon: Icons.drive_file_rename_outline,
+          label: 'Rename',
+          onSelected: () => renamePlaylist(context, ref, playlist),
+        ),
+        ContextMenuEntry(
+          icon: Icons.delete_outline,
+          label: 'Delete playlist',
+          detail: 'The tracks stay in your library',
+          destructive: true,
+          onSelected: () => deletePlaylist(ref, playlist),
+        ),
+      ],
     ],
   );
 }

@@ -10,6 +10,7 @@ import '../../ui/widgets/playlist_artwork.dart';
 import '../../ui/widgets/selection_toolbar.dart';
 import '../../ui/widgets/track_row.dart';
 import '../library/bulk_actions.dart';
+import '../library/selection_menu.dart';
 import '../library/track_menu.dart';
 import 'add_to_playlist.dart';
 import 'playlist_actions.dart';
@@ -91,29 +92,55 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
             }),
             onClear: _clearSelection,
             actions: [
-              SelectionAction(
-                icon: Icons.playlist_remove,
-                label: 'Remove from playlist',
-                onPressed: chosen.isEmpty
-                    ? null
-                    : () {
-                        final removed =
-                            ref.read(libraryProvider).removeFromPlaylist(
-                                  playlist.id,
-                                  chosen.map((track) => track.id),
-                                );
-                        invalidateLibraryFrom(ref);
-                        _clearSelection();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              'Removed ${Fmt.count(removed, 'track')} from '
-                              '"${playlist.name}"',
+              // In Liked Songs the way out is the star, so that is what the
+              // button does. Everywhere else it takes the tracks out of the
+              // playlist and leaves them starred or not as they were.
+              if (playlist.isLiked)
+                SelectionAction(
+                  icon: Icons.star_border,
+                  label: 'Remove star',
+                  onPressed: chosen.isEmpty
+                      ? null
+                      : () {
+                          ref.read(libraryProvider).setFavorites(
+                                chosen.map((track) => track.id),
+                                favorite: false,
+                              );
+                          invalidateLibraryFrom(ref);
+                          _clearSelection();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Unstarred ${Fmt.count(chosen.length, 'track')}',
+                              ),
                             ),
-                          ),
-                        );
-                      },
-              ),
+                          );
+                        },
+                )
+              else
+                SelectionAction(
+                  icon: Icons.playlist_remove,
+                  label: 'Remove from playlist',
+                  onPressed: chosen.isEmpty
+                      ? null
+                      : () {
+                          final removed =
+                              ref.read(libraryProvider).removeFromPlaylist(
+                                    playlist.id,
+                                    chosen.map((track) => track.id),
+                                  );
+                          invalidateLibraryFrom(ref);
+                          _clearSelection();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Removed ${Fmt.count(removed, 'track')} from '
+                                '"${playlist.name}"',
+                              ),
+                            ),
+                          );
+                        },
+                ),
               SelectionAction(
                 icon: Icons.playlist_add,
                 label: 'Add to playlist',
@@ -170,12 +197,13 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
           child: tracks.isEmpty
               ? _EmptyState(playlist: playlist)
               : _TrackList(
-                  playlistId: playlist.id,
+                  playlist: playlist,
                   tracks: tracks,
                   selecting: _selecting,
                   selected: _selected,
                   onToggle: _toggle,
                   onStartSelecting: _startSelecting,
+                  onClearSelection: _clearSelection,
                 ),
         ),
       ],
@@ -293,27 +321,32 @@ class _Header extends ConsumerWidget {
 ///
 /// Reorderable while nothing is selected, and a plain list once something is:
 /// dragging a row you are also ticking is ambiguous, and the drag handle would
-/// sit exactly where the tick box goes.
+/// sit exactly where the tick box goes. Liked Songs is never reorderable: its
+/// order is the order things were starred in, and it is not the user's to
+/// rearrange.
 class _TrackList extends ConsumerWidget {
   const _TrackList({
-    required this.playlistId,
+    required this.playlist,
     required this.tracks,
     required this.selecting,
     required this.selected,
     required this.onToggle,
     required this.onStartSelecting,
+    required this.onClearSelection,
   });
 
-  final String playlistId;
+  final Playlist playlist;
   final List<Track> tracks;
   final bool selecting;
   final Set<String> selected;
   final void Function(String trackId) onToggle;
   final void Function(String trackId) onStartSelecting;
+  final VoidCallback onClearSelection;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final player = ref.watch(playerProvider);
+    final playlistId = playlist.id;
 
     Widget rowFor(int index, {Widget? handle}) {
       final track = tracks[index];
@@ -327,6 +360,16 @@ class _TrackList extends ConsumerWidget {
         onToggleSelected: () => onToggle(track.id),
         onLongPress: () => onStartSelecting(track.id),
         leading: handle,
+        // The star is the whole of the membership control in Liked Songs, and
+        // in any other playlist it is the same star the library shows — there
+        // was no reason it only existed on one screen.
+        onToggleFavorite: () {
+          ref.read(libraryProvider).setFavorite(
+                track.id,
+                favorite: !track.favorite,
+              );
+          invalidateLibraryFrom(ref);
+        },
         onTap: () => player.playAll(
           tracks,
           startIndex: index,
@@ -337,7 +380,7 @@ class _TrackList extends ConsumerWidget {
       );
     }
 
-    if (selecting) {
+    if (selecting || playlist.isLiked) {
       return ListView.builder(
         primary: false,
         itemCount: tracks.length,
@@ -375,20 +418,39 @@ class _TrackList extends ConsumerWidget {
     );
   }
 
+  /// A right-click on a ticked row is about the whole selection, not the one
+  /// row under the pointer: acting on a single song there would silently
+  /// ignore the nineteen others that are highlighted.
   void _openMenu(
     BuildContext context,
     WidgetRef ref,
     Track track,
     Offset position,
-  ) =>
-      showTrackMenu(
+  ) {
+    if (selecting && selected.contains(track.id)) {
+      showSelectionMenu(
         context,
         ref,
-        track,
+        [
+          for (final candidate in tracks)
+            if (selected.contains(candidate.id)) candidate,
+        ],
         position: position,
-        playlistId: playlistId,
-        onSelect: () => onStartSelecting(track.id),
+        playlistId: playlist.id,
+        onClearSelection: onClearSelection,
       );
+      return;
+    }
+
+    showTrackMenu(
+      context,
+      ref,
+      track,
+      position: position,
+      playlistId: playlist.id,
+      onSelect: () => onStartSelecting(track.id),
+    );
+  }
 }
 
 class _EmptyState extends StatelessWidget {
@@ -404,19 +466,25 @@ class _EmptyState extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
-                Icons.queue_music,
+                playlist.isLiked ? Icons.star_border : Icons.queue_music,
                 size: 34,
                 color: context.colors.textTertiary,
               ),
               const SizedBox(height: XSpace.lg),
               Text(
-                'Nothing in "${playlist.name}" yet',
+                playlist.isLiked
+                    ? 'Nothing starred yet'
+                    : 'Nothing in "${playlist.name}" yet',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.titleSmall,
               ),
               const SizedBox(height: XSpace.sm),
               Text(
-                'Select tracks in your library and choose "Add to playlist".',
+                playlist.isLiked
+                    ? 'Star a track anywhere in XPlay and it appears here. '
+                        'Remove the star and it leaves.'
+                    : 'Select tracks in your library and choose '
+                        '"Add to playlist".',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodyMedium,
               ),

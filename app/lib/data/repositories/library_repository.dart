@@ -161,8 +161,32 @@ class LibraryRepository {
 
   void recordPlay(String trackId) => _tracks.recordPlay(trackId);
 
+  /// Stars or unstars a track, which is also what puts it in Liked Songs or
+  /// takes it out.
+  ///
+  /// The two are one action, not two: Liked Songs holds the starred tracks and
+  /// nothing else, and the star is the only control over it there is.
   void setFavorite(String trackId, {required bool favorite}) =>
-      _tracks.setFavorite(trackId, favorite: favorite);
+      setFavorites([trackId], favorite: favorite);
+
+  /// The same for many tracks at once.
+  void setFavorites(Iterable<String> trackIds, {required bool favorite}) {
+    final ids = trackIds.toList();
+    if (ids.isEmpty) return;
+
+    _database.transaction(() {
+      _tracks.setFavoriteAll(ids, favorite: favorite);
+      if (favorite) {
+        _playlists.addToLiked(ids);
+      } else {
+        _playlists.removeFromLiked(ids);
+      }
+    });
+  }
+
+  /// Liked Songs, the app's own playlist. Never null: it is created by the
+  /// migration that introduced it, so every library has one.
+  Playlist? likedSongs() => _playlists.byId(Playlist.likedId);
 
   /// A downloaded track sharing [source]'s underlying recording, if any.
   Track? downloadedSharingSource(SourceRef source) =>
@@ -196,6 +220,12 @@ class LibraryRepository {
   /// next sync.
   void _removeFromEveryPlaylist(String trackId) {
     for (final playlistId in _playlists.playlistIdsContaining(trackId)) {
+      // Liked Songs is not rewritten wholesale; it has its own one-row removal,
+      // which is also the only one that leaves it undirty.
+      if (playlistId == Playlist.likedId) {
+        _playlists.removeFromLiked([trackId]);
+        continue;
+      }
       final playlist = _playlists.byId(playlistId);
       if (playlist == null) continue;
       _playlists.upsert(playlist.withoutTrack(trackId));
@@ -290,9 +320,21 @@ class LibraryRepository {
     return paths;
   }
 
-  void deletePlaylist(String id) => _playlists.softDelete(id);
+  /// Whether a playlist is the app's own Liked Songs, which cannot be edited.
+  ///
+  /// The UI hides every control that would try, so reaching one of these guards
+  /// means something got past it; they return quietly rather than throwing,
+  /// because a menu entry that should not have been there is not worth crashing
+  /// a music player over.
+  static bool _isLiked(String playlistId) => playlistId == Playlist.likedId;
+
+  void deletePlaylist(String id) {
+    if (_isLiked(id)) return;
+    _playlists.softDelete(id);
+  }
 
   void renamePlaylist(String id, String name) {
+    if (_isLiked(id)) return;
     final playlist = _playlists.byId(id);
     if (playlist == null) return;
     final trimmed = name.trim();
@@ -310,6 +352,7 @@ class LibraryRepository {
   /// appear twice in a set — but a bulk *add* is never how someone means to
   /// create one, so this path refuses them.
   int addToPlaylist(String playlistId, Iterable<String> trackIds) {
+    if (_isLiked(playlistId)) return 0;
     final playlist = _playlists.byId(playlistId);
     if (playlist == null) return 0;
 
@@ -327,6 +370,7 @@ class LibraryRepository {
 
   /// Removes tracks from a playlist. The tracks themselves are untouched.
   int removeFromPlaylist(String playlistId, Iterable<String> trackIds) {
+    if (_isLiked(playlistId)) return 0;
     final playlist = _playlists.byId(playlistId);
     if (playlist == null) return 0;
 
@@ -344,6 +388,9 @@ class LibraryRepository {
 
   /// Moves the entry at [from] to [to], for drag-to-reorder.
   void reorderPlaylist(String playlistId, int from, int to) {
+    // Liked Songs has one order — the order things were starred in — and no
+    // hand-arranging of it to preserve.
+    if (_isLiked(playlistId)) return;
     final playlist = _playlists.byId(playlistId);
     if (playlist == null) return;
     _playlists.upsert(playlist.reorder(from, to));
@@ -353,11 +400,19 @@ class LibraryRepository {
   ///
   /// [to] is the destination *after* the dragged row has been lifted out, which
   /// is what `ReorderableListView.onReorderItem` reports.
+  ///
+  /// Liked Songs stays at the top: it cannot be dragged, and nothing can be
+  /// dropped above it. The list still contains it, so the indices the UI hands
+  /// over line up with what is on screen.
   void reorderPlaylists(int from, int to) {
     final ordered = [for (final playlist in _playlists.all()) playlist.id];
     if (ordered.isEmpty) return;
-    final moved = ordered.removeAt(from.clamp(0, ordered.length - 1));
-    ordered.insert(to.clamp(0, ordered.length), moved);
+
+    final pinned = ordered.first == Playlist.likedId ? 1 : 0;
+    if (pinned == 1 && from == 0) return;
+
+    final moved = ordered.removeAt(from.clamp(pinned, ordered.length - 1));
+    ordered.insert(to.clamp(pinned, ordered.length), moved);
     _playlists.setOrder(ordered);
   }
 
@@ -396,6 +451,9 @@ class LibraryRepository {
   /// tombstones.
   void tidy() {
     final pruned = _playlists.pruneMissingTracks();
+    // Liked Songs is derived from the stars, and a library that was restored,
+    // synced by an older build or edited by hand may have the two out of step.
+    _playlists.reconcileLiked();
     final purged = _tracks.purgeTombstones();
     if (pruned > 0 || purged > 0) {
       log.info(_tag, 'tidy removed $pruned orphan entries, $purged tombstones');

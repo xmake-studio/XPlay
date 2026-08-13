@@ -137,12 +137,24 @@ class _Sidebar extends ConsumerWidget {
                       padding: const EdgeInsets.only(bottom: XSpace.sm),
                       itemCount: playlists.length,
                       itemExtent: _PlaylistNavRow.height,
-                      itemBuilder: (context, index) =>
-                          ReorderableDelayedDragStartListener(
-                        key: AppShell.playlistNavKey(playlists[index].id),
-                        index: index,
-                        child: _PlaylistNavRow(playlist: playlists[index]),
-                      ),
+                      itemBuilder: (context, index) {
+                        final playlist = playlists[index];
+                        final row = _PlaylistNavRow(playlist: playlist);
+                        // Liked Songs is pinned to the top and has no order of
+                        // its own to change, so it takes no drag listener at
+                        // all: holding it does nothing rather than lifting a
+                        // row that will only spring back.
+                        return playlist.isLiked
+                            ? KeyedSubtree(
+                                key: AppShell.playlistNavKey(playlist.id),
+                                child: row,
+                              )
+                            : ReorderableDelayedDragStartListener(
+                                key: AppShell.playlistNavKey(playlist.id),
+                                index: index,
+                                child: row,
+                              );
+                      },
                       onReorderItem: (from, to) {
                         ref.read(libraryProvider).reorderPlaylists(from, to);
                         invalidateLibraryFrom(ref);

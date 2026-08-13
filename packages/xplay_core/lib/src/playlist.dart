@@ -7,7 +7,11 @@ enum PlaylistOrigin {
   spotify('Imported from Spotify'),
   youtube('Imported from YouTube'),
   chapters('Split from a single video'),
-  folder('Imported from a folder');
+  folder('Imported from a folder'),
+
+  /// The one playlist the app owns rather than the user: everything starred,
+  /// and nothing else. See [Playlist.likedId].
+  liked('Everything you have starred');
 
   const PlaylistOrigin(this.label);
 
@@ -44,6 +48,16 @@ class Playlist {
     this.deleted = false,
   });
 
+  /// The id of the app's own Liked Songs playlist.
+  ///
+  /// Fixed rather than generated, because this playlist is not a thing the user
+  /// created: it exists in every library, it is the same one everywhere, and
+  /// code that has to recognise it — the sidebar, the star, the Spotify
+  /// importer — needs a name for it that does not depend on a lookup.
+  static const String likedId = 'liked-songs';
+
+  static const String likedName = 'Liked Songs';
+
   final String id;
   final String name;
   final String? description;
@@ -67,6 +81,13 @@ class Playlist {
   int get length => trackIds.length;
 
   bool get isEmpty => trackIds.isEmpty;
+
+  /// Whether this is the app's Liked Songs playlist.
+  ///
+  /// Its membership is the set of starred tracks and nothing else, so every
+  /// way of editing a playlist — adding, removing, reordering, renaming,
+  /// deleting — is closed on it. The star is the only control it has.
+  bool get isLiked => origin == PlaylistOrigin.liked;
 
   Playlist copyWith({
     String? name,

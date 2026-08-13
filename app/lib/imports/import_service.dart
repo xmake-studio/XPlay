@@ -168,18 +168,25 @@ class ImportResult {
     required this.added,
     required this.skipped,
     required this.queued,
+    this.starred = 0,
     this.playlist,
   });
 
   final int added;
   final int skipped;
   final int queued;
+
+  /// How many tracks this import starred, which is how many it put into Liked
+  /// Songs. Non-zero only for the liked half of a Spotify export.
+  final int starred;
+
   final Playlist? playlist;
 
   String get summary {
     final parts = <String>[
       if (added > 0) '$added added',
       if (skipped > 0) '$skipped already in library',
+      if (starred > 0) '$starred starred',
       if (queued > 0) '$queued queued for download',
     ];
     return parts.isEmpty ? 'Nothing to import' : parts.join(' · ');
@@ -200,6 +207,8 @@ class SpotifyImportResult {
 
   int get queued => parts.fold(0, (sum, part) => sum + part.result.queued);
 
+  int get starred => parts.fold(0, (sum, part) => sum + part.result.starred);
+
   int get playlistsCreated =>
       parts.where((part) => part.result.playlist != null).length;
 
@@ -209,6 +218,7 @@ class SpotifyImportResult {
       if (skipped > 0) '$skipped already in library',
       if (playlistsCreated > 0)
         '$playlistsCreated playlist${playlistsCreated == 1 ? '' : 's'}',
+      if (starred > 0) '$starred starred',
       if (queued > 0) '$queued queued for download',
     ];
     return bits.isEmpty ? 'Nothing to import' : bits.join(' · ');
@@ -446,6 +456,10 @@ class ImportService {
   ///
   /// [only] narrows the import to a chosen subset. It must come from the list
   /// [mode] selects, which is what the import screen hands back.
+  ///
+  /// [star] stars everything imported, new or already present, which is how a
+  /// list of liked songs arrives: the star is what puts a track in Liked Songs,
+  /// so there is nothing else for that import to do.
   Future<ImportResult> commit(
     ImportPreview preview, {
     required AudioQuality quality,
@@ -454,6 +468,7 @@ class ImportService {
     bool startDownloads = true,
     String? playlistName,
     List<SourceTrack>? only,
+    bool star = false,
   }) async {
     final incoming = only ?? preview.tracksFor(mode);
 
@@ -488,6 +503,15 @@ class ImportService {
       tracks.add(track);
     }
     if (created.isNotEmpty) _library.saveAll(created);
+
+    // Every track in the import, not only the new ones: a song already in the
+    // library that turns up in Liked Songs is liked, whenever it arrived.
+    if (star) {
+      _library.setFavorites(
+        [for (final track in tracks) track.id],
+        favorite: true,
+      );
+    }
 
     Playlist? playlist;
     // A search used to be excluded here, so the "Create a playlist" switch was
@@ -551,6 +575,7 @@ class ImportService {
       added: tracks.length - skipped,
       skipped: skipped,
       queued: queued,
+      starred: star ? tracks.length : 0,
       playlist: playlist,
     );
   }
@@ -569,9 +594,13 @@ class ImportService {
   /// Imports the chosen parts of [export].
   ///
   /// [playlists] is the subset to take, defaulting to all of them. Each one
-  /// becomes a playlist here, named as it was named on Spotify. Liked Songs
-  /// arrive as their own playlist unless [likedSongsAsPlaylist] is off, in
-  /// which case the tracks land in the library and nowhere else.
+  /// becomes a playlist here, named as it was named on Spotify.
+  ///
+  /// Liked Songs is not one of them. It is starred instead: XPlay has its own
+  /// Liked Songs, whose membership is the set of starred tracks, and a star is
+  /// the Spotify like carried over intact. Importing it as an ordinary playlist
+  /// — which is what this used to do — produced a second, frozen copy that no
+  /// star could add to and no unstar could take from.
   ///
   /// Nothing is downloaded during the read: an export is a track list, so the
   /// entries are matched to a real audio source by the download queue, one at
@@ -585,9 +614,7 @@ class ImportService {
     required AudioQuality quality,
     List<SpotifyExportPlaylist>? playlists,
     bool includeLikedSongs = true,
-    bool likedSongsAsPlaylist = true,
     bool startDownloads = true,
-    String likedSongsName = 'Liked Songs',
     void Function(String name, int done, int total)? onProgress,
   }) async {
     final chosen = playlists ?? export.playlists;
@@ -625,15 +652,17 @@ class ImportService {
     }
 
     if (liked.isNotEmpty) {
-      onProgress?.call(likedSongsName, done, total);
+      onProgress?.call(Playlist.likedName, done, total);
       parts.add((
-        name: likedSongsName,
+        name: Playlist.likedName,
         result: await commit(
-          _previewOf(likedSongsName, liked),
+          _previewOf(Playlist.likedName, liked),
           quality: quality,
-          createPlaylist: likedSongsAsPlaylist,
+          // No playlist is created: the stars put these in the app's own Liked
+          // Songs, which is where they belong and which already exists.
+          createPlaylist: false,
+          star: true,
           startDownloads: startDownloads,
-          playlistName: likedSongsName,
         ),
       ));
       done++;

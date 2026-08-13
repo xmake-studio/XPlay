@@ -30,6 +30,12 @@ class PlaylistArtwork extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Liked Songs is the app's own playlist and wears the app's own cover: one
+    // heart, always the same, so it is recognisable at the top of the sidebar
+    // without reading its name. A mosaic of whatever four songs were starred
+    // first would say nothing about what the playlist is.
+    if (playlist.isLiked) return _LikedCover(size: size, radius: radius);
+
     // Watched, not read: covers arrive track by track as the download queue
     // enriches them, long after the playlist itself was written.
     ref.watch(libraryChangedProvider);
@@ -77,6 +83,39 @@ class PlaylistArtwork extends ConsumerWidget {
     final file = File(storage.absolutePath(relativePath));
     return file.existsSync() ? file : null;
   }
+}
+
+/// The heart tile Liked Songs wears everywhere.
+class _LikedCover extends StatelessWidget {
+  const _LikedCover({required this.size, required this.radius});
+
+  final double size;
+  final BorderRadius radius;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              context.colors.accent,
+              // Toward the darker end of the accent rather than a second hue,
+              // so the tile belongs to whatever theme is on.
+              Color.lerp(context.colors.accent, Colors.black, 0.45)!,
+            ],
+          ),
+          borderRadius: radius,
+        ),
+        alignment: Alignment.center,
+        child: Icon(
+          Icons.favorite,
+          size: size * 0.5,
+          color: context.colors.textOnAccent,
+        ),
+      );
 }
 
 /// Two by two, in playlist order, reading left to right.
