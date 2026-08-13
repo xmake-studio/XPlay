@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:xplay_core/xplay_core.dart';
 
 import '../core/app_log.dart';
 import '../core/ids.dart';
+import 'source_health.dart';
 import 'source_models.dart';
 import 'track_source.dart';
 
@@ -13,17 +16,28 @@ import 'track_source.dart';
 /// mix — so the scoring is deliberately strict and refuses rather than
 /// guessing.
 class TrackMatcher {
-  TrackMatcher(TrackSource source) : _sources = [source];
+  TrackMatcher(TrackSource source, {SourceHealth? health})
+      : _sources = [source],
+        _health = health;
 
-  /// Searches [sources] in order, stopping at the first confident match.
+  /// Searches [sources] at once, preferring the earlier one on a tie.
   ///
-  /// Order is preference: the first source is the one whose copy we would
-  /// rather have, and a later one is consulted when the earlier gave nothing
-  /// good enough — or refused to answer at all, which is the ordinary state of
-  /// affairs partway through a large import.
-  TrackMatcher.across(List<TrackSource> sources) : _sources = sources;
+  /// Order is preference, not sequence: the first source is the one whose copy
+  /// we would rather have, and it wins any tie — but it is not waited for
+  /// before the others are asked. Asked in turn, a track paid the full cost of
+  /// YouTube failing before SoundCloud was tried at all, and over an overnight
+  /// queue that was where most of the wall-clock time went. Asked together, a
+  /// dead source costs nothing but its own timeout, in parallel with the
+  /// answer that was going to be used anyway.
+  TrackMatcher.across(List<TrackSource> sources, {SourceHealth? health})
+      : _sources = sources,
+        _health = health;
 
   final List<TrackSource> _sources;
+
+  /// Which sources are worth asking. Optional: a test that hands over two fake
+  /// sources wants both of them asked, every time.
+  final SourceHealth? _health;
 
   static const String _tag = 'matcher';
 
@@ -61,32 +75,47 @@ class TrackMatcher {
     final queries = _queriesFor(track);
     final confident = _confidentScore(track);
 
-    SourceTrack? best;
-    var bestScore = 0;
+    // A source resting off a refusal is not asked at all. That is the whole
+    // point of remembering: the answer is already known and it costs a minute
+    // to hear it again.
+    final health = _health;
+    final asking = [
+      for (final source in _sources)
+        if (health == null || health.isAvailable(source.key)) source,
+    ];
+    // Everything is resting. Ask the preferred one anyway rather than failing
+    // a track over a wait — one probe is how a rest ends, and the alternative
+    // is a queue that refuses everything until a timer says otherwise.
+    final sources = asking.isEmpty ? _sources.take(1).toList() : asking;
+
+    // The best candidate each source has offered so far, kept apart rather
+    // than pooled. Pooling would quietly change what "preference" means: a
+    // SoundCloud hit scoring two points higher would take a perfectly good
+    // YouTube match's place, which is not what the order in the registry is
+    // for. Separated, the rule stays the one it always was — the first source
+    // that is good enough wins, and the pool is only consulted when none is.
+    final bestBySource = <String, (SourceTrack, int)>{};
 
     // Kept so a track that no source could offer reports the reason the first
     // one gave, rather than a bare "not found" when the truth is "YouTube is
     // refusing us and SoundCloud has never heard of this song".
     XPlayFailure? refusal;
 
-    for (final source in _sources) {
-      for (final query in queries) {
-        final List<SourceTrack> results;
-        try {
-          results = await source.search(query, limit: 8);
-        } on XPlayFailure catch (failure) {
-          // A source that will not answer is a reason to ask the next one, not
-          // a reason to give up on the track.
-          refusal ??= failure;
-          log.info(
-            _tag,
-            '${source.displayName} could not answer (${failure.code}), '
-            'trying the next source',
-          );
-          break;
-        }
+    for (final query in queries) {
+      // Every source at once. What used to be the sum of their response times
+      // is now the longest of them, and a source that is timing out no longer
+      // delays the one that is about to answer.
+      final answers = await Future.wait([
+        for (final source in sources) _ask(source, query),
+      ]);
 
-        for (final candidate in results) {
+      for (final answer in answers) {
+        final failure = answer.failure;
+        if (failure != null) {
+          refusal ??= failure;
+          continue;
+        }
+        for (final candidate in answer.results) {
           final score = scoreCandidate(
             candidate,
             title: track.title,
@@ -95,19 +124,23 @@ class TrackMatcher {
             wantedVariant: track.variant,
             approximateDuration: approximateDuration,
           );
-          if (score > bestScore) {
-            bestScore = score;
-            best = candidate;
+          final held = bestBySource[answer.source.key];
+          if (held == null || score > held.$2) {
+            bestBySource[answer.source.key] = (candidate, score);
           }
         }
-        // A confident hit on the first query means no need to try the others.
-        if (bestScore >= confident) break;
       }
-      // Only fall through to the next source when this one had nothing worth
-      // taking. A good enough match here beats a better one somewhere else:
-      // the order is the preference.
-      if (bestScore >= _acceptThreshold) break;
+
+      // A confident hit means nothing better is coming, from here or from the
+      // remaining queries.
+      if (_pick(bestBySource)?.$2 case final score? when score >= confident) {
+        break;
+      }
     }
+
+    final chosen = _pick(bestBySource);
+    final best = chosen?.$1;
+    final bestScore = chosen?.$2 ?? 0;
 
     if (best == null || bestScore < _acceptThreshold) {
       log.info(
@@ -128,6 +161,43 @@ class TrackMatcher {
 
     log.info(_tag, 'matched ${track.searchKey} -> ${best.ref} ($bestScore)');
     return best;
+  }
+
+  /// The match to take, given what each source has offered.
+  ///
+  /// The first source good enough, in registry order; failing that, whatever
+  /// scored highest anywhere, so the caller can report how close it came.
+  (SourceTrack, int)? _pick(Map<String, (SourceTrack, int)> bySource) {
+    for (final source in _sources) {
+      final held = bySource[source.key];
+      if (held != null && held.$2 >= _acceptThreshold) return held;
+    }
+
+    (SourceTrack, int)? best;
+    for (final held in bySource.values) {
+      if (best == null || held.$2 > best.$2) best = held;
+    }
+    return best;
+  }
+
+  /// Runs one search, turning a refusal into a value rather than a throw.
+  ///
+  /// [Future.wait] abandons the whole batch on the first error, and abandoning
+  /// SoundCloud's answer because YouTube timed out is the exact failure this
+  /// class was rearranged to stop.
+  Future<_Answer> _ask(TrackSource source, String query) async {
+    try {
+      final results = await source.search(query, limit: 8);
+      _health?.noteSuccess(source.key);
+      return _Answer(source: source, results: results);
+    } on XPlayFailure catch (failure) {
+      _health?.noteRefusal(source.key, failure);
+      log.info(
+        _tag,
+        '${source.displayName} could not answer (${failure.code})',
+      );
+      return _Answer(source: source, failure: failure);
+    }
   }
 
   /// Search strings to try, most specific first.
@@ -165,6 +235,22 @@ class TrackMatcher {
     // --- title ---------------------------------------------------------
     if (candidateTitle == wantedTitle) {
       score += 45;
+      // An exact title is worth more when it is the only thing there is.
+      //
+      // The artist on a track imported from a Spotify export is whoever holds
+      // the rights to that upload — "Gippeul", "Drippset", "JR Serpent" — and
+      // no YouTube or SoundCloud upload of the same song carries that name.
+      // Those entries have no length either, so a perfect title plus the right
+      // variant came to 55 against a threshold of 60. Measured on a real queue
+      // that five-point gap was most of what "nothing found" meant: 97 tracks
+      // refused with an exact title sitting at the top of the results from
+      // both sources.
+      //
+      // Deliberately conditional on there being no length to check. Where a
+      // duration is known it is the stronger signal and does this job already,
+      // and handing an exact title enough on its own to clear the bar is how a
+      // cover gets in ahead of the recording nobody uploaded under that name.
+      if (duration == Duration.zero) score += 10;
     } else if (candidateTitle.contains(wantedTitle) ||
         wantedTitle.contains(candidateTitle)) {
       score += 30;
@@ -229,7 +315,16 @@ class TrackMatcher {
     // Asking for the original and being offered a remix is a downgrade, and
     // the reverse is worse still: a "slowed" request must not return the
     // original.
-    if (candidate.variant == wantedVariant) {
+    //
+    // Unless the name we are looking for says otherwise. "Krusty Krab
+    // Spongebob Trap Remix Vine Theme" is stored as an *original* — the parser
+    // reads a variant off a trailing bracket, not out of the middle of a
+    // sentence — while every upload of it is read as a remix, so the one
+    // correct result was penalised for being what it was asked to be.
+    final wantedSaysVariant = !candidate.variant.isOriginal &&
+        wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm));
+
+    if (candidate.variant == wantedVariant || wantedSaysVariant) {
       score += 10;
     } else if (wantedVariant.isOriginal) {
       score -= 25;
@@ -242,23 +337,51 @@ class TrackMatcher {
     }
 
     // --- noise ---------------------------------------------------------
-    for (final unwanted in const [
-      'full album',
-      'mix',
-      'compilation',
-      'megamix',
-      'reaction',
-      'tutorial',
-      'karaoke',
-      'lesson',
-      '1 hour',
-      'one hour',
-      'loop',
-    ]) {
-      if (haystack.contains(unwanted)) score -= 25;
+    // Whole words, and only words the request did not ask for.
+    //
+    // Matched as substrings these were catching the thing being searched for:
+    // "mix" is inside "remix", so every upload of a track with "Remix" in its
+    // name — which the user imported *because* it is a remix — lost 25 points
+    // for it. "Loop" inside "Loopers", "live" inside "delivery". A request for
+    // "Epic Sax Guy 10 Hour Loop" should not be punished for finding one.
+    for (final unwanted in _noiseTerms) {
+      if (_containsPhrase(wantedTitle, unwanted)) continue;
+      if (_containsPhrase(haystack, unwanted)) score -= 25;
     }
 
     return score;
+  }
+
+  /// Words that mean the upload is not the song.
+  static const List<String> _noiseTerms = [
+    'full album',
+    'mix',
+    'compilation',
+    'megamix',
+    'reaction',
+    'tutorial',
+    'karaoke',
+    'lesson',
+    '1 hour',
+    'one hour',
+    'loop',
+  ];
+
+  /// Whether [haystack] contains [phrase] as whole words.
+  ///
+  /// Both sides have been through [Ids.matchKey], so words are separated by
+  /// single spaces and the bounds are the ends of the string.
+  static bool _containsPhrase(String haystack, String phrase) {
+    var from = 0;
+    while (true) {
+      final at = haystack.indexOf(phrase, from);
+      if (at < 0) return false;
+      final startsWord = at == 0 || haystack[at - 1] == ' ';
+      final end = at + phrase.length;
+      final endsWord = end == haystack.length || haystack[end] == ' ';
+      if (startsWord && endsWord) return true;
+      from = at + 1;
+    }
   }
 
   /// Whether [candidate] really is the requested variant *of this song*.
@@ -307,4 +430,17 @@ class TrackMatcher {
     final hits = wantedWords.where(candidateWords.contains).length;
     return hits / wantedWords.length;
   }
+}
+
+/// What one source made of one query.
+class _Answer {
+  const _Answer({
+    required this.source,
+    this.results = const [],
+    this.failure,
+  });
+
+  final TrackSource source;
+  final List<SourceTrack> results;
+  final XPlayFailure? failure;
 }

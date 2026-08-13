@@ -67,6 +67,14 @@ class FakeAudioSource implements AudioSource {
   /// Awaited before the first chunk, so a test can hold a transfer open.
   Completer<void>? gate;
 
+  /// Paused between chunks, so a transfer lasts long enough to report progress.
+  ///
+  /// [FileDownloader] only calls back every 250 ms, so a transfer that finishes
+  /// in one turn of the event loop reports exactly once — at the end, where
+  /// everything is consistent by construction. Anything about what the queue
+  /// looks like *during* a transfer needs the ticks in between.
+  Duration chunkDelay = Duration.zero;
+
   bool closed = false;
 
   @override
@@ -103,6 +111,7 @@ class FakeAudioSource implements AudioSource {
     final failure = downloadFailures[ref.baseId];
     if (failure != null) throw failure;
     for (final chunk in chunks) {
+      if (chunkDelay > Duration.zero) await Future<void>.delayed(chunkDelay);
       yield chunk;
     }
   }

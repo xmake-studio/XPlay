@@ -161,6 +161,17 @@ class DownloadQueueSummary {
 
   bool get isIdle => remaining == 0;
 
+  /// Bytes still to transfer, never below zero.
+  ///
+  /// [bytesTotal] is partly made of estimates — a source that does not report
+  /// a content length has its size derived from the bitrate — so a queue can
+  /// legitimately transfer more bytes than it thought it was going to. The
+  /// subtraction is clamped here rather than at the one place that reads it,
+  /// because "-1129179 B to go" reaching the header once already means every
+  /// reader of these two numbers wants the same guard.
+  int get bytesRemaining =>
+      bytesTotal <= bytesDone ? 0 : bytesTotal - bytesDone;
+
   double? get progress =>
       bytesTotal <= 0 ? null : (bytesDone / bytesTotal).clamp(0.0, 1.0);
 }

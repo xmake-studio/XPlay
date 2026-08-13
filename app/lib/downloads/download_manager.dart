@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -11,6 +12,8 @@ import '../data/db/download_dao.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/settings/settings_controller.dart';
 import '../domain/download_job.dart';
+import '../sources/source_health.dart';
+import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
 import '../sources/track_matcher.dart';
 import 'file_downloader.dart';
@@ -33,17 +36,22 @@ class DownloadManager extends ChangeNotifier {
     FileDownloader? downloader,
     Duration Function(int attempts)? retryDelay,
     Duration requeueDelay = const Duration(seconds: 2),
-    List<Duration> cooldownSteps = _cooldownLadder,
+    List<Duration>? cooldownSteps,
+    SourceHealth? health,
+    Duration recoverySweep = const Duration(minutes: 5),
     http.Client? artworkClient,
   })  : _dao = dao,
-        _cooldownSteps = cooldownSteps,
+        _health = health ?? SourceHealth(ladder: cooldownSteps),
+        _recoverySweep = recoverySweep,
         _library = library,
         _sources = sources,
         _settings = settings,
         _downloader = downloader ?? FileDownloader(),
         _retryDelay = retryDelay ?? _defaultRetryDelay,
         _requeueDelay = requeueDelay,
-        _artworkClient = artworkClient ?? http.Client();
+        _artworkClient = artworkClient ?? http.Client() {
+    _startRecoverySweep();
+  }
 
   final DownloadDao _dao;
   final LibraryRepository _library;
@@ -284,6 +292,10 @@ class DownloadManager extends ChangeNotifier {
   void retryAllFailed() {
     _failedSources.clear();
     _deferred.clear();
+    // "Try again" also means "and stop sitting out whatever wait you were in",
+    // and it gives the automatic sweep its budget back.
+    _health.clear();
+    _sweeps.clear();
     final count = _dao.requeue(
       const [DownloadState.failed],
       clearFailure: true,
@@ -315,10 +327,8 @@ class DownloadManager extends ChangeNotifier {
     _failedSources.clear();
     _deferred.clear();
     // Pressing play on a paused queue is also "try now" for a wait it is
-    // sitting out. The throttle survives, so it starts again gently.
-    _cooldownUntil = null;
-    _cooldownTimer?.cancel();
-    _cooldownTimer = null;
+    // sitting out. The strikes survive, so it starts again gently.
+    _health.wakeAll();
     // Anything the pause stopped goes back in the queue, in one statement
     // rather than one per row: a paused import can be thousands of them.
     _dao.requeue(const [DownloadState.paused, DownloadState.cancelled]);
@@ -332,126 +342,161 @@ class DownloadManager extends ChangeNotifier {
   // noticing. When it starts refusing, the worst thing a queue can do is keep
   // three transfers going and retry each one on its own schedule: every
   // refused request extends the block, and per-job backoff means the other two
-  // slots go on knocking throughout. So the whole queue backs off together.
+  // slots go on knocking throughout.
   //
-  // The wait escalates while refusals keep coming and decays once they stop,
-  // which is what turns "limited hard for an hour" into a queue that slows
-  // down, keeps going, and speeds back up on its own.
+  // So a refused source is rested — but only that source. Resting all of them
+  // together is what this used to do, and it meant a YouTube block stopped the
+  // SoundCloud downloads that were working perfectly, then let them resume one
+  // at a time. Since about three quarters of an imported library can be
+  // fetched from either, a queue that steers around a blocked provider is
+  // faster than one that waits for it, by a very large margin.
+  //
+  // The queue only stops outright when there is nowhere left to steer to.
 
-  /// How long the whole queue waits after the Nth consecutive refusal.
-  ///
-  /// Injectable, so a test can exercise the back-off without sitting out a
-  /// real one.
-  static const List<Duration> _cooldownLadder = [
-    Duration(seconds: 30),
-    Duration(minutes: 2),
-    Duration(minutes: 5),
-    Duration(minutes: 15),
-  ];
+  /// Which sources are answering. Shared with the matcher, so a refusal
+  /// collected while searching also stops the queue reaching for that source,
+  /// and the other way round.
+  final SourceHealth _health;
 
-  final List<Duration> _cooldownSteps;
+  SourceHealth get health => _health;
 
-  /// Transfers allowed at once while recovering from a refusal.
-  ///
-  /// One. Three parallel requests are what got us noticed, and a queue that
-  /// creeps is worth incomparably more than one that stops.
-  static const int _throttledConcurrency = 1;
+  /// Names of the audio providers, for [_health] to key on.
+  Iterable<String> get _audioKeys =>
+      _sources.audioSources.map((source) => source.key);
 
-  /// Clean completions needed before the throttle eases by one step.
-  static const int _recoverySuccesses = 6;
+  /// True while every audio source is sitting out a refusal.
+  bool get _inCooldown => _health.allResting(_audioKeys);
 
-  DateTime? _cooldownUntil;
-  Timer? _cooldownTimer;
-  int _strikes = 0;
-  int _successStreak = 0;
-
-  bool get _inCooldown {
-    final until = _cooldownUntil;
-    if (until == null) return false;
-    if (DateTime.now().isBefore(until)) return true;
-    _cooldownUntil = null;
-    return false;
-  }
-
-  /// True while the queue is waiting out a provider's refusal.
+  /// True while the queue has nowhere to fetch from.
   bool get isRateLimited => _inCooldown;
 
   /// How long until the queue starts again, or null when it is not waiting.
+  ///
+  /// The shortest of the waits: that is the one that decides when work can
+  /// start again.
   Duration? get cooldownRemaining {
-    final until = _cooldownUntil;
-    if (until == null) return null;
-    final left = until.difference(DateTime.now());
-    return left.isNegative ? null : left;
+    Duration? soonest;
+    for (final key in _audioKeys) {
+      final left = _health.remainingFor(key);
+      if (left == null) return null;
+      if (soonest == null || left < soonest) soonest = left;
+    }
+    return soonest;
   }
 
-  /// Whether the queue is running below the configured concurrency because a
-  /// provider has been refusing requests.
-  bool get isThrottled => _strikes > 0;
+  /// Whether some — but not all — of the sources are resting.
+  ///
+  /// The downloads screen says so, because it explains why a queue that is
+  /// visibly running is running slower than it was.
+  bool get isThrottled => !_inCooldown && _health.resting.isNotEmpty;
 
-  int get _concurrencyLimit => _strikes > 0
-      ? _throttledConcurrency
-      : _settings.value.maxConcurrentDownloads;
+  /// The sources currently sitting out, by display name.
+  List<String> get restingSources => [
+        for (final source in _sources.audioSources)
+          if (!_health.isAvailable(source.key)) source.displayName,
+      ];
+
+  int get _concurrencyLimit => _settings.value.maxConcurrentDownloads;
 
   /// Ends the wait now, because the user asked.
   ///
-  /// The throttle itself stays: the block was real, and going straight back to
-  /// three parallel transfers is how it is earned again. This only says "try
+  /// The strikes stay: the refusals were real, and going straight back to three
+  /// parallel transfers is how they are earned again. This only says "try
   /// sooner than you were going to".
   void resumeNow() {
-    _cooldownUntil = null;
-    _cooldownTimer?.cancel();
-    _cooldownTimer = null;
+    _health.wakeAll();
+    // The jobs that ran into the refusal are being held back until it lifts,
+    // and lifting it without releasing them is a button that appears to do
+    // nothing for half a minute.
+    _deferred.clear();
     notifyListeners();
     unawaited(pump());
   }
 
-  /// Stops the whole queue for a while after [failure].
+  /// Rests the source that refused, and cancels only its transfers.
   void _enterCooldown(XPlayFailure failure) {
-    _successStreak = 0;
-    final step = _strikes.clamp(0, _cooldownSteps.length - 1);
-    final wait = _cooldownSteps[step];
-    _strikes++;
+    final service = failure is RateLimitFailure
+        ? failure.service.toLowerCase()
+        : _sources.audio.key;
+    _health.noteRefusal(service, failure);
 
-    final until = DateTime.now().add(wait);
-    // A refusal that lands while an earlier, longer wait is still running must
-    // not shorten it.
-    if (_cooldownUntil != null && _cooldownUntil!.isAfter(until)) return;
-
-    _cooldownUntil = until;
-    _cooldownTimer?.cancel();
-    _cooldownTimer = Timer(wait, () {
-      _cooldownTimer = null;
-      notifyListeners();
-      unawaited(pump());
-    });
-
-    log.warn(
-      _tag,
-      '${failure.message} holding the queue for ${wait.inSeconds}s '
-      '(strike $_strikes)',
-    );
-
-    // Stop what is in flight as well. Those requests are going to be refused
-    // too, and each one refused makes the block longer.
-    for (final jobId in _running.keys.toList()) {
-      _running[jobId]?.cancel();
+    // Stop what is in flight *against that source*. Those requests are going
+    // to be refused too, and each one refused makes the block longer. A
+    // transfer from a different provider is none of this one's business.
+    for (final entry in _jobSourceKeys.entries.toList()) {
+      if (entry.value.startsWith('$service:')) _running[entry.key]?.cancel();
     }
     notifyListeners();
+    unawaited(pump());
   }
 
-  /// Notes that a transfer finished cleanly, easing the throttle over time.
-  void _noteSuccess() {
-    if (_strikes == 0) return;
-    _successStreak++;
-    if (_successStreak < _recoverySuccesses) return;
-    _successStreak = 0;
-    _strikes--;
-    log.info(
-      _tag,
-      _strikes == 0
-          ? 'rate limit cleared, back to full speed'
-          : 'rate limit easing (strike $_strikes)',
-    );
+  /// Notes that a transfer from [provider] finished cleanly.
+  void _noteSuccess(String provider) {
+    _health.noteSuccess(provider);
+  }
+
+  // -------------------------------------------------------------- recovery
+
+  /// How often failed-but-retryable jobs are given another go.
+  ///
+  /// A queue left running overnight used to end with hundreds of rows marked
+  /// failed for a timeout that lasted a few seconds, and the only way to move
+  /// them was to be awake and press "Retry failed". Three attempts is the
+  /// right budget for a job that is being watched; it is far too small a
+  /// budget for one that has twelve hours to get itself done.
+  final Duration _recoverySweep;
+  Timer? _sweepTimer;
+
+  /// How many times the sweep may pick one job back up.
+  ///
+  /// Unbounded, a track that fails the same way every time is asked for three
+  /// more times every five minutes for as long as the app is open — which over
+  /// a night is a few hundred pointless requests per track, aimed at the
+  /// provider whose refusals started the trouble. Five rounds is a couple of
+  /// hours of second chances, which covers every outage worth waiting out.
+  static const int _maxSweeps = 5;
+
+  final Map<String, int> _sweeps = {};
+
+  void _startRecoverySweep() {
+    _sweepTimer = Timer.periodic(_recoverySweep, (_) => _recoverFailed());
+  }
+
+  /// Requeues failures that were nobody's fault, quietly.
+  ///
+  /// Only the transient ones: a track no source has heard of is not going to
+  /// be found by asking a fourth time, and requeuing those forever is how a
+  /// queue never reaches the end.
+  void _recoverFailed() {
+    if (_paused || _disposed) return;
+
+    final stale = [
+      for (final job in _dao.all())
+        if (job.state == DownloadState.failed &&
+            (job.failure?.isRetryable ?? false) &&
+            (_sweeps[job.id] ?? 0) < _maxSweeps)
+          job.id,
+    ];
+    if (stale.isEmpty) return;
+
+    // The knowledge that a recording is dead is also worth re-examining: a good
+    // deal of it was collected during whatever outage caused these failures.
+    _failedSources.clear();
+
+    log.info(_tag, 'recovery sweep: retrying ${stale.length} failed track(s)');
+    for (final id in stale) {
+      final job = _dao.byId(id);
+      if (job == null) continue;
+      _sweeps.update(id, (value) => value + 1, ifAbsent: () => 1);
+      _dao.update(
+        job.copyWith(
+          state: DownloadState.queued,
+          attempts: 0,
+          failure: null,
+          bytesDone: 0,
+        ),
+      );
+    }
     notifyListeners();
     unawaited(pump());
   }
@@ -711,6 +756,60 @@ class DownloadManager extends ChangeNotifier {
     return (start, start + track.duration);
   }
 
+  /// Whether [failure] means "this source cannot give you this track" rather
+  /// than "something went wrong just now".
+  ///
+  /// A timeout or a rate limit says nothing about whether the source has the
+  /// song, and re-matching on one would quietly move a track off the provider
+  /// it belongs on the first time the network hiccuped.
+  static bool _worthAnotherSource(XPlayFailure failure) => const {
+        'source.no_audio_stream',
+        'source.region_blocked',
+        'source.age_restricted',
+        'source.unavailable',
+        'source.sign_in_required',
+      }.contains(failure.code);
+
+  /// Finds the same song on a source that is not in [rejected].
+  ///
+  /// Returns null when there is nowhere else to look or nothing good enough
+  /// there, in which case the caller reports the original failure — which is
+  /// the more informative one.
+  Future<(Track, SourceRef)?> _rematchAway(
+    Track track,
+    SourceRef from,
+    Set<String> rejected,
+    CancellationToken token,
+  ) async {
+    final others = [
+      for (final source in _sources.audioSources)
+        if (!rejected.contains(source.key)) source,
+    ];
+    if (others.isEmpty) return null;
+
+    token.throwIfCancelled();
+    final SourceTrack match;
+    try {
+      match = await TrackMatcher.across(others, health: _health).findAudioFor(
+        track,
+        approximateDuration: from.needsMatching,
+      );
+    } on XPlayFailure catch (failure) {
+      log.info(_tag, '${track.title}: no luck elsewhere either (${failure.code})');
+      return null;
+    }
+
+    final moved = track.copyWith(
+      source: match.ref,
+      artworkUrl: track.artworkUrl ?? match.artworkUrl,
+      duration:
+          track.duration > Duration.zero ? track.duration : match.duration,
+    );
+    _library.save(moved);
+    log.info(_tag, '${track.title}: moved to ${match.ref}');
+    return (moved, match.ref);
+  }
+
   Future<void> _downloadAndCommit(
     DownloadJob job,
     Track initialTrack,
@@ -726,8 +825,10 @@ class DownloadManager extends ChangeNotifier {
     // at import time, so pasting a 200-track playlist stays instant.
     if (_sources.audioSourceFor(source.provider) == null) {
       token.throwIfCancelled();
-      final match =
-          await TrackMatcher.across(_sources.audioSources).findAudioFor(
+      final match = await TrackMatcher.across(
+        _sources.audioSources,
+        health: _health,
+      ).findAudioFor(
         track,
         // A track read out of a compilation's description knows its length
         // only as the gap between two hand-typed timecodes.
@@ -750,65 +851,116 @@ class DownloadManager extends ChangeNotifier {
       _library.save(track);
     }
 
-    // ---- resolve ---------------------------------------------------------
-    token.throwIfCancelled();
-    // Through the provider the ref names, not through the preferred one: a
-    // track matched to SoundCloud because YouTube was refusing has to be
-    // resolved and fetched by SoundCloud, and asking YouTube for a SoundCloud
-    // id gets an unhelpful nothing.
-    final provider = _sources.audioSourceFor(source.provider) ??
-        (throw SourceFailure.noAudioStream(title: track.title));
-    final candidates = await provider.resolveStreams(source);
-    final chosen = StreamCandidate.pickBest(candidates, job.quality);
-    if (chosen == null) {
-      throw SourceFailure.noAudioStream(title: track.title);
-    }
-
-    log.info(_tag, '${track.title}: chose $chosen');
-
-    // Every later write starts from this snapshot rather than from `job`,
-    // which still says "zero bytes of zero": rewriting the whole row from the
-    // stale copy blanks the progress the transfer just reported.
-    var current = job.copyWith(
-      state: DownloadState.downloading,
-      bytesTotal: chosen.sizeBytes,
-    );
-    _dao.update(current);
-    notifyListeners();
-
-    // ---- transfer --------------------------------------------------------
+    // ---- resolve and transfer ---------------------------------------------
+    // Being matched to a source is not a promise that the source can deliver.
+    // SoundCloud lists everything a label distributes and then hands over an
+    // encrypted stream or an empty object instead of a URL, and that is
+    // precisely the catalogue YouTube has reliably. Eleven tracks died there on
+    // a real queue — Nightcall, sans., DICE AND ROLL — every one of them a song
+    // the other source would have served without complaint. So a refusal that
+    // means "not from me" sends the track back to the matcher with this
+    // provider struck off, rather than ending it.
+    //
+    // The loop covers the transfer as well as the resolve, because that is
+    // where SoundCloud actually says no: the transcoding is listed, and the
+    // media endpoint answers `{}` when the bytes are asked for.
     final partialPath = _library.storage.partialPathFor(job.id);
-    await _downloader.save(
-      // The source streams its own bytes: it knows how to chunk a throttled
-      // stream and how to recover when the resolved URL has expired, which a
-      // plain GET of chosen.url does not.
-      bytes: provider.download(source, chosen),
-      partialPath: partialPath,
-      // Only when the provider really counted the bytes. The transfer treats
-      // a shortfall against this as a truncated download and throws it away —
-      // right for YouTube, which reports an exact length, and ruinous for a
-      // SoundCloud stream whose "size" is the bitrate times the duration and
-      // is routinely a few percent out either way.
-      expectedBytes: chosen.isSizeExact ? chosen.sizeBytes : 0,
-      cancellation: token,
-      onProgress: (progress) {
-        _progress[job.id] = progress;
-        _dao.updateProgress(job.id, progress.bytesDone, progress.bytesTotal);
-        _notifyProgress();
-      },
-    );
+    final rejected = <String>{};
+    late final StreamCandidate stream;
+    late DownloadJob current;
+
+    while (true) {
+      token.throwIfCancelled();
+      // Through the provider the ref names, not through the preferred one: a
+      // track matched to SoundCloud because YouTube was refusing has to be
+      // resolved and fetched by SoundCloud, and asking YouTube for a
+      // SoundCloud id gets an unhelpful nothing.
+      final provider = _sources.audioSourceFor(source.provider) ??
+          (throw SourceFailure.noAudioStream(title: track.title));
+
+      try {
+        final candidates = await provider.resolveStreams(source);
+        final chosen = StreamCandidate.pickBest(candidates, job.quality);
+        if (chosen == null) {
+          throw SourceFailure.noAudioStream(title: track.title);
+        }
+
+        log.info(_tag, '${track.title}: chose $chosen');
+
+        // Every later write starts from this snapshot rather than from `job`,
+        // which still says "zero bytes of zero": rewriting the whole row from
+        // the stale copy blanks the progress the transfer just reported.
+        current = job.copyWith(
+          state: DownloadState.downloading,
+          bytesTotal: chosen.sizeBytes,
+        );
+        _dao.update(current);
+        notifyListeners();
+
+        await _downloader.save(
+          // The source streams its own bytes: it knows how to chunk a
+          // throttled stream and how to recover when the resolved URL has
+          // expired, which a plain GET of chosen.url does not.
+          bytes: provider.download(source, chosen),
+          partialPath: partialPath,
+          // Only when the provider really counted the bytes. The transfer
+          // treats a shortfall against this as a truncated download and throws
+          // it away — right for YouTube, which reports an exact length, and
+          // ruinous for a SoundCloud stream whose "size" is the bitrate times
+          // the duration and is routinely a few percent out either way.
+          expectedBytes: chosen.isSizeExact ? chosen.sizeBytes : 0,
+          cancellation: token,
+          onProgress: (progress) {
+            _progress[job.id] = progress;
+            // Never with the transfer's own total when it has none. It reports
+            // whatever it was told to verify against, which is deliberately
+            // zero for a source that only estimates its sizes — and writing
+            // that zero over the estimate already in the row, while the byte
+            // count climbs, is what had the downloads header counting down to
+            // a negative number of bytes remaining.
+            _dao.updateProgress(
+              job.id,
+              progress.bytesDone,
+              progress.bytesTotal > 0
+                  ? progress.bytesTotal
+                  // An estimate can also be short of what actually arrives,
+                  // and a row holding fewer total bytes than done bytes is the
+                  // same arithmetic going wrong one step further along.
+                  : math.max(chosen.sizeBytes, progress.bytesDone),
+            );
+            _notifyProgress();
+          },
+        );
+
+        stream = chosen;
+        break;
+      } on XPlayFailure catch (failure) {
+        if (!_worthAnotherSource(failure)) rethrow;
+
+        rejected.add(source.provider);
+        log.info(
+          _tag,
+          '${track.title}: ${source.provider} will not serve it '
+          '(${failure.code}), looking elsewhere',
+        );
+
+        final moved = await _rematchAway(track, source, rejected, token);
+        if (moved == null) rethrow;
+        (track, source) = moved;
+      }
+    }
 
     token.throwIfCancelled();
 
     // ---- commit ----------------------------------------------------------
     current = current.copyWith(
       state: DownloadState.finishing,
-      bytesDone: chosen.sizeBytes,
+      bytesDone: stream.sizeBytes,
     );
     _dao.update(current);
     notifyListeners();
 
-    final extension = _extensionFor(chosen);
+    final extension = _extensionFor(stream);
     final relativePath = _library.storage.audioPathFor(track, extension);
     await _library.storage.commitPartial(partialPath, relativePath);
 
@@ -821,12 +973,12 @@ class DownloadManager extends ChangeNotifier {
     final updated = track.copyWith(
       audio: LocalAudio(
         relativePath: relativePath,
-        codec: chosen.codec,
-        bitrateKbps: chosen.bitrateKbps,
-        sizeBytes: chosen.sizeBytes,
+        codec: stream.codec,
+        bitrateKbps: stream.bitrateKbps,
+        sizeBytes: stream.sizeBytes,
         quality: job.quality,
-        sampleRate: chosen.sampleRate,
-        channels: chosen.channels,
+        sampleRate: stream.sampleRate,
+        channels: stream.channels,
         downloadedAt: DateTime.now().toUtc(),
         clipStart: clip?.$1,
         clipEnd: clip?.$2,
@@ -837,13 +989,13 @@ class DownloadManager extends ChangeNotifier {
     _dao.update(
       current.copyWith(
         state: DownloadState.completed,
-        bytesDone: chosen.sizeBytes,
-        bytesTotal: chosen.sizeBytes,
+        bytesDone: stream.sizeBytes,
+        bytesTotal: stream.sizeBytes,
       ),
     );
     log.info(_tag, 'completed ${track.artist} - ${track.title}');
     _completions++;
-    _noteSuccess();
+    _noteSuccess(source.provider);
     notifyListeners();
 
     // ---- enrich ----------------------------------------------------------
@@ -1088,6 +1240,15 @@ class DownloadManager extends ChangeNotifier {
     if (failure is RateLimitFailure) {
       _enterCooldown(failure);
       final current = _dao.byId(job.id) ?? job;
+      // Held back for as long as that source is resting. The queue itself
+      // carries on — there is another provider — but handing this job straight
+      // back would have it knock on the same closed door as fast as the event
+      // loop allows.
+      _defer(
+        job.id,
+        _health.remainingFor(failure.service.toLowerCase()) ??
+            const Duration(seconds: 30),
+      );
       // No error is written to the row: the row is fine, and a red "failed"
       // line against a track that is simply waiting its turn is what sent
       // people looking for a fault in the track. The wait is a property of the
@@ -1242,8 +1403,8 @@ class DownloadManager extends ChangeNotifier {
     _paused = true;
     _pendingNotify?.cancel();
     _pendingNotify = null;
-    _cooldownTimer?.cancel();
-    _cooldownTimer = null;
+    _sweepTimer?.cancel();
+    _sweepTimer = null;
     for (final token in _running.values) {
       token.cancel();
     }

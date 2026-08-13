@@ -219,13 +219,89 @@ class SoundcloudSource implements TrackSource {
       yield* _segments(media);
       return;
     }
-    yield* _bytesOf(Uri.parse(media));
+    yield* _progressive(Uri.parse(media));
   }
+
+  /// Streams a whole-file transcoding.
+  ///
+  /// Not collected the way a segment is: this is the entire track in one
+  /// response, and the only recovery available is the queue's own retry.
+  Stream<List<int>> _progressive(Uri url) async* {
+    final request = http.Request('GET', url)
+      ..headers['User-Agent'] = JsonHttp.userAgent;
+
+    final http.StreamedResponse response;
+    try {
+      response = await _http.send(request).timeout(const Duration(seconds: 30));
+    } on TimeoutException catch (error, stackTrace) {
+      throw NetworkFailure.timeout(
+        what: 'SoundCloud',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } on SocketException catch (error, stackTrace) {
+      throw NetworkFailure.offline(cause: error, stackTrace: stackTrace);
+    }
+
+    if (response.statusCode == 429) {
+      await response.stream.drain<void>();
+      throw const RateLimitFailure(service: 'SoundCloud');
+    }
+    if (response.statusCode >= 400) {
+      await response.stream.drain<void>();
+      throw NetworkFailure.server(
+        service: 'SoundCloud',
+        statusCode: response.statusCode,
+      );
+    }
+
+    // A timeout on `send` covers the handshake and the headers, and nothing
+    // after them: a CDN that accepts the request and then stops sending would
+    // hold a download slot open for as long as the app runs. This bounds the
+    // gap between chunks, which is the thing that actually goes wrong.
+    yield* response.stream.timeout(
+      const Duration(seconds: 20),
+      onTimeout: (sink) => sink.addError(
+        NetworkFailure.timeout(what: 'the SoundCloud transfer'),
+      ),
+    );
+  }
+
+  /// How many segments are fetched at once.
+  ///
+  /// A segment is about ten seconds of audio — a hundred and sixty kilobytes —
+  /// and a track is twenty to sixty of them. Fetched one after another, the
+  /// transfer is almost entirely round-trip latency: measured against the CDN,
+  /// twenty-six segments took two seconds in sequence and seven hundred
+  /// milliseconds six at a time. Six is where the gain flattens out, and it is
+  /// small enough that three concurrent downloads do not look like a scrape.
+  static const int _segmentWindow = 6;
+
+  /// How many times one segment may be asked for again.
+  ///
+  /// The number that matters most in this file. The CDN intermittently accepts
+  /// a request and then never answers it — rare per segment, but a forty
+  /// segment track rolls that dice forty times, and the transfer used to throw
+  /// away every byte it had and start the whole track over. That single
+  /// behaviour was 744 of the 760 errors in an overnight run. Retried here, a
+  /// stall costs one segment's worth of time instead of the track.
+  static const int _segmentAttempts = 4;
+
+  /// How long one segment may take before it is assumed lost.
+  ///
+  /// A healthy segment arrives in well under a second, so this is not a
+  /// patience setting: it is how long a stall is allowed to hold up the
+  /// transfer before the retry above replaces it.
+  static const Duration _segmentTimeout = Duration(seconds: 15);
 
   /// Streams an HLS playlist's segments, in order, as one file.
   ///
   /// The segments of the legacy MP3 variant are raw MP3 frames, so laying them
   /// end to end produces an ordinary playable file with no remuxing.
+  ///
+  /// Fetched a window at a time but emitted strictly in order: MP3 frames
+  /// concatenate only in the order the playlist lists them, so the window is
+  /// about overlapping the waiting, not about the writing.
   Stream<List<int>> _segments(String playlistUrl) async* {
     final playlist = await _text(Uri.parse(playlistUrl));
     if (playlist == null) {
@@ -255,19 +331,72 @@ class SoundcloudSource implements TrackSource {
       );
     }
 
-    for (final segment in segments) {
-      yield* _bytesOf(Uri.parse(segment));
+    for (var start = 0; start < segments.length; start += _segmentWindow) {
+      final window = segments.skip(start).take(_segmentWindow);
+      // Started together, awaited in order. A `Future.wait` would do the same
+      // but would also lose which segment failed, and that is the one thing
+      // worth reporting when a track cannot be fetched.
+      final inFlight = [
+        for (final segment in window) _segment(Uri.parse(segment)),
+      ];
+      for (var index = 0; index < inFlight.length; index++) {
+        try {
+          yield await inFlight[index];
+        } on Object {
+          // The rest of the window is already in flight and nobody is going to
+          // read it. Left alone it completes into an unhandled error.
+          for (final pending in inFlight.skip(index + 1)) {
+            unawaited(pending.catchError((Object _) => const <int>[]));
+          }
+          rethrow;
+        }
+      }
     }
   }
 
-  /// Streams one URL's body, mapping the failures the queue knows about.
-  Stream<List<int>> _bytesOf(Uri url) async* {
+  /// One segment, retried through the stalls the CDN hands out.
+  Future<List<int>> _segment(Uri url) async {
+    XPlayFailure? last;
+
+    for (var attempt = 1; attempt <= _segmentAttempts; attempt++) {
+      try {
+        return await _bytesOf(url).timeout(_segmentTimeout);
+      } on TimeoutException {
+        last = NetworkFailure.timeout(
+          what: 'a SoundCloud segment',
+          cause: 'no answer within ${_segmentTimeout.inSeconds}s '
+              '(attempt $attempt)',
+        );
+      } on RateLimitFailure {
+        // Being refused is not a stall, and asking again immediately is how a
+        // short refusal becomes a long one.
+        rethrow;
+      } on XPlayFailure catch (failure) {
+        if (!failure.isRetryable) rethrow;
+        last = failure;
+      }
+
+      if (attempt < _segmentAttempts) {
+        log.debug(_tag, 'segment stalled, retrying (attempt $attempt)');
+        await Future<void>.delayed(Duration(milliseconds: 300 * attempt));
+      }
+    }
+
+    throw last ?? NetworkFailure.timeout(what: 'a SoundCloud segment');
+  }
+
+  /// Reads one URL's body whole, mapping the failures the queue knows about.
+  ///
+  /// Collected rather than streamed on purpose: a segment is small, the caller
+  /// needs it in one piece to keep the ordering, and having a single future
+  /// per segment is what makes both the timeout above and the retry possible.
+  Future<List<int>> _bytesOf(Uri url) async {
     final request = http.Request('GET', url)
       ..headers['User-Agent'] = JsonHttp.userAgent;
 
     final http.StreamedResponse response;
     try {
-      response = await _http.send(request).timeout(const Duration(seconds: 60));
+      response = await _http.send(request);
     } on TimeoutException catch (error, stackTrace) {
       throw NetworkFailure.timeout(
         what: 'SoundCloud',
@@ -276,6 +405,12 @@ class SoundcloudSource implements TrackSource {
       );
     } on SocketException catch (error, stackTrace) {
       throw NetworkFailure.offline(cause: error, stackTrace: stackTrace);
+    } on http.ClientException catch (error, stackTrace) {
+      throw NetworkFailure.timeout(
+        what: 'SoundCloud',
+        cause: error,
+        stackTrace: stackTrace,
+      );
     }
 
     if (response.statusCode == 429) {
@@ -290,16 +425,15 @@ class SoundcloudSource implements TrackSource {
       );
     }
 
-    // A timeout on `send` covers the handshake and the headers, and nothing
-    // after them: a CDN that accepts the request and then stops sending would
-    // hold a download slot open for as long as the app runs. This bounds the
-    // gap between chunks, which is the thing that actually goes wrong.
-    yield* response.stream.timeout(
-      const Duration(seconds: 30),
-      onTimeout: (sink) => sink.addError(
-        NetworkFailure.timeout(what: 'the SoundCloud transfer'),
-      ),
-    );
+    try {
+      return await response.stream.toBytes();
+    } on Object catch (error, stackTrace) {
+      throw NetworkFailure.timeout(
+        what: 'the SoundCloud transfer',
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    }
   }
 
   /// Turns a transcoding URL into the link that serves the audio.

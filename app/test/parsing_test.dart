@@ -387,6 +387,156 @@ Tracklist:
       );
       expect(original, lessThan(60));
     });
+
+    // A Spotify export gives an artist that is whoever holds the rights to
+    // that upload and a length of zero. Measured on a real queue, that pair
+    // was most of what "nothing found" meant: 97 tracks refused with an exact
+    // title match sitting at the top of the results from both sources, scoring
+    // 55 against a threshold of 60.
+    group('an import with no length and an artist nobody else uses', () {
+      int loose(SourceTrack candidate) => TrackMatcher.scoreCandidate(
+            candidate,
+            title: 'Red Sun In The Sky',
+            artist: 'Gippeul',
+            duration: Duration.zero,
+          );
+
+      test('an exact title is enough on its own', () {
+        expect(
+          loose(_candidate(
+            title: 'Red Sun In The Sky',
+            artist: 'DJ Z3D0NG',
+            seconds: 374,
+          )),
+          greaterThanOrEqualTo(60),
+        );
+      });
+
+      test('a title that merely contains it is still not', () {
+        expect(
+          loose(_candidate(
+            title: 'Red Sun In The Sky Extended Megamix Compilation',
+            artist: 'Someone',
+            seconds: 374,
+          )),
+          lessThan(60),
+        );
+      });
+
+      test('an exact title still loses to the right artist', () {
+        final stranger = loose(_candidate(
+          title: 'Red Sun In The Sky',
+          artist: 'DJ Z3D0NG',
+          seconds: 374,
+        ));
+        final theirs = loose(_candidate(
+          title: 'Red Sun In The Sky',
+          artist: 'Gippeul',
+          seconds: 374,
+        ));
+        expect(stranger, lessThan(theirs));
+      });
+
+      test('a known length keeps the strict rule', () {
+        // The same candidate, judged against a track whose length is known and
+        // does not agree, must still be refused: the bonus above is for having
+        // nothing else to go on, not for having something and ignoring it.
+        expect(
+          TrackMatcher.scoreCandidate(
+            _candidate(
+              title: 'Red Sun In The Sky',
+              artist: 'DJ Z3D0NG',
+              seconds: 62,
+            ),
+            title: 'Red Sun In The Sky',
+            artist: 'Gippeul',
+            duration: const Duration(seconds: 374),
+          ),
+          lessThan(60),
+        );
+      });
+    });
+
+    group('noise words the request asked for', () {
+      // "mix" is inside "remix", so every upload of a track the user imported
+      // *because* it is a remix lost 25 points for being one. Live scores for
+      // "Krusty Krab Spongebob Trap Remix Vine Theme" came back at -5.
+      int wanted(SourceTrack candidate) => TrackMatcher.scoreCandidate(
+            candidate,
+            title: 'Krusty Krab Spongebob Trap Remix Vine Theme',
+            artist: 'William Jacobs',
+            duration: Duration.zero,
+          );
+
+      test('a remix asked for by name is not penalised for being one', () {
+        expect(
+          wanted(_candidate(
+            title: 'Krusty Krab Spongebob Trap Remix Vine Theme',
+            artist: 'Aditya Bajpai',
+            seconds: 121,
+            variant: TrackVariant.remix,
+          )),
+          greaterThanOrEqualTo(60),
+        );
+      });
+
+      test('an actual mix compilation still is', () {
+        expect(
+          TrackMatcher.scoreCandidate(
+            _candidate(
+              title: 'Blue Monday',
+              artist: 'New Order',
+              seconds: 449,
+              uploader: 'Best 80s Mix',
+            ),
+            title: 'Blue Monday',
+            artist: 'New Order',
+            duration: const Duration(seconds: 449),
+          ),
+          lessThan(
+            TrackMatcher.scoreCandidate(
+              _candidate(
+                title: 'Blue Monday',
+                artist: 'New Order',
+                seconds: 449,
+                uploader: 'New Order Official',
+              ),
+              title: 'Blue Monday',
+              artist: 'New Order',
+              duration: const Duration(seconds: 449),
+            ),
+          ),
+        );
+      });
+
+      test('a word that merely contains a noise word is left alone', () {
+        // "loop" inside "Loopers", which used to cost 25 points.
+        expect(
+          TrackMatcher.scoreCandidate(
+            _candidate(
+              title: 'Blue Monday',
+              artist: 'New Order',
+              seconds: 449,
+              uploader: 'Loopers Records',
+            ),
+            title: 'Blue Monday',
+            artist: 'New Order',
+            duration: const Duration(seconds: 449),
+          ),
+          TrackMatcher.scoreCandidate(
+            _candidate(
+              title: 'Blue Monday',
+              artist: 'New Order',
+              seconds: 449,
+              uploader: 'Serious Records',
+            ),
+            title: 'Blue Monday',
+            artist: 'New Order',
+            duration: const Duration(seconds: 449),
+          ),
+        );
+      });
+    });
   });
 
   group('TrackMatcher variant matching', () {

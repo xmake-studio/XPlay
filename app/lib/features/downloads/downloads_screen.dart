@@ -49,8 +49,7 @@ class DownloadsScreen extends ConsumerWidget {
                     summary.isIdle
                         ? 'Queue is empty'
                         : '${Fmt.count(summary.remaining, 'track')} left · '
-                            '${Fmt.bytes(summary.bytesTotal - summary.bytesDone)} '
-                            'to go',
+                            '${Fmt.bytes(summary.bytesRemaining)} to go',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ],
@@ -155,6 +154,7 @@ class _RateLimitNoticeState extends ConsumerState<_RateLimitNotice> {
   Widget build(BuildContext context) {
     final manager = ref.watch(downloadManagerProvider);
     final remaining = manager.cooldownRemaining;
+    final resting = manager.restingSources;
 
     return Container(
       padding: const EdgeInsets.all(XSpace.sm),
@@ -174,33 +174,39 @@ class _RateLimitNoticeState extends ConsumerState<_RateLimitNotice> {
               children: [
                 Text(
                   remaining == null
-                      ? 'Downloading gently'
+                      ? '${_and(resting)} resting'
                       : 'Waiting out a limit — '
                           '${Fmt.duration(remaining)} to go',
                   style: Theme.of(context).textTheme.labelLarge,
                 ),
                 Text(
                   remaining == null
-                      ? 'The source was refusing requests, so XPlay is '
-                          'downloading one track at a time and will speed '
-                          'back up on its own.'
-                      : 'The source is refusing requests. The whole queue '
-                          'pauses together — retrying now only makes the '
-                          'block last longer.',
+                      ? '${_and(resting)} started refusing requests, so XPlay '
+                          'is fetching from the other sources meanwhile and '
+                          'will go back to it on its own.'
+                      : 'Every source is refusing requests, so the queue is '
+                          'waiting — asking again now only makes the block '
+                          'last longer.',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
             ),
           ),
-          if (remaining != null)
-            TextButton(
-              onPressed: manager.resumeNow,
-              child: const Text('Try now'),
-            ),
+          TextButton(
+            onPressed: manager.resumeNow,
+            child: const Text('Try now'),
+          ),
         ],
       ),
     );
   }
+
+  /// "YouTube", or "YouTube and SoundCloud".
+  static String _and(List<String> names) => switch (names.length) {
+        0 => 'A source',
+        1 => names.first,
+        _ => '${names.take(names.length - 1).join(', ')} and ${names.last}',
+      };
 }
 
 /// Stands in for the tail of a queue too long to draw.

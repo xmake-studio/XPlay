@@ -148,6 +148,10 @@ class TestEnv {
       Duration(milliseconds: 10),
       Duration(milliseconds: 20),
     ],
+    // Far longer than any test runs, so the sweep only exists for the tests
+    // that ask for it. One firing mid-test would requeue a failure another
+    // test is in the middle of asserting on.
+    Duration recoverySweep = const Duration(hours: 1),
     AudioSource? liveAudio,
   }) async {
     // Tests are noisy enough without every DAO write printing a line.
@@ -212,6 +216,7 @@ class TestEnv {
       // The real ladder starts at half a minute, which is right in the app and
       // unusable in a test.
       cooldownSteps: cooldownSteps,
+      recoverySweep: recoverySweep,
       artworkClient: artwork.client,
     );
 
@@ -314,6 +319,7 @@ class TestEnv {
     String container = 'webm',
     AudioCodec codec = AudioCodec.opus,
     FakeAudioSource? from,
+    bool isSizeExact = true,
   }) {
     (from ?? audio).streams[baseId] = [
       StreamCandidate(
@@ -323,6 +329,7 @@ class TestEnv {
         sizeBytes: sizeBytes,
         container: container,
         providerTag: '251',
+        isSizeExact: isSizeExact,
       ),
     ];
   }
@@ -454,6 +461,7 @@ Future<TestEnv> newTestEnv({
     Duration(milliseconds: 10),
     Duration(milliseconds: 20),
   ],
+  Duration recoverySweep = const Duration(hours: 1),
   AudioSource? liveAudio,
 }) async {
   final env = await TestEnv.create(
@@ -465,6 +473,7 @@ Future<TestEnv> newTestEnv({
     retryDelay: retryDelay,
     requeueDelay: requeueDelay,
     cooldownSteps: cooldownSteps,
+    recoverySweep: recoverySweep,
     liveAudio: liveAudio,
   );
   addTearDown(env.dispose);

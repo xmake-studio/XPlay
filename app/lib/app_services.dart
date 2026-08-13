@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:xplay_core/xplay_core.dart';
@@ -196,6 +198,18 @@ class AppServices {
         log.info(_tag, 're-queued $recovered interrupted download(s)');
       }
       await storage.cleanPartials();
+
+      // Start the queue. Recovering the rows only put them back in a state the
+      // runner is *allowed* to pick up — nothing asked it to, and the runner
+      // only looks when something happens. So a library with six hundred
+      // tracks still to fetch opened to a full queue that sat there until the
+      // user pressed something, which is not what "resumes on restart" is
+      // supposed to mean.
+      final waiting = downloads.summary().remaining;
+      if (waiting > 0) {
+        log.info(_tag, 'resuming $waiting queued download(s)');
+        unawaited(downloadManager.pump());
+      }
     } catch (error, stackTrace) {
       log.error(_tag, 'startup housekeeping failed', error, stackTrace);
     }

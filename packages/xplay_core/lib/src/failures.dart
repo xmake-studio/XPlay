@@ -113,7 +113,7 @@ final class NetworkFailure extends XPlayFailure {
 /// A service asked us to slow down.
 final class RateLimitFailure extends XPlayFailure {
   const RateLimitFailure({
-    required String service,
+    required this.service,
     this.retryAfter,
     super.cause,
     super.stackTrace,
@@ -122,6 +122,13 @@ final class RateLimitFailure extends XPlayFailure {
           message: '$service is temporarily limiting requests.',
           hint: 'Downloads will resume automatically in a moment.',
         );
+
+  /// Which service refused.
+  ///
+  /// Kept rather than only being folded into the message: the download queue
+  /// rests the source that said no and goes on using the others, and it cannot
+  /// do that if the only record of who refused is a sentence.
+  final String service;
 
   final Duration? retryAfter;
 

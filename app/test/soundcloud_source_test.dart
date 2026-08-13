@@ -356,6 +356,99 @@ https://cf-hls-media.sndcdn.com/media/0/2/two.128.mp3
       );
     });
 
+    test('a stalled segment is fetched again, not the whole track', () async {
+      // The behaviour that produced 744 of the 760 errors in an overnight run:
+      // the CDN accepts a request for one segment and then never answers it.
+      // Every byte already transferred used to be thrown away and the track
+      // started over, which for a forty-segment track is a coin flip repeated
+      // forty times.
+      var attempts = 0;
+      final source = SoundcloudSource(
+        httpClient: MockClient((request) async {
+          final url = request.url;
+          if (url.host == 'm.soundcloud.com') {
+            return http.Response('{"clientId":"$clientId"}', 200);
+          }
+          if (url.host == 'cf-hls-media.sndcdn.com') {
+            if (url.path.endsWith('.m3u8')) {
+              return http.Response(playlist, 200);
+            }
+            // The first segment refuses once, then behaves.
+            if (url.path.endsWith('one.128.mp3') && attempts++ == 0) {
+              throw http.ClientException('connection closed', url);
+            }
+            return http.Response.bytes(List<int>.filled(1024, 7), 200);
+          }
+          if (url.path.startsWith('/media/')) {
+            return http.Response(
+              jsonEncode({
+                'url': 'https://cf-hls-media.sndcdn.com/playlist/x/playlist.m3u8',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(
+            jsonEncode(trackJson()),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(source.close);
+
+      final ref = const SourceRef(provider: 'soundcloud', id: '1234567');
+      final stream = (await source.resolveStreams(ref)).first;
+
+      var received = 0;
+      await for (final chunk in source.download(ref, stream)) {
+        received += chunk.length;
+      }
+
+      expect(received, 2048, reason: 'the whole track, despite the stall');
+      expect(attempts, 2, reason: 'only the segment that failed was refetched');
+    });
+
+    test('a segment that never recovers fails the track', () async {
+      final source = SoundcloudSource(
+        httpClient: MockClient((request) async {
+          final url = request.url;
+          if (url.host == 'm.soundcloud.com') {
+            return http.Response('{"clientId":"$clientId"}', 200);
+          }
+          if (url.host == 'cf-hls-media.sndcdn.com') {
+            if (url.path.endsWith('.m3u8')) {
+              return http.Response(playlist, 200);
+            }
+            throw http.ClientException('connection closed', url);
+          }
+          if (url.path.startsWith('/media/')) {
+            return http.Response(
+              jsonEncode({
+                'url': 'https://cf-hls-media.sndcdn.com/playlist/x/playlist.m3u8',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(
+            jsonEncode(trackJson()),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(source.close);
+
+      final ref = const SourceRef(provider: 'soundcloud', id: '1234567');
+      final stream = (await source.resolveStreams(ref)).first;
+
+      await expectLater(
+        source.download(ref, stream).drain<void>(),
+        throwsA(isA<NetworkFailure>()),
+      );
+    });
+
     test('a transcoding the service will not serve says so', () async {
       final source = SoundcloudSource(
         httpClient: canned(media: const <String, Object?>{}),
