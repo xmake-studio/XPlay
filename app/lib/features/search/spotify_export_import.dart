@@ -278,7 +278,7 @@ class _Instructions extends StatelessWidget {
           'Spotify will send you a copy of your account data from '
           'Privacy Settings > Download your data. It arrives as a zip and '
           'contains every playlist you own — private ones included — and your '
-          'Liked Songs, which no link can reach.',
+          'Liked Songs.',
           style: theme.textTheme.bodyMedium,
         ),
         const SizedBox(height: XSpace.md),
@@ -422,7 +422,9 @@ class _Contents extends StatelessWidget {
             child: Text(
               'Every liked song is starred as it arrives, which is what puts '
               'it in your Liked Songs here. Unstar one and it leaves, exactly '
-              'as it would on Spotify.',
+              'as it would on Spotify. The export carries no dates, though, so '
+              'they arrive in the order the file lists them — use "Liked '
+              'Songs" afterwards to put them in the order you liked them.',
               style: theme.textTheme.bodySmall,
             ),
           ),

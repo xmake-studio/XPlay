@@ -52,6 +52,21 @@ class LibraryRepository {
     return found == null || found.deleted ? null : found;
   }
 
+  /// The library entry for a song by name, for when no ref can identify it.
+  ///
+  /// See [TrackDao.byName]: this is what recognises a Spotify export entry
+  /// whose id was lost when the song was re-sourced.
+  Track? trackByName({
+    required String title,
+    required String artist,
+    TrackVariant variant = TrackVariant.original,
+  }) =>
+      _tracks.byName(title: title, artist: artist, variant: variant);
+
+  /// Records [source] as another ref [trackId] answers to.
+  void claimSource(String trackId, SourceRef source) =>
+      _tracks.claimSource(trackId, source);
+
   /// Variants of [trackId] already in the library.
   List<Track> variantsOf(String trackId) => _tracks.variantsOf(trackId);
 
@@ -183,6 +198,13 @@ class LibraryRepository {
       }
     });
   }
+
+  /// Puts Liked Songs into [orderedTrackIds], newest-liked first.
+  ///
+  /// See [PlaylistDao.setLikedOrder]. Reorders only: a track that is not
+  /// starred is not starred by being listed here.
+  void setLikedOrder(Iterable<String> orderedTrackIds) =>
+      _playlists.setLikedOrder(orderedTrackIds);
 
   /// Liked Songs, the app's own playlist. Never null: it is created by the
   /// migration that introduced it, so every library has one.
@@ -459,6 +481,15 @@ class LibraryRepository {
       log.info(_tag, 'tidy removed $pruned orphan entries, $purged tombstones');
     }
   }
+
+  /// Deletes audio files nothing in the library points at any more.
+  ///
+  /// Separate from [tidy] because it touches the disk, and startup runs it
+  /// where it can be awaited. The one thing that produces such files is the
+  /// merge of two rows for the same song, which happens in a migration and so
+  /// can only leave a note in the database for this to act on.
+  Future<int> sweepOrphanedAudio() =>
+      _storage.pruneUnreferencedAudio(_tracks.allAudioPaths());
 }
 
 /// Numbers for the storage section of Settings.

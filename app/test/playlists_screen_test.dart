@@ -389,25 +389,24 @@ void main() {
       await tester.tap(find.byTooltip('Done selecting'));
       await tester.pump();
 
-      // The tick box stays — it is how a selection is started now — but it is
-      // no longer ticked, and the header is back.
-      expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+      // The tick boxes go away with the mode, and the header is back.
+      expect(find.byType(Checkbox), findsNothing);
       expect(find.byTooltip('Select tracks'), findsOneWidget);
     });
 
-    testWidgets('a tick box is offered before any selection has started',
+    testWidgets('no tick box is drawn before a selection has started',
         (tester) async {
       final env = testEnv;
       env.addTrack(title: 'One', downloaded: true);
 
       await pumpApp(tester, env);
 
-      // Nothing selected, no toolbar, and still a way in that does not require
-      // knowing about long presses.
+      // The rows stay clean; selection is reached by the header button or a
+      // long press.
       expect(find.byTooltip('Done selecting'), findsNothing);
-      expect(find.byType(Checkbox), findsOneWidget);
+      expect(find.byType(Checkbox), findsNothing);
 
-      await tester.tap(find.byType(Checkbox));
+      await tester.longPress(find.byType(TrackRow).first);
       await tester.pump();
 
       expect(find.text('1 track selected'), findsOneWidget);
@@ -422,6 +421,8 @@ void main() {
       expect(find.byType(TrackArtwork), findsWidgets);
       final before = find.byType(TrackArtwork).evaluate().length;
 
+      await tester.tap(find.byTooltip('Select tracks'));
+      await tester.pump();
       await tester.tap(find.byType(Checkbox));
       await tester.pump();
 

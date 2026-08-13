@@ -10,6 +10,7 @@ import '../../sources/source_models.dart';
 import '../../ui/navigation.dart';
 import 'local_file_import.dart';
 import 'spotify_export_import.dart';
+import 'spotify_liked_import.dart';
 
 /// State of the import screen.
 sealed class _ImportState {
@@ -213,17 +214,32 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     onPressed: _state is _Working ? null : _lookUp,
                     child: const Text('Look up'),
                   ),
-                  const SizedBox(width: XSpace.sm),
+                ],
+              ),
+              const SizedBox(height: XSpace.sm),
+              // The other ways in, on their own line and wrapping: they are a
+              // set that grows, and a window narrow enough to run out of room
+              // should reflow them rather than clip the last one.
+              Wrap(
+                spacing: XSpace.sm,
+                runSpacing: XSpace.sm,
+                children: [
                   OutlinedButton.icon(
                     onPressed: () => showLocalFileImport(context, ref),
                     icon: const Icon(Icons.folder_open, size: 17),
                     label: const Text('Add files'),
                   ),
-                  const SizedBox(width: XSpace.sm),
                   OutlinedButton.icon(
                     onPressed: () => showSpotifyExportImport(context, ref),
                     icon: const Icon(Icons.folder_zip_outlined, size: 17),
                     label: const Text('Spotify export'),
+                  ),
+                  // The export cannot say when anything was liked. This can,
+                  // which is the only way Liked Songs comes back in order.
+                  OutlinedButton.icon(
+                    onPressed: () => showSpotifyLikedImport(context, ref),
+                    icon: const Icon(Icons.favorite_outline, size: 17),
+                    label: const Text('Liked Songs'),
                   ),
                 ],
               ),

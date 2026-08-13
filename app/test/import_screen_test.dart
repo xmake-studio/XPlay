@@ -116,6 +116,16 @@ Tracklist:
 
       expect(find.text('Download size'), findsNothing);
       expect(find.text('Track 0'), findsNothing);
+
+      // Scrolled to rather than asserted at a fixed offset: which row a 900
+      // pixel drag lands on depends on how tall the header above it happens
+      // to be, and the claim here is that the list keeps going inside the one
+      // scroll view — not that it is exactly this far down.
+      await tester.scrollUntilVisible(
+        find.text('Track 15'),
+        200,
+        scrollable: scroller.first,
+      );
       expect(find.text('Track 15'), findsOneWidget);
     });
 

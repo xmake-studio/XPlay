@@ -56,6 +56,7 @@ class AppSettings {
     this.deviceName = 'XPlay',
     this.spotifyClientId,
     this.spotifyClientSecret,
+    this.spotifyRefreshToken,
   });
 
   /// Stable per-install identifier used by the sync server.
@@ -105,6 +106,23 @@ class AppSettings {
   final String? spotifyClientId;
   final String? spotifyClientSecret;
 
+  /// Long-lived token for the account the user connected, from the PKCE sign-in
+  /// that reads Liked Songs.
+  ///
+  /// Not a password and not the client secret: it grants exactly the one scope
+  /// that was consented to — reading the library — and the user can revoke it
+  /// from their Spotify account page at any time.
+  final String? spotifyRefreshToken;
+
+  /// Whether an account has been connected, which is what Liked Songs needs.
+  ///
+  /// Only the client id matters besides: PKCE deliberately does not use the
+  /// secret, so reading your own library needs less configuration than reading
+  /// a public playlist does.
+  bool get hasSpotifyAccount =>
+      (spotifyClientId?.isNotEmpty ?? false) &&
+      (spotifyRefreshToken?.isNotEmpty ?? false);
+
   bool get hasSpotifyCredentials =>
       (spotifyClientId?.isNotEmpty ?? false) &&
       (spotifyClientSecret?.isNotEmpty ?? false);
@@ -140,6 +158,7 @@ class AppSettings {
     String? deviceName,
     Object? spotifyClientId = _unset,
     Object? spotifyClientSecret = _unset,
+    Object? spotifyRefreshToken = _unset,
   }) =>
       AppSettings(
         deviceId: deviceId,
@@ -174,6 +193,9 @@ class AppSettings {
         spotifyClientSecret: spotifyClientSecret == _unset
             ? this.spotifyClientSecret
             : spotifyClientSecret as String?,
+        spotifyRefreshToken: spotifyRefreshToken == _unset
+            ? this.spotifyRefreshToken
+            : spotifyRefreshToken as String?,
       );
 
   Map<String, Object?> toJson() => {
@@ -200,6 +222,8 @@ class AppSettings {
         if (spotifyClientId != null) 'spotifyClientId': spotifyClientId,
         if (spotifyClientSecret != null)
           'spotifyClientSecret': spotifyClientSecret,
+        if (spotifyRefreshToken != null)
+          'spotifyRefreshToken': spotifyRefreshToken,
       };
 
   static AppSettings fromJson(Map<String, Object?> json) => AppSettings(
@@ -239,6 +263,7 @@ class AppSettings {
         allowInsecureSync: json['allowInsecureSync'] as bool? ?? false,
         spotifyClientId: json['spotifyClientId'] as String?,
         spotifyClientSecret: json['spotifyClientSecret'] as String?,
+        spotifyRefreshToken: json['spotifyRefreshToken'] as String?,
       );
 
   /// Defaults for a fresh install.

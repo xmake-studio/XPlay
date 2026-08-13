@@ -8,6 +8,7 @@ import 'data/settings/settings_controller.dart';
 import 'data/storage/library_relocator.dart';
 import 'downloads/download_manager.dart';
 import 'imports/import_service.dart';
+import 'imports/spotify_account_service.dart';
 import 'playback/player_controller.dart';
 import 'sources/source_registry.dart';
 import 'sync/sync_service.dart';
@@ -163,6 +164,17 @@ final downloadManagerProvider = ChangeNotifierProvider<DownloadManager>(
 
 final importServiceProvider = Provider<ImportService>(
   (ref) => ref.watch(servicesProvider).imports,
+);
+
+/// The connected Spotify account, which is the only route to Liked Songs in
+/// the order they were liked.
+///
+/// Built here rather than in [AppServices] because it holds nothing but a
+/// token: no sockets, no timers, nothing to dispose.
+final spotifyAccountProvider = Provider<SpotifyAccountService>(
+  (ref) => SpotifyAccountService(
+    settings: ref.watch(settingsControllerProvider),
+  ),
 );
 
 final sourceRegistryProvider = Provider<SourceRegistry>(

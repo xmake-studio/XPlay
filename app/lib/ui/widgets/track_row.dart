@@ -55,11 +55,11 @@ class TrackRow extends StatelessWidget {
   /// True while the list is in selection mode, which turns a tap into a
   /// selection rather than a play.
   ///
-  /// The tick box itself is drawn either way. Hiding it until selection mode
-  /// was on made the mode both invisible and hard to reach — the only ways in
-  /// were a long press and a toolbar button whose icon nobody could read — and
-  /// it took the artwork's place, so ticking a row meant losing sight of the
-  /// cover that told you which row it was.
+  /// The tick box is only drawn in selection mode: a permanent box on every row
+  /// is clutter, and the mode is still reachable by a long press or the
+  /// toolbar's button. When it does appear it sits beside the artwork rather
+  /// than in its place, so a ticked row still shows the cover that identifies
+  /// it.
   final bool selectable;
   final bool selected;
   final VoidCallback? onToggleSelected;
@@ -86,7 +86,7 @@ class TrackRow extends StatelessWidget {
             child: Row(
               children: [
                 ?leading,
-                if (onToggleSelected != null)
+                if (selectable && onToggleSelected != null)
                   SizedBox(
                     width: 32,
                     child: Checkbox(

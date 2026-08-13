@@ -42,7 +42,7 @@ void main() {
       expect(env.library.playlistTracks(Playlist.likedId), isEmpty);
     });
 
-    test('it keeps the order things were starred in', () {
+    test('the newest star is at the top, as on Spotify', () {
       final env = testEnv;
       final third = env.addTrack(title: 'Third');
       final first = env.addTrack(title: 'First');
@@ -52,11 +52,57 @@ void main() {
         env.library.setFavorite(track.id, favorite: true);
       }
 
+      // Starred one at a time, so each one goes above the last. Appending put
+      // the song the user had just starred at the bottom of a list nine
+      // hundred rows long, which is where they would never see it.
       expect(
         env.library
             .playlistTracks(Playlist.likedId)
             .map((track) => track.title),
-        ['First', 'Second', 'Third'],
+        ['Third', 'Second', 'First'],
+      );
+    });
+
+    test('a batch of stars arrives at the top in the order it was given', () {
+      final env = testEnv;
+      final old = env.addTrack(title: 'Already there');
+      env.library.setFavorite(old.id, favorite: true);
+
+      final batch = [
+        env.addTrack(title: 'One'),
+        env.addTrack(title: 'Two'),
+        env.addTrack(title: 'Three'),
+      ];
+      env.library.setFavorites(
+        batch.map((track) => track.id),
+        favorite: true,
+      );
+
+      // The batch is one action — an import, or a multi-select — so it keeps
+      // its own order rather than being reversed a track at a time.
+      expect(
+        env.library
+            .playlistTracks(Playlist.likedId)
+            .map((track) => track.title),
+        ['One', 'Two', 'Three', 'Already there'],
+      );
+    });
+
+    test('re-starring what is already there does not move it', () {
+      final env = testEnv;
+      final first = env.addTrack(title: 'First');
+      final second = env.addTrack(title: 'Second');
+      env.library.setFavorites([first.id, second.id], favorite: true);
+
+      // What a second import of the same export does: every track starred
+      // again, none of them new.
+      env.library.setFavorites([first.id, second.id], favorite: true);
+
+      expect(
+        env.library
+            .playlistTracks(Playlist.likedId)
+            .map((track) => track.title),
+        ['First', 'Second'],
       );
     });
 

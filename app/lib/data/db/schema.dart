@@ -302,5 +302,174 @@ abstract final class Schema {
 
       'DROP TABLE imported_liked',
     ],
+
+    // ---- v5: every source a track has ever had, and one row per song --------
+    //
+    // A track imported from a Spotify export is stored with its `spotify:<id>`
+    // ref and no audio. The download queue then finds the song on YouTube or
+    // SoundCloud and writes *that* ref over the top of it, because that is the
+    // source the file came from. The Spotify id is then gone, and with it the
+    // only thing that recognised the song the next time the same export was
+    // imported: every liked song came back as a second track row, was starred
+    // again, and was downloaded again.
+    //
+    // `track_sources` is the fix. It records every ref a track has ever been
+    // known by, so being re-sourced adds a name rather than replacing one, and
+    // a lookup by the original Spotify id still lands on the track that was
+    // imported under it.
+    [
+      '''
+      CREATE TABLE track_sources (
+        provider TEXT NOT NULL,
+        id       TEXT NOT NULL,
+        track_id TEXT NOT NULL REFERENCES tracks (id) ON DELETE CASCADE,
+        PRIMARY KEY (provider, id)
+      )
+      ''',
+      'CREATE INDEX idx_track_sources_track ON track_sources (track_id)',
+
+      // Backfill from the refs the rows hold today. Live rows claim first and
+      // the oldest of them wins, so a ref two rows both claim — which is
+      // exactly what a duplicated import leaves behind — belongs to the one
+      // that had it first. `local` is left out on purpose: every local file
+      // shares the one ref, so it identifies nothing.
+      '''
+      INSERT OR IGNORE INTO track_sources (provider, id, track_id)
+      SELECT source_provider, source_id, id
+      FROM tracks
+      WHERE source_provider IS NOT NULL
+        AND source_id IS NOT NULL
+        AND source_provider != 'local'
+        AND deleted = 0
+      ORDER BY added_at, id
+      ''',
+      '''
+      INSERT OR IGNORE INTO track_sources (provider, id, track_id)
+      SELECT source_provider, source_id, id
+      FROM tracks
+      WHERE source_provider IS NOT NULL
+        AND source_id IS NOT NULL
+        AND source_provider != 'local'
+      ''',
+
+      // ---- and the clean-up ------------------------------------------------
+      //
+      // The libraries that already imported an export twice have two rows for
+      // every song, both starred, both queued. Their Spotify ids cannot tell
+      // them apart any more — that is the bug — so the name is all there is to
+      // match on, which is the same key the export reader itself de-duplicates
+      // with. Variants are excluded: a slowed edit is a different song, and it
+      // is a different title anyway, but `variant` is part of the key so that
+      // no rule change upstream can quietly start merging them.
+      //
+      // The row that keeps the file wins, then the older of them; the loser
+      // hands over its stars, its plays, its cover and its aliases and becomes
+      // a tombstone, so the merge reaches the other devices instead of being
+      // undone by the next pull.
+      '''
+      CREATE TEMP TABLE dup_merge AS
+      WITH ranked AS (
+        SELECT
+          id,
+          lower(trim(artist)) || char(31) || lower(trim(title)) || char(31)
+            || variant AS name_key,
+          ROW_NUMBER() OVER (
+            PARTITION BY
+              lower(trim(artist)) || char(31) || lower(trim(title)) || char(31)
+                || variant
+            ORDER BY (audio_path IS NULL), added_at, id
+          ) AS rank
+        FROM tracks
+        WHERE deleted = 0 AND parent_track_id IS NULL
+      )
+      SELECT loser.id AS loser, keeper.id AS winner
+      FROM ranked AS loser
+      JOIN ranked AS keeper
+        ON keeper.name_key = loser.name_key AND keeper.rank = 1
+      WHERE loser.rank > 1
+      ''',
+
+      // What the loser knew that the winner may not.
+      '''
+      UPDATE tracks SET
+        favorite = CASE
+          WHEN EXISTS (
+            SELECT 1 FROM dup_merge AS m JOIN tracks AS l ON l.id = m.loser
+            WHERE m.winner = tracks.id AND l.favorite = 1
+          ) THEN 1 ELSE favorite END,
+        artwork_path = COALESCE(artwork_path, (
+          SELECT l.artwork_path FROM dup_merge AS m JOIN tracks AS l
+            ON l.id = m.loser
+          WHERE m.winner = tracks.id AND l.artwork_path IS NOT NULL LIMIT 1
+        )),
+        artwork_url = COALESCE(artwork_url, (
+          SELECT l.artwork_url FROM dup_merge AS m JOIN tracks AS l
+            ON l.id = m.loser
+          WHERE m.winner = tracks.id AND l.artwork_url IS NOT NULL LIMIT 1
+        )),
+        play_count = play_count + COALESCE((
+          SELECT SUM(l.play_count) FROM dup_merge AS m JOIN tracks AS l
+            ON l.id = m.loser
+          WHERE m.winner = tracks.id
+        ), 0),
+        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+        dirty = 1
+      WHERE id IN (SELECT winner FROM dup_merge)
+      ''',
+
+      // The aliases move across, which is how the winner gets back the Spotify
+      // id it lost when it was re-sourced: the loser is holding it.
+      '''
+      UPDATE OR IGNORE track_sources
+      SET track_id = (
+        SELECT winner FROM dup_merge WHERE loser = track_sources.track_id
+      )
+      WHERE track_id IN (SELECT loser FROM dup_merge)
+      ''',
+      // Whatever the winner already claimed for itself the update above left
+      // where it was, and a stale alias pointing at a row that is about to
+      // become a tombstone would resolve to the wrong track.
+      'DELETE FROM track_sources WHERE track_id IN (SELECT loser FROM dup_merge)',
+
+      // Membership follows, and then the doubled rows a playlist that held
+      // both copies now has. The earliest position is the one kept: it is
+      // where the song was before the second import arrived.
+      '''
+      UPDATE OR IGNORE playlist_tracks
+      SET track_id = (
+        SELECT winner FROM dup_merge WHERE loser = playlist_tracks.track_id
+      )
+      WHERE track_id IN (SELECT loser FROM dup_merge)
+      ''',
+      '''
+      DELETE FROM playlist_tracks
+      WHERE track_id IN (SELECT winner FROM dup_merge)
+        AND position > (
+          SELECT MIN(other.position) FROM playlist_tracks AS other
+          WHERE other.playlist_id = playlist_tracks.playlist_id
+            AND other.track_id = playlist_tracks.track_id
+        )
+      ''',
+
+      // The second copy's download is not wanted: the queue is holding a job
+      // to fetch a song the library already has.
+      'DELETE FROM downloads WHERE track_id IN (SELECT loser FROM dup_merge)',
+
+      // The row goes. `audio_path` is cleared with it so that a file only the
+      // loser referenced is left unreferenced, and the startup sweep can
+      // reclaim it — a file the winner shares stays referenced and stays put.
+      '''
+      UPDATE tracks
+      SET deleted = 1,
+          dirty = 1,
+          favorite = 0,
+          audio_path = NULL,
+          audio_size = NULL,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE id IN (SELECT loser FROM dup_merge)
+      ''',
+
+      'DROP TABLE dup_merge',
+    ],
   ];
 }

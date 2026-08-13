@@ -440,6 +440,18 @@ final class ImportFailure extends XPlayFailure {
             'inside it.',
       );
 
+  /// A file offered as a captured Liked Songs list that is not one.
+  ///
+  /// Separate from [notAnExport] because the fix is different: this is not the
+  /// zip Spotify emails, it is the file the capture snippet writes.
+  factory ImportFailure.notALikedSongsList({required String what}) =>
+      ImportFailure._(
+        code: 'import.not_a_liked_list',
+        message: 'No liked songs were found in "${_truncate(what, 60)}".',
+        hint: 'Pick the spotify-liked-songs.json written by the capture '
+            'snippet, run on your Liked Songs page in the browser.',
+      );
+
   /// A zip that could not be opened at all, as opposed to one with nothing of
   /// interest inside it.
   factory ImportFailure.unreadableArchive({required String what}) =>

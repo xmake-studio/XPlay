@@ -151,7 +151,17 @@ class PlaylistDao {
 
   // ------------------------------------------------------------ liked songs
 
-  /// Appends [trackIds] to Liked Songs, skipping any it already holds.
+  /// Puts [trackIds] at the top of Liked Songs, skipping any it already holds.
+  ///
+  /// The top, not the bottom: the newest star is the one the user has just
+  /// made and the one they are looking for, and appending it put it nine
+  /// hundred rows down a list nobody scrolls to the end of. Spotify does the
+  /// same, which is where most of these libraries came from.
+  ///
+  /// Positions therefore run *downwards* from whatever the first row holds,
+  /// into negative numbers, and the read is still a plain `ORDER BY position`.
+  /// A batch keeps its own order — star three tracks and they arrive at the
+  /// top in the order they were given, not reversed.
   ///
   /// Incremental rather than a rewrite through [upsert]: a star is one row, and
   /// re-writing nine hundred membership rows every time somebody taps one is
@@ -161,15 +171,14 @@ class PlaylistDao {
     if (ids.isEmpty) return;
 
     _db.transaction(() {
-      var position = _raw
-              .select(
-                'SELECT COALESCE(MAX(position), -1) AS top '
-                'FROM playlist_tracks WHERE playlist_id = ?',
-                [Playlist.likedId],
-              )
-              .first
-              .integer('top') +
-          1;
+      final top = _raw
+          .select(
+            'SELECT COALESCE(MIN(position), 0) AS top '
+            'FROM playlist_tracks WHERE playlist_id = ?',
+            [Playlist.likedId],
+          )
+          .first
+          .integer('top');
 
       final held = {
         for (final row in _raw.select(
@@ -179,13 +188,20 @@ class PlaylistDao {
           row.string('track_id'),
       };
 
+      // Only the ones actually going in are numbered, so a batch that is
+      // mostly already starred does not leave a gap the size of itself.
+      final incoming = [
+        for (final id in ids)
+          if (held.add(id)) id,
+      ];
+
       final statement = _raw.prepare(
         'INSERT INTO playlist_tracks (playlist_id, position, track_id) '
         'VALUES (?, ?, ?)',
       );
       try {
-        for (final id in ids) {
-          if (!held.add(id)) continue;
+        var position = top - incoming.length;
+        for (final id in incoming) {
           statement.execute([Playlist.likedId, position++, id]);
         }
       } finally {
@@ -194,6 +210,63 @@ class PlaylistDao {
       _touchLiked();
     });
   }
+
+  /// Rewrites the order of Liked Songs, [orderedIds] first.
+  ///
+  /// For the one thing that knows the real order: Spotify's own library
+  /// endpoint, which reports each save with the moment it happened. Nothing
+  /// else does — the account-data export has no dates in it and its order is
+  /// not the library's — so this is the only way the list a user spent years
+  /// building comes back in the shape they built it.
+  ///
+  /// Starred tracks that [orderedIds] does not mention keep their relative
+  /// order and stay above it. They are the ones starred here rather than on
+  /// Spotify, which by definition happened after the account was last read,
+  /// and [addToLiked] has already put them at the top.
+  ///
+  /// Membership itself is not touched: this reorders what is in the playlist
+  /// and never adds or removes, so an id that is not starred is skipped
+  /// rather than quietly starred by a reordering.
+  void setLikedOrder(Iterable<String> orderedIds) => _db.transaction(() {
+        final held = _trackIdsFor(Playlist.likedId);
+        if (held.isEmpty) return;
+
+        final wanted = <String>[
+          for (final id in orderedIds.toSet())
+            if (held.contains(id)) id,
+        ];
+        final known = wanted.toSet();
+        final rest = [
+          for (final id in held)
+            if (!known.contains(id)) id,
+        ];
+
+        // Written as a delete and a rewrite rather than as an update per row:
+        // `position` is half the primary key, so moving one row onto a number
+        // another row still holds fails, and every safe update order is an
+        // accident waiting to happen. The whole list is only rewritten when
+        // the real order arrives, which is rare and worth one clean pass.
+        _raw.execute(
+          'DELETE FROM playlist_tracks WHERE playlist_id = ?',
+          [Playlist.likedId],
+        );
+        final statement = _raw.prepare(
+          'INSERT INTO playlist_tracks (playlist_id, position, track_id) '
+          'VALUES (?, ?, ?)',
+        );
+        try {
+          // The unlisted block runs negative so the listed one can start at
+          // zero, which keeps the numbers readable and matches what a fresh
+          // import writes.
+          var position = -rest.length;
+          for (final id in [...rest, ...wanted]) {
+            statement.execute([Playlist.likedId, position++, id]);
+          }
+        } finally {
+          statement.close();
+        }
+        _touchLiked();
+      });
 
   void removeFromLiked(Iterable<String> trackIds) {
     final ids = trackIds.toList();
@@ -232,25 +305,29 @@ class PlaylistDao {
         );
         final removed = _raw.updatedRows;
 
-        // The highest position is read first and passed in, rather than being a
+        // The first position is read first and passed in, rather than being a
         // subquery over the very table the statement is writing to: whether
         // that subquery is evaluated once or once per row is not something to
         // rely on, and getting it wrong means two rows claiming one position.
         final top = _raw
             .select(
-              'SELECT COALESCE(MAX(position), -1) AS top '
+              'SELECT COALESCE(MIN(position), 0) AS top '
               'FROM playlist_tracks WHERE playlist_id = ?',
               [Playlist.likedId],
             )
             .first
             .integer('top');
 
+        // Above what is already there, newest first, for the same reason
+        // [addToLiked] puts a new star at the top. Numbering runs downwards:
+        // the oldest of the recovered stars sits just above the existing rows
+        // and the newest ends up first in the list.
         _raw.execute(
           '''
           INSERT INTO playlist_tracks (playlist_id, position, track_id)
           SELECT
             ?,
-            ? + ROW_NUMBER() OVER (ORDER BY t.added_at, t.id),
+            ? - ROW_NUMBER() OVER (ORDER BY t.added_at, t.id),
             t.id
           FROM tracks AS t
           WHERE t.deleted = 0

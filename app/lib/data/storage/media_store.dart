@@ -205,6 +205,45 @@ class MediaStore {
     return removed;
   }
 
+  /// Deletes audio files that no row in the library points at any more.
+  ///
+  /// [referenced] is every `audio_path` the database holds, tombstones
+  /// included, so a file is only removed once nothing at all claims it.
+  ///
+  /// This exists because rows can lose their file without being in a position
+  /// to delete it: merging two rows for the same song keeps one file and
+  /// leaves the other's behind, and a merge done inside a migration has no
+  /// filesystem to reach for. Cheap — one directory walk — and it finds
+  /// nothing on a library that has not had that happen.
+  Future<int> pruneUnreferencedAudio(Set<String> referenced) async {
+    final dir = Directory(p.join(root.path, _audioDir));
+    if (!dir.existsSync()) return 0;
+
+    // Paths are stored relative to the root and with whatever separator the
+    // platform that wrote them used, so both are normalised before comparing.
+    String key(String path) => p.normalize(path).replaceAll(r'\', '/');
+    final keep = {for (final path in referenced) key(path)};
+
+    var removed = 0;
+    var bytes = 0;
+    await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final relative = key(p.relative(entity.path, from: root.path));
+      if (keep.contains(relative)) continue;
+      try {
+        bytes += await entity.length();
+        await entity.delete();
+        removed++;
+      } on FileSystemException catch (error) {
+        log.warn(_tag, 'could not remove orphaned $relative', error);
+      }
+    }
+    if (removed > 0) {
+      log.info(_tag, 'reclaimed $removed orphaned file(s), $bytes bytes');
+    }
+    return removed;
+  }
+
   /// Total bytes used under the media root.
   Future<int> usedBytes() async {
     var total = 0;

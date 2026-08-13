@@ -5,6 +5,7 @@ import 'package:xplay_core/xplay_core.dart';
 import '../../core/formatting.dart';
 import '../../core/theme.dart';
 import '../../providers.dart';
+import '../../sources/spotify_account.dart';
 import '../../sync/sync_service.dart';
 
 /// Sign-in and sync controls for the self-hosted server.
@@ -234,7 +235,9 @@ class _SpotifySectionState extends ConsumerState<SpotifySection> {
 
   @override
   Widget build(BuildContext context) {
-    final configured = ref.watch(settingsProvider).hasSpotifyCredentials;
+    final settings = ref.watch(settingsProvider);
+    final configured = settings.hasSpotifyCredentials;
+    final connected = settings.hasSpotifyAccount;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -242,8 +245,21 @@ class _SpotifySectionState extends ConsumerState<SpotifySection> {
         Text(
           'To import Spotify playlists, create a free app at '
           'developer.spotify.com and paste its Client ID and Secret here. '
-          'XPlay only reads public playlist contents — it never signs in to '
-          'your Spotify account.',
+          'Reading a public playlist needs both, and never signs in to your '
+          'account.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: XSpace.sm),
+        Text(
+          'Liked Songs is different: it is not public, so it needs your '
+          'permission rather than a secret. Add '
+          '${SpotifyAccount.redirectUri} to the same app as a Redirect URI, '
+          'then use "Liked Songs" on the Import screen to connect. That is '
+          'the only way to get them in the order you liked them — the data '
+          'export carries no dates at all.'
+          '${connected ? ' This account is connected; the import screen can '
+              'disconnect it, and you can revoke it on your Spotify account '
+              'page.' : ''}',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: XSpace.md),

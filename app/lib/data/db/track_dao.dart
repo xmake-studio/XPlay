@@ -132,7 +132,34 @@ class TrackDao {
       ],
     );
 
+    _rememberSource(track);
     _replaceTags(track);
+  }
+
+  /// Records the ref [track] currently carries as one of the names it answers
+  /// to, without forgetting the ones it had before.
+  ///
+  /// A Spotify entry is imported under `spotify:<id>` and re-sourced to the
+  /// YouTube or SoundCloud recording the audio actually came from. Only the
+  /// latest ref fits in the row, so before this the earlier one was simply
+  /// lost, and the next import of the same export could not tell that it had
+  /// already imported the song: it made a second row, starred it and
+  /// downloaded it all over again.
+  ///
+  /// `OR IGNORE` is what makes the first claimant the owner. If two rows
+  /// somehow end up on one ref, the alias keeps pointing at the one that had
+  /// it, rather than following whichever was written last.
+  ///
+  /// `local` is not recorded: every local file shares the one ref, so it
+  /// identifies a track no better than "is a file" does.
+  void _rememberSource(Track track) {
+    final source = track.source;
+    if (source == null || source.isLocal) return;
+    _raw.execute(
+      'INSERT OR IGNORE INTO track_sources (provider, id, track_id) '
+      'VALUES (?, ?, ?)',
+      [source.provider, source.id, track.id],
+    );
   }
 
   void _replaceTags(Track track) {
@@ -249,12 +276,95 @@ class TrackDao {
   }
 
   /// Looks up a track by its source, used to avoid importing duplicates.
+  ///
+  /// The ref on the row is tried first, then every ref the track has ever been
+  /// known by — see [_rememberSource]. That second lookup is what makes
+  /// re-importing a Spotify export a no-op instead of a second copy of the
+  /// library: by then the rows have been re-sourced to YouTube and SoundCloud
+  /// and none of them carries the Spotify id the export is asking about.
+  ///
+  /// Live rows win over tombstones, and the oldest live row wins over a newer
+  /// one, so a library that already holds duplicates resolves to the original
+  /// rather than to whichever copy the query happened to return first. The
+  /// tombstone is still returned when it is all there is: callers decide
+  /// whether a deleted track counts as present, and
+  /// [LibraryRepository.trackBySource] says it does not.
+  ///
+  /// A local ref identifies nothing — every file on disk shares the one — so
+  /// it is answered with null rather than with an arbitrary local track.
   Track? bySource(SourceRef source) {
+    if (source.isLocal) return null;
     final rows = _raw.select(
-      'SELECT * FROM tracks WHERE source_provider = ? AND source_id = ?',
+      '''
+      SELECT t.* FROM tracks AS t
+      WHERE (t.source_provider = ?1 AND t.source_id = ?2)
+         OR EXISTS (
+           SELECT 1 FROM track_sources AS s
+           WHERE s.track_id = t.id AND s.provider = ?1 AND s.id = ?2
+         )
+      ORDER BY
+        t.deleted,
+        -- The alias is the authority on who owns a ref. Two rows can carry the
+        -- same one — that is what a duplicated import leaves behind — and the
+        -- one that claimed it is the one that had it first.
+        (SELECT 1 FROM track_sources AS s
+         WHERE s.track_id = t.id AND s.provider = ?1 AND s.id = ?2) IS NULL,
+        t.added_at,
+        t.id
+      LIMIT 1
+      ''',
       [source.provider, source.id],
     );
     return rows.isEmpty ? null : _hydrate(rows).single;
+  }
+
+  /// The track called [title] by [artist], if the library already has it.
+  ///
+  /// The last resort when a ref cannot answer: a Spotify export entry whose id
+  /// was overwritten when the song was re-sourced, on a row imported before
+  /// aliases were kept, has nothing else left to match on. It is the same key
+  /// the export reader de-duplicates one file with, and [variant] is part of
+  /// it so a slowed edit is never mistaken for the song it was made from.
+  ///
+  /// Tombstones are excluded: a track the user deleted should come back on the
+  /// next import rather than silently resolve to a row that is not there.
+  Track? byName({
+    required String title,
+    required String artist,
+    TrackVariant variant = TrackVariant.original,
+  }) {
+    // `COLLATE NOCASE` rather than `lower()` on both sides: SQLite's `lower`
+    // only knows ASCII, so CÉLINE and Смешарики would come back from the
+    // database still capitalised and never match a Dart `toLowerCase`. The
+    // collation compares the values as they are, which is exact for those and
+    // case-insensitive for the rest.
+    //
+    // The columns are compared as they are stored rather than through `trim`,
+    // so `idx_tracks_artist` — which is itself `COLLATE NOCASE` — can be used.
+    // A preview of a thousand-track export asks this question once per track,
+    // and wrapping the column in a function would turn each of those into a
+    // scan of the whole library.
+    final rows = _raw.select(
+      'SELECT * FROM tracks WHERE deleted = 0 AND variant = ? '
+      'AND artist = ? COLLATE NOCASE AND title = ? COLLATE NOCASE '
+      'ORDER BY added_at, id LIMIT 1',
+      [variant.name, artist.trim(), title.trim()],
+    );
+    return rows.isEmpty ? null : _hydrate(rows).single;
+  }
+
+  /// Records [source] as another name [trackId] answers to.
+  ///
+  /// Used when a track is recognised by something other than its ref, so the
+  /// next lookup takes the fast path and the recognition is not re-derived
+  /// from a guess every time.
+  void claimSource(String trackId, SourceRef source) {
+    if (source.isLocal) return;
+    _raw.execute(
+      'INSERT OR IGNORE INTO track_sources (provider, id, track_id) '
+      'VALUES (?, ?, ?)',
+      [source.provider, source.id, trackId],
+    );
   }
 
   /// Runs [query] against the database.
@@ -339,6 +449,17 @@ class TrackDao {
     );
     return rows.first.integer('n');
   }
+
+  /// Every audio file the library still points at, tombstones included.
+  ///
+  /// Tombstones count: a deleted row keeps its path until it is purged, and a
+  /// file is only safe to reclaim once nothing at all refers to it.
+  Set<String> allAudioPaths() => {
+        for (final row in _raw.select(
+          'SELECT DISTINCT audio_path FROM tracks WHERE audio_path IS NOT NULL',
+        ))
+          row.string('audio_path'),
+      };
 
   /// Total bytes of downloaded audio, for the storage readout in Settings.
   ///

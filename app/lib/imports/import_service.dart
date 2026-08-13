@@ -13,6 +13,7 @@ import '../playback/audio_probe.dart';
 import '../sources/chapter_parser.dart';
 import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
+import '../sources/spotify_account.dart';
 import '../sources/title_parser.dart';
 import '../sources/track_matcher.dart';
 import 'spotify_export.dart';
@@ -438,8 +439,34 @@ class ImportService {
     );
   }
 
-  int _countExisting(List<SourceTrack> tracks) =>
-      tracks.where((track) => _library.trackBySource(track.ref) != null).length;
+  /// The library's copy of [source], found by name because its ref cannot say.
+  ///
+  /// Only for entries that carry no audio of their own — a Spotify export row,
+  /// or a track list read out of a description. Those are matched to a real
+  /// recording at download time, and the row keeps the ref of whatever it was
+  /// matched to, so on a library written before source aliases existed the id
+  /// the entry was imported under is simply gone. Without this the next import
+  /// of the same export cannot tell that it has the song, and adds it again.
+  ///
+  /// Deliberately not done for a ref that *is* a recording: two YouTube videos
+  /// with the same artist and title are two different uploads of it, and the
+  /// user asked for the one they linked.
+  Track? _existingByName(SourceTrack source) {
+    final isListOnly = source.ref.needsMatching ||
+        _sources.audioSourceFor(source.ref.provider) == null;
+    if (!isListOnly) return null;
+    return _library.trackByName(
+      title: source.title,
+      artist: source.artist,
+      variant: source.variant,
+    );
+  }
+
+  int _countExisting(List<SourceTrack> tracks) => tracks
+      .where((track) =>
+          _library.trackBySource(track.ref) != null ||
+          _existingByName(track) != null)
+      .length;
 
   static String _requireVideoId(String url) {
     final match = RegExp(
@@ -491,10 +518,16 @@ class ImportService {
 
     for (final source in incoming) {
       final key = '${source.ref.provider}:${source.ref.id}';
-      final existing = _library.trackBySource(source.ref) ?? createdByRef[key];
+      final existing = _library.trackBySource(source.ref) ??
+          createdByRef[key] ??
+          _existingByName(source);
       if (existing != null) {
         skipped++;
         tracks.add(existing);
+        // The ref this entry arrived under now belongs to the track it was
+        // recognised as, so the next import takes the fast path — and so a
+        // track whose original id was lost gets it back.
+        _library.claimSource(existing.id, source.ref);
         continue;
       }
       final track = source.toTrack(id: Ids.uuid());
@@ -585,9 +618,13 @@ class ImportService {
   /// Reads the zip, or the unpacked folder, that Spotify sends when a user
   /// asks for their account data.
   ///
-  /// This is the route for an account whose playlists are private, and for
-  /// Liked Songs, which no public API hands out: the export has the lot, and
-  /// needs no credentials and no login.
+  /// This is the route for an account whose playlists are private: the export
+  /// has the lot, and needs no credentials and no login.
+  ///
+  /// It is not the best route for Liked Songs. The export lists them, but with
+  /// no date on any of them and in an order unrelated to the library's, so the
+  /// list can only arrive in an order nobody chose. [importLikedFromAccount]
+  /// reads the same songs from the account itself, where the dates are.
   Future<SpotifyExport> readSpotifyExport(String path) =>
       SpotifyExportReader.read(path);
 
@@ -601,6 +638,11 @@ class ImportService {
   /// the Spotify like carried over intact. Importing it as an ordinary playlist
   /// — which is what this used to do — produced a second, frozen copy that no
   /// star could add to and no unstar could take from.
+  ///
+  /// The order they arrive in is the file's, which is not the order they were
+  /// liked in and is not recoverable from the export at all. Connecting the
+  /// account and running [importLikedFromAccount] afterwards puts them right;
+  /// it adds nothing, because these are the same songs.
   ///
   /// Nothing is downloaded during the read: an export is a track list, so the
   /// entries are matched to a real audio source by the download queue, one at
@@ -672,6 +714,58 @@ class ImportService {
 
     final result = SpotifyImportResult(parts: parts);
     log.info(_tag, 'spotify export: ${result.summary}');
+    return result;
+  }
+
+  // ------------------------------------------------------ spotify account
+
+  /// Imports Liked Songs from the signed-in Spotify account, in order.
+  ///
+  /// This is the only route that knows *when* each song was liked. The
+  /// account-data export carries no dates at all and lists the tracks in an
+  /// order with no relation to the library's — measured against the songs
+  /// whose dates are known from playlists, the correlation is zero — so a
+  /// library imported from the export can only be in an order nobody chose.
+  /// Spotify's own endpoint reports each save with its timestamp, newest
+  /// first, and that is what this writes.
+  ///
+  /// Everything else is the ordinary import: songs already in the library are
+  /// recognised and starred where they are, new ones are added, and the audio
+  /// is found per track at download time. So running this over a library that
+  /// was imported from the export adds nothing — it only puts it in order.
+  Future<ImportResult> importLikedFromAccount(
+    List<SpotifySavedTrack> saved, {
+    required AudioQuality quality,
+    bool startDownloads = true,
+  }) async {
+    if (saved.isEmpty) {
+      return const ImportResult(added: 0, skipped: 0, queued: 0);
+    }
+
+    // Newest first is how Spotify returns them and how Liked Songs reads, so
+    // the order is used exactly as it arrives.
+    final result = await commit(
+      ImportPreview(
+        title: Playlist.likedName,
+        kind: LinkKind.spotifyPlaylist,
+        origin: PlaylistOrigin.spotify,
+        tracks: [for (final entry in saved) entry.track],
+        alreadyInLibrary: _countExisting([
+          for (final entry in saved) entry.track,
+        ]),
+      ),
+      quality: quality,
+      createPlaylist: false,
+      star: true,
+      startDownloads: startDownloads,
+    );
+
+    _library.setLikedOrder([
+      for (final entry in saved)
+        if (_library.trackBySource(entry.track.ref) case final track?) track.id,
+    ]);
+
+    log.info(_tag, 'liked songs from the account: ${result.summary}, ordered');
     return result;
   }
 

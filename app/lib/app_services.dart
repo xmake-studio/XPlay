@@ -209,6 +209,9 @@ class AppServices {
         log.info(_tag, 're-queued $recovered interrupted download(s)');
       }
       await storage.cleanPartials();
+      // After tidy, so a row purged a moment ago has already given up its
+      // file, and before the queue starts, so nothing is mid-write.
+      await library.sweepOrphanedAudio();
 
       // Start the queue. Recovering the rows only put them back in a state the
       // runner is *allowed* to pick up — nothing asked it to, and the runner
