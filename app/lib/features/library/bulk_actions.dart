@@ -128,6 +128,40 @@ abstract final class BulkActions {
     invalidateLibraryFrom(ref);
   }
 
+  /// Finds covers for the tracks that have none, and leaves the rest alone.
+  ///
+  /// The narrow version of [findArtworkAndLyrics], which is what a playlist
+  /// actually needs: a hundred tracks where four are missing a cover should
+  /// cost four lookups, not a hundred lookups plus a lyrics search apiece.
+  static Future<void> findMissingArtwork(
+    BuildContext context,
+    WidgetRef ref,
+    List<Track> tracks,
+  ) async {
+    final missing = tracks.where((track) => track.artworkPath == null).toList();
+    if (missing.isEmpty) {
+      _say(context, 'Every track here already has a cover');
+      return;
+    }
+
+    _say(
+      context,
+      'Looking for artwork for ${Fmt.count(missing.length, 'track')}',
+    );
+    final found = await ref.read(downloadManagerProvider).findMissingArtwork(
+          missing,
+        );
+    if (!context.mounted) return;
+    invalidateLibraryFrom(ref);
+    _say(
+      context,
+      found == 0
+          ? 'No artwork found for ${Fmt.count(missing.length, 'track')}'
+          : 'Found artwork for ${Fmt.count(found, 'track')}'
+              '${found < missing.length ? ' of ${missing.length}' : ''}',
+    );
+  }
+
   /// Throws away the stored cover and lyrics and searches again.
   ///
   /// The difference from [findArtworkAndLyrics] is the whole point: this is

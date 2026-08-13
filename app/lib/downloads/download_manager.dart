@@ -12,6 +12,7 @@ import '../data/db/download_dao.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/settings/settings_controller.dart';
 import '../domain/download_job.dart';
+import '../sources/http_json.dart';
 import '../sources/source_health.dart';
 import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
@@ -1022,13 +1023,28 @@ class DownloadManager extends ChangeNotifier {
   /// on. Someone who reaches for "find artwork and lyrics" has asked for this
   /// one track by hand, and refusing on the grounds that the *automatic*
   /// lookups are off answers a question they did not ask.
-  Future<void> enrich(Track track, {bool force = false}) async {
+  ///
+  /// [artworkOnly] skips the lyrics half. "Find missing artwork" over a
+  /// playlist is a request about covers, and running a lyrics search for every
+  /// track that has never had one turns a targeted pass into the whole-library
+  /// one it exists to avoid.
+  Future<void> enrich(
+    Track track, {
+    bool force = false,
+    bool artworkOnly = false,
+  }) async {
     final settings = _settings.value;
     var current = track;
     var changed = false;
 
     if ((settings.autoFetchArtwork || force) &&
         (current.artworkPath == null || current.genres.isEmpty)) {
+      // Kept before the lookup overwrites it. The catalogue's cover is the
+      // better picture and rightly wins the field, but if its *image* cannot be
+      // fetched, the thumbnail the download already came with is a real cover
+      // and the only one left — and it used to be thrown away unused.
+      final sourceArtworkUrl = current.artworkUrl;
+
       try {
         final metadata = await _sources.metadata.lookup(
           title: current.title,
@@ -1055,9 +1071,11 @@ class DownloadManager extends ChangeNotifier {
       // anything self-released, any mix, every track cut out of a compilation
       // — kept a perfectly good thumbnail URL and never showed a cover at all.
       // Whatever URL we ended up with is worth saving.
-      final artworkUrl = current.artworkUrl;
-      if (artworkUrl != null && current.artworkPath == null) {
-        final path = await _saveArtwork(current, artworkUrl);
+      if (current.artworkPath == null) {
+        final path = await _saveFirstArtwork(
+          current,
+          [current.artworkUrl, sourceArtworkUrl],
+        );
         if (path != null) {
           current = current.copyWith(artworkPath: path);
           changed = true;
@@ -1065,6 +1083,14 @@ class DownloadManager extends ChangeNotifier {
       }
 
       if (changed) _saveEnrichment(current);
+    }
+
+    if (artworkOnly) {
+      if (changed) {
+        _enrichments++;
+        notifyListeners();
+      }
+      return;
     }
 
     if ((settings.autoFetchLyrics || force) &&
@@ -1141,6 +1167,70 @@ class DownloadManager extends ChangeNotifier {
     return touched;
   }
 
+  /// Fills in cover art for the tracks in [tracks] that have none.
+  ///
+  /// The narrow pass, and the one worth reaching for over a whole playlist:
+  /// tracks that already have a cover are not touched, no lyrics are searched,
+  /// and — the part that makes it quick — a track whose cover URL is already
+  /// known only has its *image* fetched again. That is by far the most common
+  /// way a cover goes missing: the catalogue answered, the URL was stored, and
+  /// the image download failed on its own. Re-asking Deezer for something it
+  /// has already told us is two requests spent to learn nothing.
+  ///
+  /// [onProgress] is called with how many have been tried out of how many, so a
+  /// long pass can say something other than nothing.
+  ///
+  /// Returns the number that gained a cover.
+  Future<int> findMissingArtwork(
+    Iterable<Track> tracks, {
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final pending = [
+      for (final track in tracks)
+        if ((_library.track(track.id) ?? track).artworkPath == null) track.id,
+    ];
+
+    var found = 0;
+    var done = 0;
+    onProgress?.call(0, pending.length);
+
+    for (final id in pending) {
+      final track = _library.track(id);
+      // Re-read each time: a download finishing in the background may have
+      // enriched this one while the pass was working through the list.
+      if (track != null && track.artworkPath == null) {
+        if (await _cacheKnownArtwork(track)) {
+          found++;
+        } else {
+          // Forced, and artwork only: the person pressed a button asking for
+          // covers.
+          await enrich(track, force: true, artworkOnly: true);
+          if (_library.track(id)?.artworkPath != null) found++;
+        }
+      }
+      onProgress?.call(++done, pending.length);
+    }
+
+    if (found > 0) {
+      _enrichments++;
+      notifyListeners();
+    }
+    return found;
+  }
+
+  /// Downloads the cover a track already has the address of.
+  ///
+  /// Returns false when there is no URL to try or the image cannot be had, in
+  /// which case the caller falls back to a full catalogue lookup.
+  Future<bool> _cacheKnownArtwork(Track track) async {
+    final url = track.artworkUrl;
+    if (url == null) return false;
+    final path = await _saveArtwork(track, url);
+    if (path == null) return false;
+    _saveEnrichment(track.copyWith(artworkPath: path));
+    return true;
+  }
+
   /// Throws away what is stored and looks artwork and lyrics up again.
   ///
   /// [enrichMissing] deliberately leaves a track that already has a cover
@@ -1199,6 +1289,20 @@ class DownloadManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Saves the first of [urls] that yields an image.
+  ///
+  /// Nulls and repeats are skipped, so callers can pass "the cover we would
+  /// prefer, and the one we already had" without checking either first.
+  Future<String?> _saveFirstArtwork(Track track, List<String?> urls) async {
+    final tried = <String>{};
+    for (final url in urls) {
+      if (url == null || !tried.add(url)) continue;
+      final path = await _saveArtwork(track, url);
+      if (path != null) return path;
+    }
+    return null;
+  }
+
   Future<String?> _saveArtwork(Track track, String url) async {
     final bytes = await _fetchImage(url);
     if (bytes == null) return null;
@@ -1216,20 +1320,64 @@ class DownloadManager extends ChangeNotifier {
   ///
   /// A missing cover is never worth failing a download or an import over, so
   /// every outcome short of "here are the bytes" is the same outcome.
+  ///
+  /// Retried, though, which it was not. A dropped connection or a refusal under
+  /// load used to cost a track its cover permanently: the catalogue's answer
+  /// was saved, the image was not, and nothing ever went back for it. An import
+  /// of a thousand tracks makes a thousand requests at one image CDN and the
+  /// failures come in runs, so this is the difference between most of a library
+  /// having covers and most of it not. Both the URL and the reason are logged
+  /// at warn — at debug they were invisible in a release build, which is why
+  /// the whole thing looked like the lookup failing rather than the download.
   Future<List<int>?> _fetchImage(String url) async {
     final parsed = Uri.tryParse(url);
     if (parsed == null || !parsed.hasScheme) return null;
-    try {
-      final response = await _artworkClient
-          .get(parsed)
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200 || response.bodyBytes.isEmpty) return null;
-      return response.bodyBytes;
-    } on Object catch (error) {
-      log.debug(_tag, 'artwork download skipped: $error');
-      return null;
+
+    for (var attempt = 1; attempt <= _artworkAttempts; attempt++) {
+      try {
+        final response = await _artworkClient
+            .get(parsed, headers: const {'User-Agent': JsonHttp.userAgent})
+            .timeout(const Duration(seconds: 20));
+
+        if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
+          return response.bodyBytes;
+        }
+
+        // 404 and 410 are answers, not accidents: that image is gone, and
+        // asking twice more is time spent to be told so again.
+        if (response.statusCode == 404 || response.statusCode == 410) {
+          log.warn(_tag, 'artwork gone (${response.statusCode}): $url');
+          return null;
+        }
+        log.warn(
+          _tag,
+          'artwork fetch got ${response.statusCode} '
+          '(attempt $attempt/$_artworkAttempts): $url',
+        );
+      } on Object catch (error) {
+        log.warn(
+          _tag,
+          'artwork fetch failed (attempt $attempt/$_artworkAttempts): $url',
+          error,
+        );
+      }
+
+      if (attempt < _artworkAttempts) {
+        await Future<void>.delayed(_artworkRetryDelay * attempt);
+      }
     }
+    return null;
   }
+
+  /// How many times one cover is worth asking for. See [_fetchImage].
+  static const int _artworkAttempts = 3;
+
+  /// Backoff between those attempts, multiplied by the attempt number.
+  ///
+  /// Long enough to let a CDN that is shedding load stop shedding it, short
+  /// enough that a pass over a playlist still finishes while it is being
+  /// watched.
+  static const Duration _artworkRetryDelay = Duration(milliseconds: 800);
 
   void _fail(DownloadJob job, XPlayFailure failure) {
     // Being refused is not this track's fault, and counting it against the

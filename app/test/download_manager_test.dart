@@ -808,6 +808,137 @@ void main() {
       expect(env.library.track(track.id)!.artworkPath, isNotNull);
     });
 
+    group('find missing artwork', () {
+      test('only the tracks without a cover are looked at', () async {
+        final env = await newTestEnv(autoFetchArtwork: true);
+        final withCover = env.library.create(
+          title: 'Has one',
+          artist: 'Someone',
+          duration: const Duration(minutes: 3),
+          source: const SourceRef(provider: 'youtube', id: 'miss1'),
+          artworkUrl: 'https://img.invalid/have.jpg',
+        );
+        env.library.save(withCover);
+        await env.downloads.enrich(withCover);
+        expect(env.library.track(withCover.id)!.artworkPath, isNotNull);
+
+        final without = env.library.create(
+          title: 'Has none',
+          artist: 'Someone',
+          duration: const Duration(minutes: 3),
+          source: const SourceRef(provider: 'youtube', id: 'miss2'),
+          artworkUrl: 'https://img.invalid/want.jpg',
+        );
+        env.library.save(without);
+
+        env.artwork.requested.clear();
+        final found = await env.downloads.findMissingArtwork([
+          env.library.track(withCover.id)!,
+          without,
+        ]);
+
+        expect(found, 1);
+        expect(env.artwork.requested, ['https://img.invalid/want.jpg']);
+        expect(env.library.track(without.id)!.artworkPath, isNotNull);
+      });
+
+      test('a known cover URL is fetched without asking the catalogue',
+          () async {
+        // The usual reason a cover is missing: the lookup worked and stored the
+        // URL, and only the image download failed. Asking Deezer again is two
+        // requests spent to be told what is already in the row.
+        final env = await newTestEnv(autoFetchArtwork: true);
+        final track = env.library.create(
+          title: 'Image failed',
+          artist: 'Someone',
+          duration: const Duration(minutes: 3),
+          source: const SourceRef(provider: 'youtube', id: 'miss3'),
+          artworkUrl: 'https://img.invalid/known.jpg',
+        );
+        env.library.save(track);
+
+        final lookupsBefore = env.metadata.lookupCalls;
+        final found = await env.downloads.findMissingArtwork([track]);
+
+        expect(found, 1);
+        expect(env.metadata.lookupCalls, lookupsBefore);
+        expect(env.library.track(track.id)!.artworkPath, isNotNull);
+      });
+
+      test('no lyrics are searched for', () async {
+        // The whole point of the narrow pass: a playlist where a few covers are
+        // missing must not turn into a lyrics search over all of it.
+        final env = await newTestEnv(autoFetchArtwork: true);
+        final track = env.library.create(
+          title: 'Covers only',
+          artist: 'Someone',
+          duration: const Duration(minutes: 3),
+          source: const SourceRef(provider: 'youtube', id: 'miss4'),
+          artworkUrl: 'https://img.invalid/cover.jpg',
+        );
+        env.library.save(track);
+
+        await env.downloads.findMissingArtwork([track]);
+
+        expect(env.lyrics.findCalls, 0);
+      });
+
+      test('progress is reported as it goes', () async {
+        final env = await newTestEnv(autoFetchArtwork: true);
+        final tracks = [
+          for (var i = 0; i < 3; i++)
+            env.library.create(
+              title: 'Track $i',
+              artist: 'Someone',
+              duration: const Duration(minutes: 3),
+              source: SourceRef(provider: 'youtube', id: 'prog$i'),
+              artworkUrl: 'https://img.invalid/$i.jpg',
+            ),
+        ];
+        for (final track in tracks) {
+          env.library.save(track);
+        }
+
+        final seen = <String>[];
+        await env.downloads.findMissingArtwork(
+          tracks,
+          onProgress: (done, total) => seen.add('$done/$total'),
+        );
+
+        expect(seen, ['0/3', '1/3', '2/3', '3/3']);
+      });
+    });
+
+    test('the source thumbnail is used when the catalogue cover will not load',
+        () async {
+      // The catalogue's cover rightly wins the field, but if its image cannot
+      // be fetched, the thumbnail the download already came with is a real
+      // cover and the only one left. It used to be overwritten and lost.
+      final env = await newTestEnv(autoFetchArtwork: true);
+      final track = env.library.create(
+        title: 'Fallback',
+        artist: 'Someone',
+        duration: const Duration(minutes: 3),
+        source: const SourceRef(provider: 'youtube', id: 'fall1'),
+        artworkUrl: 'https://img.invalid/thumbnail.jpg',
+      );
+      env.library.save(track);
+      env.metadata.result = const TrackMetadata(
+        artworkUrl: 'https://catalogue.invalid/cover.jpg',
+      );
+      // Only the catalogue's host is unreachable.
+      env.artwork.failFor = (url) => url.contains('catalogue.invalid');
+
+      await env.downloads.enrich(track);
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.artworkPath, isNotNull);
+      expect(
+        env.artwork.requested,
+        contains('https://img.invalid/thumbnail.jpg'),
+      );
+    });
+
     test("a playlist's own cover is cached beside the music", () async {
       // The thumbnail the playlist was imported with is a better preview than
       // any mosaic built out of its tracks, and it has to survive going

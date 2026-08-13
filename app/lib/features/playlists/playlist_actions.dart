@@ -107,6 +107,8 @@ Future<void> showPlaylistMenu(
   required Offset position,
 }) {
   final tracks = ref.read(libraryProvider).playlistTracks(playlist.id);
+  final missingArtwork =
+      tracks.where((track) => track.artworkPath == null).length;
 
   // The navigator's own context, not the caller's. Entries run after the menu
   // closes, and the widget that opened it may be gone by then — the sidebar's
@@ -132,8 +134,28 @@ Future<void> showPlaylistMenu(
         enabled: tracks.isNotEmpty,
         onSelected: () => playPlaylist(ref, playlist.id, shuffle: true),
       ),
+      // Two entries, because they are two different sizes of job. The common
+      // one is the first: a handful of tracks in a long playlist show the
+      // placeholder note, and picking them out of the list by hand to select
+      // them was the only way to ask about just those.
       ContextMenuEntry(
         icon: Icons.image_search,
+        label: missingArtwork == 0
+            ? 'Find missing artwork'
+            : 'Find missing artwork '
+                '(${Fmt.count(missingArtwork, 'track')})',
+        detail: missingArtwork == 0
+            ? 'Every track here has a cover'
+            : 'Only the tracks without one',
+        enabled: missingArtwork > 0,
+        onSelected: () => BulkActions.findMissingArtwork(
+          navigator,
+          ref,
+          tracks,
+        ),
+      ),
+      ContextMenuEntry(
+        icon: Icons.lyrics_outlined,
         label: 'Find artwork and lyrics',
         detail: 'For every track in this playlist',
         enabled: tracks.isNotEmpty,

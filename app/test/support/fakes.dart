@@ -279,8 +279,13 @@ class FakeArtworkServer {
   /// Status to answer with, for testing a cover that has gone missing.
   int status = 200;
 
+  /// Which URLs refuse, for testing a fallback to a second address.
+  bool Function(String url)? failFor;
+
   late final http.Client client = MockClient((request) async {
-    requested.add(request.url.toString());
+    final url = request.url.toString();
+    requested.add(url);
+    if (failFor?.call(url) ?? false) return http.Response('', 404);
     if (status != 200) return http.Response('', status);
     return http.Response.bytes(bytes, 200);
   });
