@@ -189,6 +189,10 @@ class PlayerController extends ChangeNotifier {
     if (tracks.isEmpty) return;
 
     _playingCollectionId = collectionId;
+    // Every way of starting a playlist arrives here with its id, so this is the
+    // one place that has to stamp it — and the lists of playlists sort on that
+    // stamp. A collection that is not a playlist simply updates no rows.
+    if (collectionId != null) _library.markPlaylistPlayed(collectionId);
     _queue = PlayQueue.of(
       [
         for (final track in tracks)
@@ -229,14 +233,7 @@ class PlayerController extends ChangeNotifier {
   }
 
   Future<void> next() async {
-    final advanced = _queue.advance(manual: true);
-    if (advanced.position == _queue.position &&
-        _queue.repeat == RepeatMode.off) {
-      // Already at the end with no repeat: stop rather than restart.
-      await _engine.pause();
-      return;
-    }
-    _queue = advanced;
+    _queue = _queue.advance(manual: true);
     await _loadCurrent(autoPlay: true);
   }
 
@@ -684,14 +681,7 @@ class PlayerController extends ChangeNotifier {
       return;
     }
 
-    final advanced = _queue.advance();
-    if (advanced.position == _queue.position &&
-        _queue.repeat == RepeatMode.off) {
-      // End of queue.
-      notifyListeners();
-      return;
-    }
-    _queue = advanced;
+    _queue = _queue.advance();
     await _loadCurrent(autoPlay: true);
   }
 

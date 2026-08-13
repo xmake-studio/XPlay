@@ -45,6 +45,7 @@ class Playlist {
     this.sourceUrl,
     this.artworkPath,
     this.artworkUrl,
+    this.lastPlayedAt,
     this.deleted = false,
   });
 
@@ -76,6 +77,14 @@ class Playlist {
 
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  /// When this playlist was last started, or null if it never has been.
+  ///
+  /// What the lists of playlists sort on, and deliberately local: it says how
+  /// this device has been listened to, so it is absent from [toSyncJson] and a
+  /// pull can never reorder somebody else's sidebar.
+  final DateTime? lastPlayedAt;
+
   final bool deleted;
 
   int get length => trackIds.length;
@@ -114,6 +123,7 @@ class Playlist {
             artworkUrl == _unset ? this.artworkUrl : artworkUrl as String?,
         createdAt: createdAt,
         updatedAt: updatedAt ?? DateTime.now().toUtc(),
+        lastPlayedAt: lastPlayedAt,
         deleted: deleted ?? this.deleted,
       );
 

@@ -222,26 +222,32 @@ void main() {
 
     test('it comes first, however the others are arranged', () {
       final env = testEnv;
-      for (final name in ['Alpha', 'Zulu']) {
-        env.library.createPlaylist(name: name);
-      }
+      final alpha = env.library.createPlaylist(name: 'Alpha');
+      final zulu = env.library.createPlaylist(name: 'Zulu');
       env.library.setFavorite(env.addTrack().id, favorite: true);
 
+      final now = DateTime.now().toUtc();
+      env.library
+          .markPlaylistPlayed(alpha.id, at: now.add(const Duration(hours: 1)));
       expect(
         env.library.playlists().map((playlist) => playlist.name),
         [Playlist.likedName, 'Alpha', 'Zulu'],
       );
 
-      // Dragging the last playlist to the very top puts it below Liked Songs,
-      // not above it.
-      env.library.reorderPlaylists(2, 0);
+      // Playing the last one lifts it above the other, but not above Liked
+      // Songs, which nothing can displace.
+      env.library
+          .markPlaylistPlayed(zulu.id, at: now.add(const Duration(hours: 2)));
       expect(
         env.library.playlists().map((playlist) => playlist.name),
         [Playlist.likedName, 'Zulu', 'Alpha'],
       );
 
-      // And dragging Liked Songs itself changes nothing.
-      env.library.reorderPlaylists(0, 2);
+      // And Liked Songs stays put even when it is the stalest of the three.
+      env.library.markPlaylistPlayed(
+        Playlist.likedId,
+        at: now.subtract(const Duration(days: 400)),
+      );
       expect(
         env.library.playlists().first.name,
         Playlist.likedName,

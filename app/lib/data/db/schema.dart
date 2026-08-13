@@ -471,5 +471,23 @@ abstract final class Schema {
 
       'DROP TABLE dup_merge',
     ],
+
+    // ---- v6: playlists order themselves by when they were last played ------
+    //
+    // Replaces the hand-arranged order added in v3. A library of forty
+    // playlists is not one somebody keeps tidy by hand, and the one they want
+    // is almost always the one they were listening to yesterday — so the list
+    // arranges itself: last played first, and a playlist never played yet sits
+    // by when it arrived.
+    //
+    // Local only, like `sort_order` was: this is how *this* device has been
+    // listened to, and it stays out of the sync payload.
+    //
+    // `sort_order` itself is left in place. Dropping a column rewrites the
+    // table, and it costs nothing to leave a number nobody reads.
+    [
+      'ALTER TABLE playlists ADD COLUMN last_played_at TEXT',
+      'CREATE INDEX idx_playlists_played ON playlists (last_played_at DESC)',
+    ],
   ];
 }

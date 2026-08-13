@@ -450,6 +450,45 @@ void main() {
       );
     });
 
+    test('deleting with its tracks empties both the playlist and the library',
+        () async {
+      final env = await newTestEnv();
+      final one = env.addTrack(title: 'One');
+      final two = env.addTrack(title: 'Two');
+      final other = env.addTrack(title: 'Other');
+      final playlist = env.library
+          .createPlaylist(name: 'Evening', trackIds: [one.id, two.id]);
+      final keep =
+          env.library.createPlaylist(name: 'Keep', trackIds: [two.id, other.id]);
+
+      await env.library.deletePlaylistWithTracks(playlist.id);
+
+      expect(env.library.playlist(playlist.id)!.deleted, isTrue);
+      expect(env.library.track(one.id)!.deleted, isTrue);
+      expect(env.library.track(two.id)!.deleted, isTrue);
+      expect(
+        env.library.track(other.id)!.deleted,
+        isFalse,
+        reason: 'a track that was never in the playlist is untouched',
+      );
+      expect(
+        env.library.playlistTracks(keep.id).map((t) => t.title),
+        ['Other'],
+        reason: 'a shared track leaves the playlists that also held it',
+      );
+    });
+
+    test('deleting with its tracks refuses Liked Songs', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(title: 'One');
+      env.library.setFavorite(track.id, favorite: true);
+
+      await env.library.deletePlaylistWithTracks(Playlist.likedId);
+
+      expect(env.library.track(track.id)!.deleted, isFalse);
+      expect(env.library.likedSongs()!.trackIds, [track.id]);
+    });
+
     test('reordering moves one entry and keeps the rest in order', () async {
       final env = await newTestEnv();
       final tracks = [
@@ -469,28 +508,37 @@ void main() {
       );
     });
 
-    test('playlists start in creation order and can be dragged around',
-        () async {
+    test('playlists sort by the one played most recently', () async {
       final env = await newTestEnv();
-      for (final name in ['Zephyr', 'Anvil', 'Marigold']) {
-        env.library.createPlaylist(name: name);
-      }
+      final zephyr = env.library.createPlaylist(name: 'Zephyr');
+      final anvil = env.library.createPlaylist(name: 'Anvil');
+      final marigold = env.library.createPlaylist(name: 'Marigold');
+
+      // Later than every creation time, so the played ones lead regardless of
+      // when the three above happened to be made.
+      final now = DateTime.now().toUtc();
+      env.library
+          .markPlaylistPlayed(anvil.id, at: now.add(const Duration(hours: 1)));
+      env.library
+          .markPlaylistPlayed(zephyr.id, at: now.add(const Duration(hours: 2)));
 
       expect(
         env.library.playlists().map((p) => p.name),
         ['Zephyr', 'Anvil', 'Marigold'],
-        reason: 'a new playlist goes to the end, not into alphabetical order',
+        reason: 'played ones first, newest first; never played sorts last',
       );
 
-      // Marigold to the front.
-      env.library.reorderPlaylists(2, 0);
+      env.library.markPlaylistPlayed(
+        marigold.id,
+        at: now.add(const Duration(hours: 3)),
+      );
       expect(
         env.library.playlists().map((p) => p.name),
         ['Marigold', 'Zephyr', 'Anvil'],
       );
 
       // And the order survives an unrelated edit to one of them.
-      env.library.renamePlaylist(env.library.playlists().first.id, 'Sunflower');
+      env.library.renamePlaylist(marigold.id, 'Sunflower');
       expect(
         env.library.playlists().map((p) => p.name),
         ['Sunflower', 'Zephyr', 'Anvil'],

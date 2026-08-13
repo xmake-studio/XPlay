@@ -1,8 +1,10 @@
 import 'package:meta/meta.dart';
 
 /// What happens when the queue reaches its end, or a track reaches its end.
+///
+/// Playback never simply stops at the end: the button toggles between
+/// repeating the queue and repeating the track, with no "off" state.
 enum RepeatMode {
-  off('Repeat off'),
   all('Repeat queue'),
   one('Repeat track');
 
@@ -11,15 +13,14 @@ enum RepeatMode {
   final String label;
 
   /// Cycles in the order the button press expects.
-  RepeatMode get next => switch (this) {
-        RepeatMode.off => RepeatMode.all,
-        RepeatMode.all => RepeatMode.one,
-        RepeatMode.one => RepeatMode.off,
-      };
+  RepeatMode get next =>
+      this == RepeatMode.all ? RepeatMode.one : RepeatMode.all;
 
+  /// Falls back to [RepeatMode.all], which also absorbs the `off` written by
+  /// older versions.
   static RepeatMode fromName(String? name) => RepeatMode.values.firstWhere(
         (mode) => mode.name == name,
-        orElse: () => RepeatMode.off,
+        orElse: () => RepeatMode.all,
       );
 }
 

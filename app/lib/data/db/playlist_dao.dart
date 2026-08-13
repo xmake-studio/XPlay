@@ -24,15 +24,8 @@ class PlaylistDao {
           '''
           INSERT INTO playlists (
             id, name, description, origin, source_url,
-            artwork_path, artwork_url, created_at, updated_at, deleted, dirty,
-            sort_order
-          ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            -- A new playlist lands at the end of the list. Existing rows keep
-            -- the position they were dragged to: sort_order is absent from the
-            -- update below on purpose.
-            (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlists)
-          )
+            artwork_path, artwork_url, created_at, updated_at, deleted, dirty
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (id) DO UPDATE SET
             name = excluded.name,
             description = excluded.description,
@@ -84,11 +77,16 @@ class PlaylistDao {
     return _fromRow(rows.first, _trackIdsFor(id));
   }
 
-  /// Every playlist, Liked Songs first.
+  /// Every playlist, Liked Songs first and the rest most recently played first.
   ///
-  /// Liked Songs is pinned by the query rather than by its `sort_order`, so no
-  /// amount of dragging the others about can push it down: it is the app's
-  /// playlist, and it is where it always is.
+  /// A playlist that has never been played sorts by when it was created, which
+  /// puts a fresh import at the top where the user is looking for it and lets
+  /// one they have not touched in a year sink. `name` only ever breaks a tie
+  /// between two that were created in the same millisecond.
+  ///
+  /// Liked Songs is pinned by the query rather than by a date, so no amount of
+  /// listening to the others can push it down: it is the app's playlist, and it
+  /// is where it always is.
   ///
   /// While it holds nothing it is left out entirely. A library where nobody has
   /// starred anything yet has no Liked Songs to show, and a permanent empty row
@@ -100,7 +98,8 @@ class PlaylistDao {
       '${includeDeleted ? 'WHERE 1 = 1 ' : 'WHERE deleted = 0 '}'
       'AND (id != ? OR EXISTS '
       '(SELECT 1 FROM playlist_tracks WHERE playlist_id = ?)) '
-      "ORDER BY origin = 'liked' DESC, sort_order, name COLLATE NOCASE",
+      "ORDER BY origin = 'liked' DESC, "
+      'COALESCE(last_played_at, created_at) DESC, name COLLATE NOCASE',
       [Playlist.likedId, Playlist.likedId],
     );
     if (rows.isEmpty) return const [];
@@ -131,23 +130,20 @@ class PlaylistDao {
           row.string('playlist_id'),
       ];
 
-  /// Writes [orderedIds] as the display order, first id first.
+  /// Stamps [id] as played now, which is what puts it at the top of [all].
   ///
-  /// Ids that are not in the table are simply skipped, so a stale list from a
-  /// reorder that raced a deletion cannot resurrect anything.
-  void setOrder(Iterable<String> orderedIds) => _db.transaction(() {
-        final statement = _raw.prepare(
-          'UPDATE playlists SET sort_order = ? WHERE id = ?',
-        );
-        try {
-          var position = 0;
-          for (final id in orderedIds) {
-            statement.execute([position++, id]);
-          }
-        } finally {
-          statement.close();
-        }
-      });
+  /// `updated_at` and `dirty` are deliberately untouched: when a playlist was
+  /// last listened to on this device is not a fact the other devices want, and
+  /// pushing a playlist to the server every time it is started would turn
+  /// pressing play into a sync.
+  /// [at] is for tests, which need two plays a millisecond apart to be
+  /// distinguishable; nothing in the app passes it.
+  void markPlayed(String id, {DateTime? at}) {
+    _raw.execute(
+      'UPDATE playlists SET last_played_at = ? WHERE id = ?',
+      [sqlTime(at?.toUtc() ?? DateTime.now().toUtc()), id],
+    );
+  }
 
   // ------------------------------------------------------------ liked songs
 
@@ -432,6 +428,7 @@ class PlaylistDao {
         artworkUrl: row.stringOrNull('artwork_url'),
         createdAt: row.dateTime('created_at'),
         updatedAt: row.dateTime('updated_at'),
+        lastPlayedAt: row.dateTimeOrNull('last_played_at'),
         deleted: row.boolean('deleted'),
       );
 }

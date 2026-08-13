@@ -33,7 +33,7 @@ class PlayQueue {
     required this.items,
     required this.order,
     required this.position,
-    this.repeat = RepeatMode.off,
+    this.repeat = RepeatMode.all,
     this.shuffle = ShuffleMode.off,
   });
 
@@ -41,7 +41,7 @@ class PlayQueue {
       : items = const [],
         order = const [],
         position = -1,
-        repeat = RepeatMode.off,
+        repeat = RepeatMode.all,
         shuffle = ShuffleMode.off;
 
   /// Tracks in the order they were added.
@@ -74,8 +74,8 @@ class PlayQueue {
       ? ordered
       : [for (final index in order.skip(position + 1)) items[index]];
 
-  bool get hasNext =>
-      repeat != RepeatMode.off || (position >= 0 && position < order.length - 1);
+  /// Always true for a loaded queue: both repeat modes wrap.
+  bool get hasNext => order.isNotEmpty;
 
   bool get hasPrevious => position > 0 || repeat == RepeatMode.all;
 
@@ -83,7 +83,7 @@ class PlayQueue {
   static PlayQueue of(
     List<QueueItem> items, {
     int startIndex = 0,
-    RepeatMode repeat = RepeatMode.off,
+    RepeatMode repeat = RepeatMode.all,
     ShuffleMode shuffle = ShuffleMode.off,
     math.Random? random,
   }) {
@@ -115,10 +115,7 @@ class PlayQueue {
     if (position < order.length - 1) {
       return _at(position + 1);
     }
-    return switch (repeat) {
-      RepeatMode.all || RepeatMode.one => _at(0),
-      RepeatMode.off => this,
-    };
+    return _at(0);
   }
 
   /// Steps back one track, wrapping when repeating the whole queue.

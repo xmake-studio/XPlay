@@ -124,40 +124,18 @@ class _Sidebar extends ConsumerWidget {
             child: playlists.isEmpty
                 ? const _NoPlaylistsYet()
                 : XScrollbar(
-                    builder: (context, controller) =>
-                        ReorderableListView.builder(
-                      scrollController: controller,
+                    builder: (context, controller) => ListView.builder(
+                      controller: controller,
                       primary: false,
-                      // No visible handle: the rail is too narrow to give one a
-                      // column of its own beside the cover, the name and the
-                      // menu. Press and hold the row instead — a tap still
-                      // opens the playlist, which a plain drag listener would
-                      // have made unreliable.
-                      buildDefaultDragHandles: false,
                       padding: const EdgeInsets.only(bottom: XSpace.sm),
                       itemCount: playlists.length,
                       itemExtent: _PlaylistNavRow.height,
                       itemBuilder: (context, index) {
                         final playlist = playlists[index];
-                        final row = _PlaylistNavRow(playlist: playlist);
-                        // Liked Songs is pinned to the top and has no order of
-                        // its own to change, so it takes no drag listener at
-                        // all: holding it does nothing rather than lifting a
-                        // row that will only spring back.
-                        return playlist.isLiked
-                            ? KeyedSubtree(
-                                key: AppShell.playlistNavKey(playlist.id),
-                                child: row,
-                              )
-                            : ReorderableDelayedDragStartListener(
-                                key: AppShell.playlistNavKey(playlist.id),
-                                index: index,
-                                child: row,
-                              );
-                      },
-                      onReorderItem: (from, to) {
-                        ref.read(libraryProvider).reorderPlaylists(from, to);
-                        invalidateLibraryFrom(ref);
+                        return _PlaylistNavRow(
+                          playlist: playlist,
+                          key: AppShell.playlistNavKey(playlist.id),
+                        );
                       },
                     ),
                   ),
@@ -339,7 +317,7 @@ class _NoPlaylistsYet extends StatelessWidget {
 /// without opening it, and reveals the row menu — the two things Spotify puts
 /// there and the reason its sidebar stays quiet until you reach for it.
 class _PlaylistNavRow extends ConsumerStatefulWidget {
-  const _PlaylistNavRow({required this.playlist});
+  const _PlaylistNavRow({required this.playlist, super.key});
 
   final Playlist playlist;
 

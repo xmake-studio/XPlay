@@ -355,6 +355,25 @@ class LibraryRepository {
     _playlists.softDelete(id);
   }
 
+  /// Deletes a playlist and every track in it, files and all.
+  ///
+  /// The tracks go through [delete], so a track that is also in another
+  /// playlist is dropped from that one too and audio shared with something
+  /// being kept is left on disk. The playlist itself goes last: [delete]
+  /// rewrites the membership of every playlist holding the track, and removing
+  /// the rows out from under it first would only make that work harder.
+  Future<void> deletePlaylistWithTracks(String id) async {
+    if (_isLiked(id)) return;
+    final playlist = _playlists.byId(id);
+    if (playlist == null) return;
+
+    for (final trackId in playlist.trackIds) {
+      await delete(trackId);
+    }
+    _playlists.softDelete(id);
+    log.info(_tag, 'deleted playlist $id and its tracks');
+  }
+
   void renamePlaylist(String id, String name) {
     if (_isLiked(id)) return;
     final playlist = _playlists.byId(id);
@@ -418,25 +437,14 @@ class LibraryRepository {
     _playlists.upsert(playlist.reorder(from, to));
   }
 
-  /// Moves the playlist at [from] to [to] in the sidebar's order.
+  /// Records that [playlistId] has just been started.
   ///
-  /// [to] is the destination *after* the dragged row has been lifted out, which
-  /// is what `ReorderableListView.onReorderItem` reports.
-  ///
-  /// Liked Songs stays at the top: it cannot be dragged, and nothing can be
-  /// dropped above it. The list still contains it, so the indices the UI hands
-  /// over line up with what is on screen.
-  void reorderPlaylists(int from, int to) {
-    final ordered = [for (final playlist in _playlists.all()) playlist.id];
-    if (ordered.isEmpty) return;
-
-    final pinned = ordered.first == Playlist.likedId ? 1 : 0;
-    if (pinned == 1 && from == 0) return;
-
-    final moved = ordered.removeAt(from.clamp(pinned, ordered.length - 1));
-    ordered.insert(to.clamp(pinned, ordered.length), moved);
-    _playlists.setOrder(ordered);
-  }
+  /// This is what orders the lists of playlists — see [PlaylistDao.all] — so
+  /// every path that begins playing a playlist goes through it. In practice
+  /// that is the player's `playAll`, which each of them hands the id to
+  /// already.
+  void markPlaylistPlayed(String playlistId, {DateTime? at}) =>
+      _playlists.markPlayed(playlistId, at: at);
 
   /// The playlists containing [trackId], so a menu can show which ones are
   /// already ticked.

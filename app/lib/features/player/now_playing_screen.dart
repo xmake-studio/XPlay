@@ -188,9 +188,7 @@ class _TrackPanel extends ConsumerWidget {
                   player.repeat == RepeatMode.one
                       ? Icons.repeat_one
                       : Icons.repeat,
-                  color: player.repeat == RepeatMode.off
-                      ? context.colors.textTertiary
-                      : context.colors.accent,
+                  color: context.colors.accent,
                 ),
               ),
             ],

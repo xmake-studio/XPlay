@@ -86,22 +86,15 @@ class _AllPlaylists extends ConsumerWidget {
           child: playlists.isEmpty
               ? const _EmptyState()
               : XScrollbar(
-                  builder: (context, controller) =>
-                      ReorderableListView.builder(
-                    scrollController: controller,
+                  builder: (context, controller) => ListView.builder(
+                    controller: controller,
                     primary: false,
-                    buildDefaultDragHandles: false,
                     itemExtent: 64,
                     itemCount: playlists.length,
                     itemBuilder: (context, index) => _PlaylistRow(
                       playlist: playlists[index],
-                      index: index,
                       key: ValueKey(playlists[index].id),
                     ),
-                    onReorderItem: (from, to) {
-                      ref.read(libraryProvider).reorderPlaylists(from, to);
-                      invalidateLibraryFrom(ref);
-                    },
                   ),
                 ),
         ),
@@ -110,15 +103,20 @@ class _AllPlaylists extends ConsumerWidget {
   }
 }
 
+/// The second line of a playlist row: when it was last played, or — for one
+/// that never has been — where it came from, which is the other half of what
+/// the list is now sorted on.
+String _subtitleFor(Playlist playlist) {
+  final played = playlist.lastPlayedAt;
+  return played == null
+      ? playlist.origin.label
+      : 'Played ${Fmt.relativeDate(played)}';
+}
+
 class _PlaylistRow extends ConsumerWidget {
-  const _PlaylistRow({
-    required this.playlist,
-    required this.index,
-    super.key,
-  });
+  const _PlaylistRow({required this.playlist, super.key});
 
   final Playlist playlist;
-  final int index;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => ContextMenuRegion(
@@ -134,23 +132,6 @@ class _PlaylistRow extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: XSpace.lg),
             child: Row(
               children: [
-                // Liked Songs is pinned to the top, so it shows no handle —
-                // and the space is still reserved, or its cover would sit a
-                // handle's width to the left of every other playlist's.
-                if (playlist.isLiked)
-                  const SizedBox(width: 17 + XSpace.xs)
-                else
-                  ReorderableDragStartListener(
-                    index: index,
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: XSpace.xs),
-                      child: Icon(
-                        Icons.drag_indicator,
-                        size: 17,
-                        color: context.colors.textTertiary,
-                      ),
-                    ),
-                  ),
                 PlaylistArtwork(playlist: playlist, size: 44),
                 const SizedBox(width: XSpace.md),
                 Expanded(
@@ -182,9 +163,12 @@ class _PlaylistRow extends ConsumerWidget {
                         ],
                       ),
                       const SizedBox(height: 1),
+                      // What the list is sorted by, said out loud: with the
+                      // hand-arranged order gone, the second line is what
+                      // explains why a playlist is where it is.
                       Text(
                         '${Fmt.count(playlist.length, 'track')} · '
-                        '${playlist.origin.label}',
+                        '${_subtitleFor(playlist)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(

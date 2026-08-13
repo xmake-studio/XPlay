@@ -67,15 +67,18 @@ void main() {
       expect(env.engine.seeks.last, Duration.zero);
     });
 
-    test('the end of the queue stops instead of starting over', () async {
+    test('the end of the queue wraps around to the start', () async {
       final env = await newTestEnv();
-      final track = env.addTrack(downloaded: true);
+      final tracks = [
+        env.addTrack(title: 'One', downloaded: true),
+        env.addTrack(title: 'Two', downloaded: true),
+      ];
 
-      await env.player.playAll([track]);
+      await env.player.playAll(tracks, startIndex: 1);
       await env.player.next();
 
-      expect(env.engine.pauseCalls, 1);
-      expect(env.player.currentTrack?.id, track.id);
+      expect(env.engine.pauseCalls, 0);
+      expect(env.player.currentTrack?.title, 'One');
     });
 
     test('repeat-one replays the same track when it ends', () async {
@@ -86,7 +89,6 @@ void main() {
       ];
 
       await env.player.playAll(tracks);
-      env.player.cycleRepeat(); // off -> all
       env.player.cycleRepeat(); // all -> one
 
       env.engine.emitCompletion();
@@ -104,7 +106,6 @@ void main() {
       ];
 
       await env.player.playAll(tracks, startIndex: 1);
-      env.player.cycleRepeat(); // off -> all
 
       env.engine.emitCompletion();
       await pumpEventQueue();
@@ -737,7 +738,7 @@ void main() {
       env.player.cycleRepeat();
       env.player.setShuffle(ShuffleMode.spread);
 
-      expect(env.settings.value.repeat, RepeatMode.all);
+      expect(env.settings.value.repeat, RepeatMode.one);
       expect(env.settings.value.shuffle, ShuffleMode.spread);
     });
 

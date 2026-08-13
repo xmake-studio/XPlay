@@ -37,7 +37,7 @@ class AppSettings {
     required this.deviceId,
     this.volume = 0.7,
     this.volumeRangeDb = 60,
-    this.repeat = RepeatMode.off,
+    this.repeat = RepeatMode.all,
     this.shuffle = ShuffleMode.off,
     this.equalizer,
     this.tempo = TempoSettings.normal,

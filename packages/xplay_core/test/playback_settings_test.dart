@@ -131,15 +131,16 @@ void main() {
   });
 
   group('RepeatMode and ShuffleMode', () {
-    test('repeat cycles off, queue, track and back', () {
-      expect(RepeatMode.off.next, RepeatMode.all);
+    test('repeat toggles between queue and track', () {
       expect(RepeatMode.all.next, RepeatMode.one);
-      expect(RepeatMode.one.next, RepeatMode.off);
+      expect(RepeatMode.one.next, RepeatMode.all);
     });
 
     test('an unknown stored name falls back to a safe default', () {
-      expect(RepeatMode.fromName('nonsense'), RepeatMode.off);
-      expect(RepeatMode.fromName(null), RepeatMode.off);
+      // 'off' is what older versions wrote; it now maps to repeating the queue.
+      expect(RepeatMode.fromName('off'), RepeatMode.all);
+      expect(RepeatMode.fromName('nonsense'), RepeatMode.all);
+      expect(RepeatMode.fromName(null), RepeatMode.all);
       expect(ShuffleMode.fromName('nonsense'), ShuffleMode.off);
     });
 

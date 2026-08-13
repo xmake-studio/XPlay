@@ -56,6 +56,44 @@ void deletePlaylist(WidgetRef ref, Playlist playlist) {
   invalidateLibraryFrom(ref);
 }
 
+/// Deletes a playlist and everything in it, after confirming.
+///
+/// Confirmed and the plain [deletePlaylist] is not: this one takes audio off
+/// the disk and cannot be undone, and it sits directly beneath the harmless
+/// delete in the same menu.
+Future<void> deletePlaylistWithTracks(
+  BuildContext context,
+  WidgetRef ref,
+  Playlist playlist,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text('Delete "${playlist.name}" and its tracks?'),
+      content: Text(
+        '${Fmt.count(playlist.length, 'track')} are taken out of your library '
+        'and any downloaded audio is deleted. Tracks that share a file with '
+        'something you are keeping leave that file alone.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogContext, true),
+          child: const Text('Delete'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true) return;
+
+  await ref.read(libraryProvider).deletePlaylistWithTracks(playlist.id);
+  if (ref.read(openPlaylistProvider) == playlist.id) closePlaylist(ref);
+  invalidateLibraryFrom(ref);
+}
+
 /// The row menu, shared by the sidebar and the list of playlists so a playlist
 /// offers the same things wherever it is looked at.
 ///
@@ -69,6 +107,13 @@ Future<void> showPlaylistMenu(
   required Offset position,
 }) {
   final tracks = ref.read(libraryProvider).playlistTracks(playlist.id);
+
+  // The navigator's own context, not the caller's. Entries run after the menu
+  // closes, and the widget that opened it may be gone by then — the sidebar's
+  // `⋯` button only exists while its row is hovered, and moving the pointer
+  // onto the popup disposes it. A dialog pushed from a defunct context does
+  // nothing at all, which is exactly how "Delete playlist and tracks" looked.
+  final navigator = Navigator.of(context, rootNavigator: true).context;
 
   return showContextMenu(
     context,
@@ -93,7 +138,7 @@ Future<void> showPlaylistMenu(
         detail: 'For every track in this playlist',
         enabled: tracks.isNotEmpty,
         onSelected: () =>
-            BulkActions.findArtworkAndLyrics(context, ref, tracks),
+            BulkActions.findArtworkAndLyrics(navigator, ref, tracks),
       ),
       // Liked Songs is the app's, not the user's: there is no name to change
       // and nothing to delete, since unstarring is what empties it.
@@ -101,7 +146,7 @@ Future<void> showPlaylistMenu(
         ContextMenuEntry(
           icon: Icons.drive_file_rename_outline,
           label: 'Rename',
-          onSelected: () => renamePlaylist(context, ref, playlist),
+          onSelected: () => renamePlaylist(navigator, ref, playlist),
         ),
         ContextMenuEntry(
           icon: Icons.delete_outline,
@@ -109,6 +154,14 @@ Future<void> showPlaylistMenu(
           detail: 'The tracks stay in your library',
           destructive: true,
           onSelected: () => deletePlaylist(ref, playlist),
+        ),
+        ContextMenuEntry(
+          icon: Icons.delete_forever_outlined,
+          label: 'Delete playlist and tracks',
+          detail: 'Removes its tracks from your library too',
+          enabled: tracks.isNotEmpty,
+          destructive: true,
+          onSelected: () => deletePlaylistWithTracks(navigator, ref, playlist),
         ),
       ],
     ],

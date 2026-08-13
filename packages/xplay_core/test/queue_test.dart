@@ -23,13 +23,6 @@ void main() {
       expect(queue.currentTrackId, 't2');
     });
 
-    test('stops at the end when repeat is off', () {
-      var queue = PlayQueue.of(_items(2)).jumpToOrderIndex(1);
-      expect(queue.hasNext, isFalse);
-      queue = queue.advance();
-      expect(queue.currentTrackId, 't1');
-    });
-
     test('wraps to the start when repeating the queue', () {
       var queue = PlayQueue.of(_items(2), repeat: RepeatMode.all)
           .jumpToOrderIndex(1);
@@ -45,7 +38,8 @@ void main() {
     });
 
     test('back steps to the previous track and floors at the first', () {
-      final queue = PlayQueue.of(_items(3)).jumpToOrderIndex(2);
+      final queue =
+          PlayQueue.of(_items(3), repeat: RepeatMode.one).jumpToOrderIndex(2);
       expect(queue.back().currentTrackId, 't1');
       expect(queue.back().back().back().currentTrackId, 't0');
     });
