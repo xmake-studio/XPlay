@@ -279,6 +279,32 @@ final class StorageFailure extends XPlayFailure {
         stackTrace: stackTrace,
       );
 
+  /// The folder picked for the library cannot be used as one.
+  ///
+  /// [reason] is the whole message the user gets, because every way of
+  /// choosing a bad folder is wrong for a different and specific reason.
+  factory StorageFailure.badLibraryFolder({required String reason}) =>
+      StorageFailure._(
+        code: 'storage.bad_library_folder',
+        message: 'That folder cannot hold the XPlay library.',
+        hint: reason,
+      );
+
+  /// Moving the library folder failed part-way and was undone.
+  factory StorageFailure.moveFailed({
+    required String path,
+    Object? cause,
+    StackTrace? stackTrace,
+  }) =>
+      StorageFailure._(
+        code: 'storage.move_failed',
+        message: 'The library could not be moved.',
+        hint: 'Files that had already been moved were put back, so the '
+            'library is still readable where it was:\n$path',
+        cause: cause,
+        stackTrace: stackTrace,
+      );
+
   static String _mb(int bytes) =>
       '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
 

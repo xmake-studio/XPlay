@@ -2,12 +2,15 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/app_log.dart';
 import '../../core/formatting.dart';
 import '../../core/theme.dart';
 import '../../data/settings/app_settings.dart';
+import '../../data/storage/library_relocator.dart';
+import '../../data/storage/media_store.dart';
 import '../../providers.dart';
 import '../../ui/widgets/x_scrollbar.dart';
 import 'sync_section.dart';
@@ -21,7 +24,6 @@ class SettingsScreen extends ConsumerWidget {
     final controller = ref.watch(settingsControllerProvider);
     final player = ref.watch(playerProvider);
     final stats = ref.watch(libraryStatsProvider);
-    final services = ref.watch(servicesProvider);
 
     return ListView(
       primary: false,
@@ -232,7 +234,7 @@ class SettingsScreen extends ConsumerWidget {
                 value: Fmt.bytes(stats.databaseBytes),
               ),
               const Divider(height: XSpace.xl),
-              _LibraryFolder(currentPath: services.storage.root.path),
+              const _LibraryFolder(),
             ],
           ),
         ),
@@ -293,22 +295,25 @@ class SettingsScreen extends ConsumerWidget {
   }
 }
 
-/// Where downloads and covers are kept, and how to point that somewhere else.
+/// Where downloads and covers are kept, and how to move them somewhere else.
 ///
-/// Every path in the database is stored relative to this root, which is what
-/// makes moving the library a matter of moving a folder and saying where it
-/// went. The app deliberately does not copy anything itself: a music library is
-/// tens of gigabytes, the move is the file manager's job, and a copy that ran
-/// out of disk halfway would be far worse than an instruction.
+/// Every path in the database is stored relative to this root, so moving the
+/// library is a matter of moving the files and telling the store where they
+/// went — no rows are rewritten and no restart is needed. The moving itself is
+/// [LibraryRelocator]'s job, including putting everything back if it fails
+/// half way; this is only the part the user presses.
 class _LibraryFolder extends ConsumerWidget {
-  const _LibraryFolder({required this.currentPath});
-
-  final String currentPath;
+  const _LibraryFolder();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(settingsProvider);
     final isCustom = settings.mediaRootOverride != null;
+    // Watched, not read: the store is not a listenable, and this is what
+    // rebuilds the path above once a move has finished changing it.
+    final relocator = ref.watch(libraryRelocatorProvider);
+    final currentPath = ref.watch(servicesProvider).storage.root.path;
+    final busy = relocator.isMoving;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -321,24 +326,23 @@ class _LibraryFolder extends ConsumerWidget {
         ),
         const SizedBox(height: XSpace.sm),
         Text(
-          'Downloads, covers and the database all live here. Moving it takes '
-          'effect the next time XPlay starts, so copy the folder across first '
-          'and then point this at where you put it.',
+          'Downloads and covers live here. Pick somewhere else and XPlay moves '
+          'them across for you, then carries on playing from the new folder.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: XSpace.sm),
         Row(
           children: [
             OutlinedButton.icon(
-              onPressed: () => _choose(context, ref),
-              icon: const Icon(Icons.folder_open, size: 16),
-              label: const Text('Change folder'),
+              onPressed: busy ? null : () => _choose(context, ref),
+              icon: const Icon(Icons.drive_file_move_outlined, size: 16),
+              label: const Text('Move folder'),
             ),
             if (isCustom) ...[
               const SizedBox(width: XSpace.sm),
               TextButton(
-                onPressed: () => _apply(context, ref, null),
-                child: const Text('Use the default'),
+                onPressed: busy ? null : () => _moveToDefault(context, ref),
+                child: const Text('Move back to the default'),
               ),
             ],
           ],
@@ -352,38 +356,205 @@ class _LibraryFolder extends ConsumerWidget {
       dialogTitle: 'Choose a folder for the XPlay library',
     );
     if (chosen == null || !context.mounted) return;
-    await _apply(context, ref, chosen);
+    await _confirmAndMove(context, ref, chosen);
   }
 
-  Future<void> _apply(
+  Future<void> _moveToDefault(BuildContext context, WidgetRef ref) async {
+    final destination = await MediaStore.defaultRootPath();
+    if (!context.mounted) return;
+    await _confirmAndMove(context, ref, destination);
+  }
+
+  /// Says what is about to happen, then does it.
+  ///
+  /// The confirmation is worth a click: a move of a large library takes a
+  /// while, and the folder the file picker returns is not always the one the
+  /// user thought they had highlighted.
+  Future<void> _confirmAndMove(
     BuildContext context,
     WidgetRef ref,
-    String? path,
+    String destination,
   ) async {
-    ref
-        .read(settingsControllerProvider)
-        .update((current) => current.copyWith(mediaRootOverride: path));
-    if (!context.mounted) return;
-    await showDialog<void>(
+    final storage = ref.read(servicesProvider).storage;
+    if (p.equals(storage.root.path, destination)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('The library is already there')),
+      );
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Restart XPlay to finish'),
+        title: const Text('Move the library?'),
         content: Text(
-          path == null
-              ? 'The library will go back to its default folder when XPlay '
-                  'next starts. Move the existing folder\'s contents there '
-                  'before restarting, or the tracks will look missing.'
-              : 'The library will be read from:\n\n$path\n\nCopy the contents '
-                  'of the old folder there before restarting, or the tracks '
-                  'will look missing.',
+          'Everything in\n\n${storage.root.path}\n\nwill be moved to\n\n'
+          '$destination\n\nPlayback and downloads pause while it runs, and '
+          'nothing is deleted until its copy has arrived.',
         ),
         actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Got it'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Move'),
           ),
         ],
       ),
+    );
+    if (confirmed != true || !context.mounted) return;
+
+    final result = await showDialog<_MoveResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _MoveProgressDialog(destination: destination),
+    );
+    if (result == null || !context.mounted) return;
+
+    // Artwork is drawn from absolute paths resolved when the widget built, so
+    // the lists need to be told to resolve them again.
+    invalidateLibraryFrom(ref);
+
+    final failure = result.failure;
+    if (failure != null) {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(failure.message),
+          content: Text(failure.hint ?? ''),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          switch (result.outcome) {
+            MoveOutcome.moved => 'Library moved to $destination',
+            MoveOutcome.cancelled =>
+              'Move cancelled — the library is still where it was',
+            _ => 'The library is already there',
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// What a finished move has to tell the screen that started it.
+class _MoveResult {
+  const _MoveResult({this.outcome, this.failure});
+
+  final MoveOutcome? outcome;
+  final XPlayFailure? failure;
+}
+
+/// Runs the move and shows how far along it is.
+///
+/// The dialog owns the move rather than being shown alongside one: a move that
+/// finished before its dialog appeared would otherwise leave the dialog up
+/// with nothing left to close it.
+class _MoveProgressDialog extends ConsumerStatefulWidget {
+  const _MoveProgressDialog({required this.destination});
+
+  final String destination;
+
+  @override
+  ConsumerState<_MoveProgressDialog> createState() =>
+      _MoveProgressDialogState();
+}
+
+class _MoveProgressDialogState extends ConsumerState<_MoveProgressDialog> {
+  @override
+  void initState() {
+    super.initState();
+    // After the first frame, so the dialog is on screen before the work that
+    // it is reporting on begins.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _run());
+  }
+
+  Future<void> _run() async {
+    final relocator = ref.read(libraryRelocatorProvider);
+    _MoveResult result;
+    try {
+      result = _MoveResult(outcome: await relocator.moveTo(widget.destination));
+    } on XPlayFailure catch (failure) {
+      result = _MoveResult(failure: failure);
+    } on Object catch (error, stackTrace) {
+      log.error('storage', 'library move failed', error, stackTrace);
+      result = _MoveResult(
+        failure: StorageFailure.moveFailed(
+          path: ref.read(servicesProvider).storage.root.path,
+          cause: error,
+          stackTrace: stackTrace,
+        ),
+      );
+    }
+    if (mounted) Navigator.pop(context, result);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final progress = ref.watch(libraryRelocatorProvider).progress;
+    final measuring = progress == null || progress.stage == MoveStage.measuring;
+
+    return AlertDialog(
+      title: const Text('Moving the library'),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.destination,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: XSpace.md),
+            LinearProgressIndicator(value: progress?.fraction),
+            const SizedBox(height: XSpace.sm),
+            Text(
+              measuring
+                  ? 'Working out what there is to move…'
+                  : '${progress.filesDone} of ${progress.filesTotal} files  ·  '
+                      '${Fmt.bytes(progress.bytesDone)} of '
+                      '${Fmt.bytes(progress.bytesTotal)}',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 2),
+            // Fixed height, so the dialog does not jitter as file names of
+            // different lengths go past.
+            SizedBox(
+              height: 18,
+              child: Text(
+                progress?.stage == MoveStage.finishing
+                    ? 'Tidying up…'
+                    : progress?.currentFile ?? '',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: progress?.stage == MoveStage.moving
+              ? ref.read(libraryRelocatorProvider).cancel
+              : null,
+          child: const Text('Cancel'),
+        ),
+      ],
     );
   }
 }

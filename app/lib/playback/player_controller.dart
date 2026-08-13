@@ -132,6 +132,43 @@ class PlayerController extends ChangeNotifier {
     );
   }
 
+  /// Lets go of the file the engine has open, and hands back the way to pick
+  /// it up again.
+  ///
+  /// Windows refuses to rename or delete a file that any process has open, so
+  /// moving the library folder while a track is loaded would fail on exactly
+  /// one file — the one the user is listening to. Rather than have that undo a
+  /// whole move, the file is released first and reopened afterwards, at the
+  /// same position and playing or paused as it was. The returned callback is
+  /// safe to run whatever happened in between: it resolves the path again, so
+  /// it opens wherever the file has ended up.
+  Future<Future<void> Function()> suspendForFileMove() async {
+    final track = _currentTrack;
+    if (track == null) return () async {};
+
+    final wasPlaying = _engineStatus.isPlaying;
+    final resumeAt = position;
+    await _engine.stop();
+
+    return () async {
+      final path = _library.audioPath(track);
+      if (path == null) {
+        log.warn(_tag, 'could not reopen ${track.title} after the move');
+        return;
+      }
+      try {
+        await _engine.load(
+          path,
+          startAt: _clipStart + resumeAt,
+          title: track.title,
+        );
+        if (wasPlaying) await _engine.play();
+      } on XPlayFailure catch (failure) {
+        lastFailure.value = failure;
+      }
+    };
+  }
+
   // ------------------------------------------------------------- transport
 
   /// The playlist the current queue was started from, or null.

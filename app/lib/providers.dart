@@ -5,6 +5,7 @@ import 'app_services.dart';
 import 'data/repositories/library_repository.dart';
 import 'data/settings/app_settings.dart';
 import 'data/settings/settings_controller.dart';
+import 'data/storage/library_relocator.dart';
 import 'downloads/download_manager.dart';
 import 'imports/import_service.dart';
 import 'playback/player_controller.dart';
@@ -151,6 +152,10 @@ final libraryStatsProvider = Provider<LibraryStats>((ref) {
   ref.watch(libraryChangedProvider);
   return ref.watch(libraryProvider).stats();
 });
+
+final libraryRelocatorProvider = ChangeNotifierProvider<LibraryRelocator>(
+  (ref) => ref.watch(servicesProvider).relocator,
+);
 
 final downloadManagerProvider = ChangeNotifierProvider<DownloadManager>(
   (ref) => ref.watch(servicesProvider).downloadManager,

@@ -13,16 +13,30 @@ import '../../core/ids.dart';
 /// *relative* to that root. That is what lets the whole library be moved to
 /// another drive, or restored on a second machine, without rewriting rows.
 class MediaStore {
-  MediaStore._(this.root);
+  MediaStore._(this._root);
 
   /// Absolute path of the media root.
-  final Directory root;
+  ///
+  /// Not final: the library can be moved while the app is running, and every
+  /// caller resolves paths through [absolutePath] at the moment it needs them
+  /// rather than holding an absolute path of its own. Retargeting the store is
+  /// therefore all it takes for the rest of the app to follow the files —
+  /// see [retarget].
+  Directory get root => _root;
+  Directory _root;
 
   static const String _tag = 'storage';
 
   static const String _audioDir = 'audio';
   static const String _artworkDir = 'artwork';
   static const String _tempDir = 'partial';
+
+  /// The directories that hold the library itself and travel with it.
+  ///
+  /// Deliberately not "everything under the root": `library.db` sits in the
+  /// default root and is open for the life of the process, and the partial
+  /// directory holds downloads that are worth restarting rather than moving.
+  static const List<String> movableDirectories = [_audioDir, _artworkDir];
 
   /// Opens the store, creating the directory tree if needed.
   ///
@@ -33,13 +47,31 @@ class MediaStore {
     if (overrideRoot != null && overrideRoot.trim().isNotEmpty) {
       base = Directory(overrideRoot);
     } else {
-      base = Directory(p.join(await _defaultRoot(), 'XPlay'));
+      base = Directory(await defaultRootPath());
     }
 
     final store = MediaStore._(base);
     await store._ensureDirectories();
     log.info(_tag, 'media root: ${base.path}');
     return store;
+  }
+
+  /// Where the library lives when the user has not chosen anywhere else.
+  ///
+  /// Public because Settings has to be able to say what "the default" is, and
+  /// because a move that lands exactly there should clear the override rather
+  /// than pin the library to a path that happens to match today.
+  static Future<String> defaultRootPath() async =>
+      p.join(await _defaultRoot(), 'XPlay');
+
+  /// Points the store at [path], which must already hold the library.
+  ///
+  /// Only the move in `LibraryRelocator` should call this: on its own it makes
+  /// every path in the database resolve somewhere the files are not.
+  Future<void> retarget(String path) async {
+    _root = Directory(path);
+    await _ensureDirectories();
+    log.info(_tag, 'media root is now ${_root.path}');
   }
 
   static Future<String> _defaultRoot() async {

@@ -13,6 +13,7 @@ import 'data/db/track_dao.dart';
 import 'data/repositories/library_repository.dart';
 import 'data/settings/app_settings.dart';
 import 'data/settings/settings_controller.dart';
+import 'data/storage/library_relocator.dart';
 import 'data/storage/media_store.dart';
 import 'downloads/download_manager.dart';
 import 'imports/import_service.dart';
@@ -44,6 +45,7 @@ class AppServices {
     required this.downloadManager,
     required this.imports,
     required this.sync,
+    required this.relocator,
   });
 
   /// Assembles a container from parts a test already built.
@@ -84,6 +86,12 @@ class AppServices {
         downloadManager: downloadManager,
         imports: imports,
         sync: sync,
+        relocator: LibraryRelocator(
+          storage: storage,
+          settings: settings,
+          player: player,
+          downloads: downloadManager,
+        ),
       );
 
   final AppDatabase database;
@@ -107,6 +115,9 @@ class AppServices {
   /// Talks to the self-hosted server. Metadata only; audio never leaves the
   /// device.
   final SyncService sync;
+
+  /// Moves the library folder to another place on disk.
+  final LibraryRelocator relocator;
 
   static const String _tag = 'boot';
 
@@ -229,6 +240,12 @@ class AppServices {
       downloadManager: downloadManager,
       imports: imports,
       sync: sync,
+      relocator: LibraryRelocator(
+        storage: storage,
+        settings: settings,
+        player: player,
+        downloads: downloadManager,
+      ),
     );
   }
 
@@ -236,6 +253,7 @@ class AppServices {
   Future<void> shutdown() async {
     log.info(_tag, 'shutting down');
     settings.flush();
+    relocator.dispose();
     await mediaControls.stop();
     sync.dispose();
     imports.close();
