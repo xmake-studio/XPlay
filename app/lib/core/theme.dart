@@ -216,6 +216,16 @@ abstract final class XSpace {
 
   /// Below this width the app switches to the mobile layout.
   static const double compactBreakpoint = 720;
+
+  /// The width a screen actually has: the window, less the rail beside it.
+  ///
+  /// A screen that asks the window how wide it is gets an answer 216 pixels
+  /// too generous on every desktop layout, which is how header rows came to
+  /// overflow on windows only a little over the breakpoint.
+  static double contentWidth(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    return width >= compactBreakpoint ? width - railWidth : width;
+  }
 }
 
 abstract final class XRadius {

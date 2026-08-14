@@ -287,6 +287,76 @@ class _TimeLabel extends StatelessWidget {
 class _RightControls extends ConsumerWidget {
   const _RightControls();
 
+  /// The square each icon sits in.
+  ///
+  /// Material's default is 48, and four of those plus the volume control need
+  /// more than the right third of the bar has on any window narrower than
+  /// about 1150 — so the row overflowed on every medium-width window instead of
+  /// tightening.
+  static const double buttonSize = 34;
+
+  static const double _volumeIconWidth = 17;
+  static const double _iconsWidth = 4 * buttonSize + _volumeIconWidth;
+
+  /// The slider's full width, and the width below which it is dropped.
+  ///
+  /// A slider a thumb-and-a-half wide is not a control anybody can aim at, and
+  /// the icon beside it still says whether sound is on. The full player carries
+  /// a volume slider of its own for the windows too narrow to keep this one.
+  static const double _sliderWidth = 92;
+  static const double _minSliderWidth = 56;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => LayoutBuilder(
+        builder: (context, constraints) {
+          final room = constraints.maxWidth - _iconsWidth;
+          return _Controls(
+            sliderWidth: room < _minSliderWidth
+                ? null
+                : (room < _sliderWidth ? room : _sliderWidth),
+          );
+        },
+      );
+}
+
+/// A button that is the size it draws rather than a phone's touch target.
+class _BarIconButton extends StatelessWidget {
+  const _BarIconButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+  });
+
+  final String tooltip;
+  final Widget icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        iconSize: 17,
+        padding: EdgeInsets.zero,
+        // Without this Material wraps the button in a 48-pixel touch target
+        // regardless of the constraints below, and the row is 14 pixels wider
+        // per button than it measures.
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        constraints: const BoxConstraints.tightFor(
+          width: _RightControls.buttonSize,
+          height: _RightControls.buttonSize,
+        ),
+        tooltip: tooltip,
+        onPressed: onPressed,
+        icon: icon,
+      );
+}
+
+class _Controls extends ConsumerWidget {
+  const _Controls({required this.sliderWidth});
+
+  /// Width for the volume slider, or null to leave it out.
+  final double? sliderWidth;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final player = ref.watch(playerProvider);
@@ -296,50 +366,57 @@ class _RightControls extends ConsumerWidget {
       children: [
         // The tooltip names the mode that is on, and the icon differs per
         // mode: "shuffle is on somehow" was all this could previously say.
-        PopupMenuButton<ShuffleMode>(
-          tooltip: player.shuffle.label,
-          initialValue: player.shuffle,
-          onSelected: player.setShuffle,
-          icon: Icon(
-            player.shuffle.icon,
-            size: 17,
-            color:
-                player.shuffle.isOn ? context.colors.accent : context.colors.textTertiary,
-          ),
-          itemBuilder: (context) => [
-            for (final mode in ShuffleMode.values)
-              PopupMenuItem(
-                value: mode,
-                child: Row(
-                  children: [
-                    Icon(
-                      mode.icon,
-                      size: 16,
-                      color: mode == player.shuffle
-                          ? context.colors.accent
-                          : context.colors.textTertiary,
-                    ),
-                    const SizedBox(width: XSpace.md),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(mode.label),
-                          Text(
-                            mode.blurb,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
+        // Sized from the outside, because `constraints` on a PopupMenuButton
+        // belongs to the menu it opens rather than to the button that opens it.
+        SizedBox(
+          width: _RightControls.buttonSize,
+          height: _RightControls.buttonSize,
+          child: PopupMenuButton<ShuffleMode>(
+            tooltip: player.shuffle.label,
+            initialValue: player.shuffle,
+            onSelected: player.setShuffle,
+            padding: EdgeInsets.zero,
+            iconSize: 17,
+            icon: Icon(
+              player.shuffle.icon,
+              size: 17,
+              color:
+                  player.shuffle.isOn ? context.colors.accent : context.colors.textTertiary,
+            ),
+            itemBuilder: (context) => [
+              for (final mode in ShuffleMode.values)
+                PopupMenuItem(
+                  value: mode,
+                  child: Row(
+                    children: [
+                      Icon(
+                        mode.icon,
+                        size: 16,
+                        color: mode == player.shuffle
+                            ? context.colors.accent
+                            : context.colors.textTertiary,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: XSpace.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(mode.label),
+                            Text(
+                              mode.blurb,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
-        IconButton(
-          iconSize: 17,
+        _BarIconButton(
           tooltip: player.repeat.label,
           onPressed: player.cycleRepeat,
           icon: Icon(
@@ -352,8 +429,7 @@ class _RightControls extends ConsumerWidget {
         // Other versions used to live only behind the full player's app bar,
         // three interactions deep. It is a per-track action like the effects
         // panel beside it, and belongs where the track is.
-        IconButton(
-          iconSize: 17,
+        _BarIconButton(
           tooltip: 'Other versions',
           onPressed: player.currentTrack == null
               ? null
@@ -363,8 +439,7 @@ class _RightControls extends ConsumerWidget {
             color: context.colors.textTertiary,
           ),
         ),
-        IconButton(
-          iconSize: 17,
+        _BarIconButton(
           tooltip: 'Effects',
           onPressed: () => showEffectsSheet(context),
           icon: Icon(
@@ -374,14 +449,17 @@ class _RightControls extends ConsumerWidget {
                 : context.colors.textTertiary,
           ),
         ),
-        const _VolumeControl(),
+        _VolumeControl(sliderWidth: sliderWidth),
       ],
     );
   }
 }
 
 class _VolumeControl extends ConsumerWidget {
-  const _VolumeControl();
+  const _VolumeControl({required this.sliderWidth});
+
+  /// Width for the slider, or null to show the icon on its own.
+  final double? sliderWidth;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -389,6 +467,7 @@ class _VolumeControl extends ConsumerWidget {
     final curve = player.volumeCurve;
 
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
         Icon(
           player.volume <= 0
@@ -399,24 +478,27 @@ class _VolumeControl extends ConsumerWidget {
           size: 17,
           color: context.colors.textTertiary,
         ),
-        SizedBox(
-          width: 92,
-          child: Tooltip(
-            // The number that actually matters is the attenuation, so show it.
-            message: '${curve.formatDecibels(player.volume)} '
-                '(${curve.percentFor(player.volume)}%)',
-            child: SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                trackHeight: 3,
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
-              ),
-              child: Slider(
-                value: player.volume,
-                onChanged: player.setVolume,
+        if (sliderWidth != null)
+          SizedBox(
+            width: sliderWidth,
+            child: Tooltip(
+              // The number that actually matters is the attenuation, so show
+              // it.
+              message: '${curve.formatDecibels(player.volume)} '
+                  '(${curve.percentFor(player.volume)}%)',
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape:
+                      const RoundSliderThumbShape(enabledThumbRadius: 5),
+                ),
+                child: Slider(
+                  value: player.volume,
+                  onChanged: player.setVolume,
+                ),
               ),
             ),
           ),
-        ),
       ],
     );
   }
