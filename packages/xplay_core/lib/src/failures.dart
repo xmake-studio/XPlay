@@ -170,6 +170,13 @@ final class SourceFailure extends XPlayFailure {
             'automatically. If it keeps happening, try again in a few minutes.',
       );
 
+  /// The user asked to test a YouTube session before configuring one.
+  factory SourceFailure.noSession() => SourceFailure._(
+        code: 'source.no_session',
+        message: 'No YouTube session is configured.',
+        hint: 'Choose an exported cookies.txt file first.',
+      );
+
   factory SourceFailure.regionBlocked({required String title}) =>
       SourceFailure._(
         code: 'source.region_blocked',

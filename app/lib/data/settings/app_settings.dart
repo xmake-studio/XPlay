@@ -26,6 +26,39 @@ enum AppThemeMode {
       );
 }
 
+/// How hard the bulk download queue is allowed to pull.
+///
+/// Expressed as a multiple of the speed the track would play at, because that
+/// is the thing YouTube can actually see: a transfer running at many hundreds
+/// of times realtime is not a shape playback ever produces. The queue spends
+/// its slack on looking ordinary — nobody is waiting on any one track of a
+/// thousand — and a track the user clicked is never paced at all.
+enum BulkPace {
+  patient('Patient', 3),
+  balanced('Balanced', 6),
+  fast('Fast', 12),
+
+  /// No pacing. What the app did before, kept because a small library on a
+  /// forgiving connection never needed any of this.
+  unlimited('Full speed', 0);
+
+  const BulkPace(this.label, this.multiplier);
+
+  final String label;
+
+  /// Times realtime. Zero means unpaced.
+  final double multiplier;
+
+  String get describe => multiplier == 0
+      ? 'Downloads as fast as the connection allows'
+      : '${multiplier.toInt()}× playback speed for imports';
+
+  static BulkPace fromName(String? name) => BulkPace.values.firstWhere(
+        (pace) => pace.name == name,
+        orElse: () => BulkPace.balanced,
+      );
+}
+
 /// Everything the app remembers between launches.
 ///
 /// One immutable object rather than scattered keys: the whole thing is read
@@ -57,6 +90,9 @@ class AppSettings {
     this.spotifyClientId,
     this.spotifyClientSecret,
     this.spotifyRefreshToken,
+    this.youtubeCookiesPath,
+    this.bulkPace = BulkPace.balanced,
+    this.learnedSpacing = const {},
   });
 
   /// Stable per-install identifier used by the sync server.
@@ -114,6 +150,27 @@ class AppSettings {
   /// from their Spotify account page at any time.
   final String? spotifyRefreshToken;
 
+  /// Path to a Netscape-format `cookies.txt` holding a YouTube sign-in.
+  ///
+  /// A path rather than the cookies themselves: the file is re-read at startup
+  /// and whenever it is changed, so refreshing the session is a re-export
+  /// rather than a re-import, and the credentials never sit in the settings
+  /// row waiting to be synced somewhere they should not go.
+  final String? youtubeCookiesPath;
+
+  final BulkPace bulkPace;
+
+  /// Request spacing the rate governor has learned, in milliseconds per
+  /// provider.
+  ///
+  /// Kept across launches because it was learned by being refused, and
+  /// starting from nothing every time means rediscovering today's limit the
+  /// same expensive way.
+  final Map<String, int> learnedSpacing;
+
+  bool get hasYoutubeSession =>
+      youtubeCookiesPath != null && youtubeCookiesPath!.trim().isNotEmpty;
+
   /// Whether an account has been connected, which is what Liked Songs needs.
   ///
   /// Only the client id matters besides: PKCE deliberately does not use the
@@ -159,6 +216,9 @@ class AppSettings {
     Object? spotifyClientId = _unset,
     Object? spotifyClientSecret = _unset,
     Object? spotifyRefreshToken = _unset,
+    Object? youtubeCookiesPath = _unset,
+    BulkPace? bulkPace,
+    Map<String, int>? learnedSpacing,
   }) =>
       AppSettings(
         deviceId: deviceId,
@@ -196,6 +256,11 @@ class AppSettings {
         spotifyRefreshToken: spotifyRefreshToken == _unset
             ? this.spotifyRefreshToken
             : spotifyRefreshToken as String?,
+        youtubeCookiesPath: youtubeCookiesPath == _unset
+            ? this.youtubeCookiesPath
+            : youtubeCookiesPath as String?,
+        bulkPace: bulkPace ?? this.bulkPace,
+        learnedSpacing: learnedSpacing ?? this.learnedSpacing,
       );
 
   Map<String, Object?> toJson() => {
@@ -224,6 +289,10 @@ class AppSettings {
           'spotifyClientSecret': spotifyClientSecret,
         if (spotifyRefreshToken != null)
           'spotifyRefreshToken': spotifyRefreshToken,
+        if (youtubeCookiesPath != null)
+          'youtubeCookiesPath': youtubeCookiesPath,
+        'bulkPace': bulkPace.name,
+        if (learnedSpacing.isNotEmpty) 'learnedSpacing': learnedSpacing,
       };
 
   static AppSettings fromJson(Map<String, Object?> json) => AppSettings(
@@ -264,6 +333,16 @@ class AppSettings {
         spotifyClientId: json['spotifyClientId'] as String?,
         spotifyClientSecret: json['spotifyClientSecret'] as String?,
         spotifyRefreshToken: json['spotifyRefreshToken'] as String?,
+        youtubeCookiesPath: json['youtubeCookiesPath'] as String?,
+        bulkPace: BulkPace.fromName(json['bulkPace'] as String?),
+        learnedSpacing: switch (json['learnedSpacing']) {
+          final Map<Object?, Object?> map => {
+              for (final entry in map.entries)
+                if (entry.key is String && entry.value is num)
+                  entry.key! as String: (entry.value! as num).toInt(),
+            },
+          _ => const {},
+        },
       );
 
   /// Defaults for a fresh install.

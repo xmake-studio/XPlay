@@ -12,6 +12,7 @@ import '../core/app_log.dart';
 import 'source_models.dart';
 import 'title_parser.dart';
 import 'track_source.dart';
+import 'youtube_session.dart';
 
 /// YouTube, via a pure-Dart extractor.
 ///
@@ -45,10 +46,41 @@ import 'track_source.dart';
 ///    (`ANDROID_VR`) is the one whose URLs still serve a whole file, and it
 ///    only answers at all when the player request carries a visitor id — which
 ///    is why [_visitorId] exists.
+///
+/// ## Signing in
+///
+/// Everything above describes the anonymous path, which is still the default
+/// and still the fallback. When the user has supplied a cookies file, requests
+/// go out as the `TVHTML5` client carrying that session instead.
+///
+/// The client swap is not optional: `ANDROID_VR` does not work with logged-in
+/// cookies at all — yt-dlp switches to its `tv`/`web` clients for exactly this
+/// reason — so sending the session on the headset client would be worse than
+/// sending nothing. Search and details always use the session when there is
+/// one, because those are plain JSON and cannot fail in an interesting way.
+/// [_manifest] tries it *first* and keeps the anonymous headset attempt behind
+/// it, because stream URLs are where a client difference actually bites, and a
+/// session that turns out not to serve whole files must not cost the user the
+/// path that already worked.
 class YoutubeSource implements AudioSource {
-  YoutubeSource({http.Client? httpClient}) : _injectedHttp = httpClient;
+  YoutubeSource({http.Client? httpClient, YoutubeSessionStore? sessions})
+      : _injectedHttp = httpClient,
+        _sessions = sessions;
 
   static const String _tag = 'youtube';
+
+  /// Where the current session comes from, or null for an install that has
+  /// never been given cookies.
+  ///
+  /// Asked on every request rather than read once, so replacing the cookies
+  /// file applies to the next request instead of the next launch.
+  final YoutubeSessionStore? _sessions;
+
+  /// The user's signed-in session, or null to stay anonymous.
+  YoutubeSession? get _session => _sessions?.session;
+
+  /// Whether requests should carry a session.
+  bool get _signedIn => _session != null;
 
   /// Supplied by a test that wants to see the requests. Never closed here —
   /// whoever passed it in owns it.
@@ -109,16 +141,16 @@ class YoutubeSource implements AudioSource {
   static const String _videosOnly = 'EgIQAQ%3D%3D';
 
   Future<List<SourceTrack>> _innerTubeSearch(String query, int limit) async {
-    final visitorId = await _visitorData();
+    final identity = await _identity();
     final response = await _http
         .post(
           Uri.parse(_searchEndpoint),
           headers: {
             'Content-Type': 'application/json',
-            ..._headsetHeaders(visitorId),
+            ...identity.headers,
           },
           body: jsonEncode({
-            'context': {'client': _headsetContext(visitorId)},
+            'context': {'client': identity.client},
             'query': query,
             'params': _videosOnly,
           }),
@@ -283,16 +315,16 @@ class YoutubeSource implements AudioSource {
   }
 
   Future<SourceTrack> _requestPlayerDetails(String videoId) async {
-    final visitorId = await _visitorData();
+    final identity = await _identity();
     final response = await _http
         .post(
           Uri.parse(_playerEndpoint),
           headers: {
             'Content-Type': 'application/json',
-            ..._headsetHeaders(visitorId),
+            ...identity.headers,
           },
           body: jsonEncode({
-            'context': {'client': _headsetContext(visitorId)},
+            'context': {'client': identity.client},
             'videoId': videoId,
             'contentCheckOk': true,
             'racyCheckOk': true,
@@ -446,6 +478,7 @@ class YoutubeSource implements AudioSource {
 
     for (var attempt = 0; attempt < 2; attempt++) {
       final clients = <yt.YoutubeApiClient>[
+        if (_signedIn) _sessionClient(),
         await _headsetClient(),
         if (attempt > 0) ...[
           yt.YoutubeApiClient.androidSdkless,
@@ -508,6 +541,103 @@ class YoutubeSource implements AudioSource {
         'User-Agent': _headsetUserAgent,
         'X-Goog-Visitor-Id': ?visitorId,
       };
+
+  /// The `context.client` block and headers this install may use right now.
+  ///
+  /// One place decides anonymous-or-signed-in, so a request cannot end up
+  /// describing itself as one client while authenticating as another — which
+  /// is not a hypothetical, it is the exact mistake `ANDROID_VR` plus cookies
+  /// would be.
+  Future<({Map<String, Object?> client, Map<String, String> headers})>
+      _identity() async {
+    final session = _session;
+    if (session != null) {
+      // No visitor id: that is how an anonymous caller is recognised across
+      // requests, and a signed-in one is recognised by the session instead.
+      return (client: _tvContext, headers: session.headers());
+    }
+
+    final visitorId = await _visitorData();
+    return (
+      client: _headsetContext(visitorId),
+      headers: _headsetHeaders(visitorId),
+    );
+  }
+
+  /// The TV client's `context.client`, borrowed from the extractor.
+  ///
+  /// Read off the library's own constant rather than copied out: YouTube
+  /// retires client versions, and a literal here would be a second place to
+  /// remember to update — which is a bug that shows up months later as
+  /// "downloads stopped working" and nowhere near this file.
+  static final Map<String, Object?> _tvContext =
+      ((yt.YoutubeApiClient.tv.payload['context'] as Map)['client'] as Map)
+          .cast<String, Object?>();
+
+  /// The TV client, carrying the user's session.
+  ///
+  /// Built per call because the session's authorisation header is a hash over
+  /// the current second and is refused once it ages out.
+  yt.YoutubeApiClient _sessionClient() => yt.YoutubeApiClient(
+        yt.YoutubeApiClient.tv.payload,
+        yt.YoutubeApiClient.tv.apiUrl,
+        headers: {
+          ...yt.YoutubeApiClient.tv.headers,
+          ...?_session?.headers(),
+        },
+      );
+
+  /// Proves the configured session actually works, for the settings screen.
+  ///
+  /// Deliberately without the anonymous fallback [_manifest] has. That
+  /// fallback is right in normal use and useless in a test: a broken session
+  /// would quietly succeed on the headset client and the user would be told
+  /// their cookies were fine. This asks as the signed-in client and reports
+  /// whatever comes back.
+  ///
+  /// [videoId] is a video Google has hosted since 2009 and is not going to
+  /// delete, so a failure here is about the session rather than the video.
+  Future<void> verifySession({String videoId = 'jNQXAC9IVRw'}) async {
+    if (_session == null) throw SourceFailure.noSession();
+    await _guard('check this YouTube session', () async {
+      final response = await _http
+          .post(
+            Uri.parse(_playerEndpoint),
+            headers: {
+              'Content-Type': 'application/json',
+              ...?_session?.headers(),
+            },
+            body: jsonEncode({
+              'context': {'client': _tvContext},
+              'videoId': videoId,
+              'contentCheckOk': true,
+              'racyCheckOk': true,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      if (response.statusCode != 200) {
+        throw HttpException(
+          'player endpoint answered ${response.statusCode}',
+          uri: Uri.parse(_playerEndpoint),
+        );
+      }
+
+      final root = jsonDecode(response.body) as Map<String, Object?>;
+      final status = root['playabilityStatus'] as Map<String, Object?>?;
+      final state = status?['status'] as String?;
+      if (state != null && state != 'OK') {
+        throw _playabilityFailure(
+          state,
+          status?['reason'] as String? ?? '',
+          videoId,
+        );
+      }
+      if (root['videoDetails'] == null) {
+        throw SourceFailure.extractorBroken(source: 'YouTube');
+      }
+    });
+  }
 
   /// The InnerTube client whose stream URLs still serve whole files.
   Future<yt.YoutubeApiClient> _headsetClient() async {

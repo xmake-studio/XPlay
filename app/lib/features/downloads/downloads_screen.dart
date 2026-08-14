@@ -90,6 +90,14 @@ class DownloadsScreen extends ConsumerWidget {
           const Padding(
             padding: EdgeInsets.fromLTRB(XSpace.lg, 0, XSpace.lg, XSpace.md),
             child: _RateLimitNotice(),
+          )
+        // A deliberately slow queue and a stuck one look identical, and stuck
+        // is the reading people reach for. Saying the pace out loud is what
+        // makes it legible as a decision.
+        else if (manager.isPacing)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(XSpace.lg, 0, XSpace.lg, XSpace.md),
+            child: _PaceNotice(text: manager.paceDescription),
           ),
         if (summary.progress != null)
           Padding(
@@ -116,6 +124,32 @@ class DownloadsScreen extends ConsumerWidget {
       ],
     );
   }
+}
+
+/// Says that the queue is going slowly on purpose.
+///
+/// Quieter than [_RateLimitNotice] on purpose too: nothing is wrong, nothing
+/// needs doing, and the only job here is to stop a patient queue from reading
+/// as a broken one.
+class _PaceNotice extends StatelessWidget {
+  const _PaceNotice({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Row(
+        children: [
+          Icon(Icons.speed_outlined, size: 15, color: context.colors.textTertiary),
+          const SizedBox(width: XSpace.sm),
+          Expanded(
+            child: Text(
+              '$text — imports are paced so YouTube does not start refusing. '
+              'Anything you click on downloads at full speed.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        ],
+      );
 }
 
 /// Explains a queue that has slowed itself down, and counts the wait out.

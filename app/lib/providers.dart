@@ -116,6 +116,33 @@ final playlistTracksProvider = Provider.family<List<Track>, String>((ref, id) {
   return ref.watch(libraryProvider).playlistTracks(id);
 });
 
+/// The filter currently applied to one playlist's view.
+///
+/// Per playlist rather than one shared filter: searching inside "Workout" and
+/// then opening "Focus" to find it silently showing three of its ninety tracks
+/// would be a filter the user never set on a list they did not filter.
+///
+/// The sort is left at the default and never used — a playlist is shown in
+/// playlist order, which is the user's own ordering and not something a filter
+/// bar should quietly replace.
+final playlistQueryProvider = StateProvider.family<LibraryQuery, String>(
+  (ref, id) => LibraryQuery.all,
+);
+
+/// A playlist's tracks, in playlist order, narrowed by [playlistQueryProvider].
+///
+/// Filtered rather than sorted: [LibraryQuery.apply] would reorder the list,
+/// and the order is the point of a playlist.
+final filteredPlaylistTracksProvider = Provider.family<List<Track>, String>((
+  ref,
+  id,
+) {
+  final tracks = ref.watch(playlistTracksProvider(id));
+  final query = ref.watch(playlistQueryProvider(id));
+  if (!query.hasFilters) return tracks;
+  return tracks.where(query.matches).toList();
+});
+
 /// Cover paths for a playlist's preview mosaic.
 ///
 /// Kept apart from [playlistTracksProvider] because the sidebar draws every
@@ -128,8 +155,10 @@ final playlistCoversProvider = Provider.family<List<String>, String>((ref, id) {
 });
 
 /// The playlists a track belongs to, for ticking the ones it is already in.
-final playlistsContainingProvider =
-    Provider.family<Set<String>, String>((ref, trackId) {
+final playlistsContainingProvider = Provider.family<Set<String>, String>((
+  ref,
+  trackId,
+) {
   ref.watch(libraryChangedProvider);
   return ref.watch(libraryProvider).playlistIdsContaining(trackId);
 });
@@ -172,9 +201,8 @@ final importServiceProvider = Provider<ImportService>(
 /// Built here rather than in [AppServices] because it holds nothing but a
 /// token: no sockets, no timers, nothing to dispose.
 final spotifyAccountProvider = Provider<SpotifyAccountService>(
-  (ref) => SpotifyAccountService(
-    settings: ref.watch(settingsControllerProvider),
-  ),
+  (ref) =>
+      SpotifyAccountService(settings: ref.watch(settingsControllerProvider)),
 );
 
 final sourceRegistryProvider = Provider<SourceRegistry>(
@@ -191,7 +219,8 @@ final syncServiceProvider = ChangeNotifierProvider<SyncService>(
 /// wholesale re-runs several times a second. Narrowing to the id keeps the
 /// providers below from doing that work when nothing they care about moved.
 final currentTrackIdProvider = Provider<String?>(
-  (ref) => ref.watch(playerProvider.select((player) => player.currentTrack?.id)),
+  (ref) =>
+      ref.watch(playerProvider.select((player) => player.currentTrack?.id)),
 );
 
 /// The playing track as the *library* currently has it.

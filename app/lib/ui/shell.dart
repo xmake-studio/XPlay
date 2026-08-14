@@ -43,33 +43,36 @@ class AppShell extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final section = ref.watch(selectedSectionProvider);
-    final isWide =
-        MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
+    final isWide = MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
 
     const screens = IndexedStackScreens();
 
     return FailureListener(
       child: Scaffold(
+        // The transport is the Scaffold's bottom bar rather than the last row
+        // of the body, because that is what makes Material float a snack bar
+        // *above* it. As a plain column child it was simply the thing nearest
+        // the bottom edge, so every "Downloading from…" message landed square
+        // on top of play, next and the scrubber for four seconds.
+        bottomNavigationBar: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Divider(height: 1),
+            const PlayerBar(),
+            if (!isWide) _BottomNav(section: section),
+          ],
+        ),
         body: SafeArea(
           bottom: false,
-          child: Column(
-            children: [
-              Expanded(
-                child: isWide
-                    ? const Row(
-                        children: [
-                          _Sidebar(),
-                          VerticalDivider(width: 1),
-                          Expanded(child: screens),
-                        ],
-                      )
-                    : screens,
-              ),
-              const Divider(height: 1),
-              const PlayerBar(),
-              if (!isWide) _BottomNav(section: section),
-            ],
-          ),
+          child: isWide
+              ? const Row(
+                  children: [
+                    _Sidebar(),
+                    VerticalDivider(width: 1),
+                    Expanded(child: screens),
+                  ],
+                )
+              : screens,
         ),
       ),
     );
@@ -82,15 +85,15 @@ class IndexedStackScreens extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => IndexedStack(
-        index: ref.watch(selectedSectionProvider).index,
-        children: const [
-          LibraryScreen(),
-          PlaylistsScreen(),
-          SearchScreen(),
-          DownloadsScreen(),
-          SettingsScreen(),
-        ],
-      );
+    index: ref.watch(selectedSectionProvider).index,
+    children: const [
+      LibraryScreen(),
+      PlaylistsScreen(),
+      SearchScreen(),
+      DownloadsScreen(),
+      SettingsScreen(),
+    ],
+  );
 }
 
 /// The desktop sidebar: the library, then every playlist.
@@ -200,8 +203,9 @@ class _ToolButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final colour =
-        selected ? context.colors.accent : context.colors.textSecondary;
+    final colour = selected
+        ? context.colors.accent
+        : context.colors.textSecondary;
 
     return SizedBox(
       width: 32,
@@ -270,31 +274,31 @@ class _PlaylistsHeading extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => Padding(
-        padding: const EdgeInsets.fromLTRB(XSpace.lg, 0, XSpace.sm, XSpace.xs),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                'PLAYLISTS',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-            ),
-            SizedBox(
-              width: 28,
-              height: 28,
-              child: IconButton(
-                tooltip: 'New playlist',
-                iconSize: 18,
-                style: _compactIconButton,
-                icon: const Icon(Icons.add),
-                onPressed: () => createPlaylistAndOpen(context, ref),
-              ),
-            ),
-          ],
+    padding: const EdgeInsets.fromLTRB(XSpace.lg, 0, XSpace.sm, XSpace.xs),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(
+            'PLAYLISTS',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.labelSmall,
+          ),
         ),
-      );
+        SizedBox(
+          width: 28,
+          height: 28,
+          child: IconButton(
+            tooltip: 'New playlist',
+            iconSize: 18,
+            style: _compactIconButton,
+            icon: const Icon(Icons.add),
+            onPressed: () => createPlaylistAndOpen(context, ref),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class _NoPlaylistsYet extends StatelessWidget {
@@ -302,13 +306,13 @@ class _NoPlaylistsYet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(XSpace.lg, XSpace.sm, XSpace.lg, 0),
-        child: Text(
-          'No playlists yet. Make one with +, or import a YouTube or Spotify '
-          'playlist with "Create a playlist" left on.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-      );
+    padding: const EdgeInsets.fromLTRB(XSpace.lg, XSpace.sm, XSpace.lg, 0),
+    child: Text(
+      'No playlists yet. Make one with +, or import a YouTube or Spotify '
+      'playlist with "Create a playlist" left on.',
+      style: Theme.of(context).textTheme.bodySmall,
+    ),
+  );
 }
 
 /// One playlist in the sidebar.
@@ -335,10 +339,9 @@ class _PlaylistNavRowState extends ConsumerState<_PlaylistNavRow> {
     final playlist = widget.playlist;
     final selected =
         ref.watch(selectedSectionProvider) == AppSection.playlists &&
-            ref.watch(openPlaylistProvider) == playlist.id;
+        ref.watch(openPlaylistProvider) == playlist.id;
 
-    final playing =
-        ref.watch(playingPlaylistIdProvider) == playlist.id;
+    final playing = ref.watch(playingPlaylistIdProvider) == playlist.id;
 
     return MouseRegion(
       onEnter: (_) => setState(() => _hovering = true),
@@ -347,86 +350,89 @@ class _PlaylistNavRowState extends ConsumerState<_PlaylistNavRow> {
         onRequested: (position) =>
             showPlaylistMenu(context, ref, playlist, position: position),
         child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: XSpace.sm, vertical: 1),
-        child: Material(
-          color: selected ? context.colors.accentWash : Colors.transparent,
-          borderRadius: XRadius.allMedium,
-          child: InkWell(
-            onTap: () => openPlaylist(ref, playlist.id),
+          padding: const EdgeInsets.symmetric(
+            horizontal: XSpace.sm,
+            vertical: 1,
+          ),
+          child: Material(
+            color: selected ? context.colors.accentWash : Colors.transparent,
             borderRadius: XRadius.allMedium,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: XSpace.sm),
-              child: Row(
-                children: [
-                  _NavCover(playlist: playlist, hovering: _hovering),
-                  const SizedBox(width: XSpace.sm),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                playlist.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: selected
-                                      ? FontWeight.w600
-                                      : FontWeight.w500,
-                                  color: selected
-                                      ? context.colors.accent
-                                      : context.colors.textPrimary,
+            child: InkWell(
+              onTap: () => openPlaylist(ref, playlist.id),
+              borderRadius: XRadius.allMedium,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: XSpace.sm),
+                child: Row(
+                  children: [
+                    _NavCover(playlist: playlist, hovering: _hovering),
+                    const SizedBox(width: XSpace.sm),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  playlist.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: selected
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color: selected
+                                        ? context.colors.accent
+                                        : context.colors.textPrimary,
+                                  ),
                                 ),
                               ),
-                            ),
-                            // The same marker the playing track wears, on the
-                            // playlist the queue was started from — so the one
-                            // you are listening to is findable in a sidebar of
-                            // forty without pressing play to find out.
-                            if (playing) ...[
-                              const SizedBox(width: XSpace.xs),
-                              PlayingBars(
-                                animate: ref.watch(isPlayingProvider),
-                                size: 11,
-                              ),
+                              // The same marker the playing track wears, on the
+                              // playlist the queue was started from — so the one
+                              // you are listening to is findable in a sidebar of
+                              // forty without pressing play to find out.
+                              if (playing) ...[
+                                const SizedBox(width: XSpace.xs),
+                                PlayingBars(
+                                  animate: ref.watch(isPlayingProvider),
+                                  size: 11,
+                                ),
+                              ],
                             ],
-                          ],
-                        ),
-                        Text(
-                          Fmt.count(playlist.length, 'track'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: context.colors.textTertiary,
                           ),
-                        ),
-                      ],
+                          Text(
+                            Fmt.count(playlist.length, 'track'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: context.colors.textTertiary,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  // Reserved whether or not the button is drawn: appearing on
-                  // hover must not shove the name sideways.
-                  SizedBox(
-                    width: 26,
-                    height: 26,
-                    child: _hovering
-                        ? PlaylistMenuButton(
-                            playlist: playlist,
-                            ref: ref,
-                            iconSize: 17,
-                            style: _compactIconButton,
-                          )
-                        : null,
-                  ),
-                ],
+                    // Reserved whether or not the button is drawn: appearing on
+                    // hover must not shove the name sideways.
+                    SizedBox(
+                      width: 26,
+                      height: 26,
+                      child: _hovering
+                          ? PlaylistMenuButton(
+                              playlist: playlist,
+                              ref: ref,
+                              iconSize: 17,
+                              style: _compactIconButton,
+                            )
+                          : null,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
         ),
       ),
     );
@@ -444,32 +450,32 @@ class _NavCover extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => SizedBox(
-        width: _size,
-        height: _size,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            PlaylistArtwork(playlist: playlist, size: _size),
-            if (hovering)
-              Tooltip(
-                message: 'Play',
-                child: Material(
-                  color: context.colors.scrim,
-                  borderRadius: XRadius.allSmall,
-                  child: InkWell(
-                    borderRadius: XRadius.allSmall,
-                    onTap: () => playPlaylist(ref, playlist.id),
-                    child: Icon(
-                      Icons.play_arrow,
-                      size: 20,
-                      color: context.colors.accent,
-                    ),
-                  ),
+    width: _size,
+    height: _size,
+    child: Stack(
+      fit: StackFit.expand,
+      children: [
+        PlaylistArtwork(playlist: playlist, size: _size),
+        if (hovering)
+          Tooltip(
+            message: 'Play',
+            child: Material(
+              color: context.colors.scrim,
+              borderRadius: XRadius.allSmall,
+              child: InkWell(
+                borderRadius: XRadius.allSmall,
+                onTap: () => playPlaylist(ref, playlist.id),
+                child: Icon(
+                  Icons.play_arrow,
+                  size: 20,
+                  color: context.colors.accent,
                 ),
               ),
-          ],
-        ),
-      );
+            ),
+          ),
+      ],
+    ),
+  );
 }
 
 class _Wordmark extends StatelessWidget {
@@ -477,34 +483,33 @@ class _Wordmark extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Row(
-        children: [
-          Container(
-            width: 22,
-            height: 22,
-            decoration: BoxDecoration(
-              color: context.colors.accent,
-              borderRadius: XRadius.allSmall,
-            ),
-            child: Icon(
-              Icons.graphic_eq,
-              size: 15,
-              color: context.colors.textOnAccent,
-            ),
-          ),
-          const SizedBox(width: XSpace.sm),
-          Flexible(
-            child: Text(
-              'XPlay',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context)
-                  .textTheme
-                  .titleMedium
-                  ?.copyWith(letterSpacing: -0.2),
-            ),
-          ),
-        ],
-      );
+    children: [
+      Container(
+        width: 22,
+        height: 22,
+        decoration: BoxDecoration(
+          color: context.colors.accent,
+          borderRadius: XRadius.allSmall,
+        ),
+        child: Icon(
+          Icons.graphic_eq,
+          size: 15,
+          color: context.colors.textOnAccent,
+        ),
+      ),
+      const SizedBox(width: XSpace.sm),
+      Flexible(
+        child: Text(
+          'XPlay',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(
+            context,
+          ).textTheme.titleMedium?.copyWith(letterSpacing: -0.2),
+        ),
+      ),
+    ],
+  );
 }
 
 class _RailItem extends StatelessWidget {
@@ -521,54 +526,50 @@ class _RailItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.symmetric(
-          horizontal: XSpace.sm,
-          vertical: 1,
-        ),
-        child: Material(
-          color: selected ? context.colors.accentWash : Colors.transparent,
-          borderRadius: XRadius.allMedium,
-          child: InkWell(
-            onTap: onTap,
-            borderRadius: XRadius.allMedium,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: XSpace.md,
-                vertical: 9,
+    padding: const EdgeInsets.symmetric(horizontal: XSpace.sm, vertical: 1),
+    child: Material(
+      color: selected ? context.colors.accentWash : Colors.transparent,
+      borderRadius: XRadius.allMedium,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: XRadius.allMedium,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: XSpace.md,
+            vertical: 9,
+          ),
+          child: Row(
+            children: [
+              Icon(
+                selected ? section.selectedIcon : section.icon,
+                size: 19,
+                color: selected
+                    ? context.colors.accent
+                    : context.colors.textSecondary,
               ),
-              child: Row(
-                children: [
-                  Icon(
-                    selected ? section.selectedIcon : section.icon,
-                    size: 19,
+              const SizedBox(width: XSpace.md),
+              // The rail is a fixed width, so at a large system font size
+              // a label has to give rather than run off the edge.
+              Expanded(
+                child: Text(
+                  section.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                     color: selected
                         ? context.colors.accent
                         : context.colors.textSecondary,
                   ),
-                  const SizedBox(width: XSpace.md),
-                  // The rail is a fixed width, so at a large system font size
-                  // a label has to give rather than run off the edge.
-                  Expanded(
-                    child: Text(
-                      section.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight:
-                            selected ? FontWeight.w600 : FontWeight.w500,
-                        color: selected
-                            ? context.colors.accent
-                            : context.colors.textSecondary,
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
-            ),
+            ],
           ),
         ),
-      );
+      ),
+    ),
+  );
 }
 
 class _BottomNav extends ConsumerWidget {
@@ -578,60 +579,60 @@ class _BottomNav extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) => Container(
-        decoration: BoxDecoration(
-          color: context.colors.surface,
-          border: Border(top: BorderSide(color: context.colors.divider)),
-        ),
-        child: SafeArea(
-          top: false,
-          child: Row(
-            children: [
-              for (final item in AppSection.values)
-                Expanded(
-                  child: InkWell(
-                    key: AppShell.navKeyFor(item),
-                    onTap: () {
-                      // Tapping Playlists while already inside one goes back
-                      // out to the list, which is where that tab points.
-                      if (item == AppSection.playlists &&
-                          section == AppSection.playlists) {
-                        closePlaylist(ref);
-                      }
-                      showSection(ref, item);
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: XSpace.sm),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            item == section ? item.selectedIcon : item.icon,
-                            size: 21,
-                            color: item == section
-                                ? context.colors.accent
-                                : context.colors.textTertiary,
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            item.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w500,
-                              color: item == section
-                                  ? context.colors.accent
-                                  : context.colors.textTertiary,
-                            ),
-                          ),
-                        ],
+    decoration: BoxDecoration(
+      color: context.colors.surface,
+      border: Border(top: BorderSide(color: context.colors.divider)),
+    ),
+    child: SafeArea(
+      top: false,
+      child: Row(
+        children: [
+          for (final item in AppSection.values)
+            Expanded(
+              child: InkWell(
+                key: AppShell.navKeyFor(item),
+                onTap: () {
+                  // Tapping Playlists while already inside one goes back
+                  // out to the list, which is where that tab points.
+                  if (item == AppSection.playlists &&
+                      section == AppSection.playlists) {
+                    closePlaylist(ref);
+                  }
+                  showSection(ref, item);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: XSpace.sm),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        item == section ? item.selectedIcon : item.icon,
+                        size: 21,
+                        color: item == section
+                            ? context.colors.accent
+                            : context.colors.textTertiary,
                       ),
-                    ),
+                      const SizedBox(height: 2),
+                      Text(
+                        item.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: item == section
+                              ? context.colors.accent
+                              : context.colors.textTertiary,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-            ],
-          ),
-        ),
-      );
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
 }

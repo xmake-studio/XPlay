@@ -91,83 +91,141 @@ class _TrackPanel extends StatelessWidget {
   );
 }
 
-/// Cover, names and everything the library knows, in one scrolling column.
+/// Cover, names and everything the library knows.
+///
+/// The cover is sized from what the words below it actually took, not from a
+/// guess at it. Guessing was the bug: the estimate was a flat 200 pixels, and a
+/// track with two lines of title, a format pill and four playlist chips needs
+/// rather more than that — so the cover came out a hair too big, the column
+/// overflowed by a few pixels, and a scrollbar appeared beside a panel that was
+/// one nudge away from fitting. [CustomMultiChildLayout] can measure the text
+/// first and hand the cover exactly what is left, so the common case fits
+/// exactly and never scrolls.
 class _TrackIdentity extends StatelessWidget {
   const _TrackIdentity({required this.track, required this.compact});
 
   final Track track;
   final bool compact;
 
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) {
-      // The cover is the one thing here that can afford to give up room, so
-      // it is the thing that does: it takes what is left after the text
-      // below it, down to a thumbnail, rather than forcing a scroll.
-      final byHeight = constraints.maxHeight - 200;
-      final byWidth = constraints.maxWidth - XSpace.xl * 2;
-      final art = [
-        byHeight,
-        byWidth,
-        compact ? 160.0 : 280.0,
-      ].reduce((a, b) => a < b ? a : b).clamp(56.0, 280.0);
+  static const String _artId = 'art';
+  static const String _detailsId = 'details';
 
-      return SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(
-          horizontal: XSpace.xl,
-          vertical: XSpace.lg,
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(
+      horizontal: XSpace.xl,
+      vertical: XSpace.lg,
+    ),
+    child: CustomMultiChildLayout(
+      delegate: _IdentityLayout(maxArt: compact ? 160 : 280, gap: XSpace.lg),
+      children: [
+        LayoutId(
+          id: _artId,
+          // Built inside a LayoutBuilder so the decode size is the size drawn:
+          // the delegate only decides that during layout.
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final size = constraints.maxHeight;
+              if (size < 1) return const SizedBox.shrink();
+              return TrackArtwork(
+                track: track,
+                size: size,
+                radius: XRadius.allLarge,
+              );
+            },
+          ),
         ),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            // Clamped: in a window short enough that the deck takes the
-            // whole panel this goes negative, which is an assertion.
-            minHeight: (constraints.maxHeight - XSpace.lg * 2).clamp(
-              0.0,
-              4000.0,
+        LayoutId(
+          id: _detailsId,
+          // Scrollable only as a last resort: the delegate gives this its
+          // natural height whenever the panel has room, and a
+          // SingleChildScrollView that is not overflowing shows nothing.
+          child: SingleChildScrollView(
+            child: Column(
+              children: [
+                Text(
+                  track.title,
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: XSpace.xs),
+                Text(
+                  [
+                    track.displayArtist,
+                    if (track.album != null) track.album!,
+                  ].join(' — '),
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyMedium,
+                ),
+                const SizedBox(height: XSpace.lg),
+                _TrackFacts(track: track),
+                _PlaylistMemberships(track: track),
+                if (track.artworkPath == null) ...[
+                  const SizedBox(height: XSpace.md),
+                  // The lyrics panel beside this one has always offered to
+                  // search again; the cover, which is the larger thing on the
+                  // screen and the one more often wrong, offered nothing.
+                  // Keyed on the track: without it the next track to play
+                  // inherits this one's "searching" state along with its
+                  // button.
+                  _FindArtworkButton(key: ValueKey(track.id), track: track),
+                ],
+              ],
             ),
           ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              TrackArtwork(track: track, size: art, radius: XRadius.allLarge),
-              const SizedBox(height: XSpace.lg),
-              Text(
-                track.title,
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              const SizedBox(height: XSpace.xs),
-              Text(
-                [
-                  track.displayArtist,
-                  if (track.album != null) track.album!,
-                ].join(' — '),
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodyMedium,
-              ),
-              const SizedBox(height: XSpace.lg),
-              _TrackFacts(track: track),
-              _PlaylistMemberships(track: track),
-              if (track.artworkPath == null) ...[
-                const SizedBox(height: XSpace.md),
-                // The lyrics panel beside this one has always offered to
-                // search again; the cover, which is the larger thing on the
-                // screen and the one more often wrong, offered nothing.
-                // Keyed on the track: without it the next track to play
-                // inherits this one's "searching" state along with its
-                // button.
-                _FindArtworkButton(key: ValueKey(track.id), track: track),
-              ],
-            ],
-          ),
         ),
-      );
-    },
+      ],
+    ),
   );
+}
+
+/// Measures the text block, then gives the cover whatever is left over.
+///
+/// Both children are centred as one group, so a tall panel puts the pair in the
+/// middle rather than pinning the cover to the top.
+class _IdentityLayout extends MultiChildLayoutDelegate {
+  _IdentityLayout({required this.maxArt, required this.gap});
+
+  /// The most the cover is allowed to grow to, however much room there is.
+  final double maxArt;
+
+  /// Space between the cover and the text, dropped when there is no cover.
+  final double gap;
+
+  @override
+  void performLayout(Size size) {
+    final details = layoutChild(
+      _TrackIdentity._detailsId,
+      BoxConstraints(maxWidth: size.width, maxHeight: size.height),
+    );
+
+    // Square, so its side is limited by the narrower of the two axes. Below a
+    // thumbnail's worth of room there is no cover at all: a 20-pixel square is
+    // not a picture of anything, and the words are what is left worth reading.
+    final free = size.height - details.height - gap;
+    var art = free < size.width ? free : size.width;
+    if (art > maxArt) art = maxArt;
+    if (art < 56) art = 0;
+
+    layoutChild(_TrackIdentity._artId, BoxConstraints.tight(Size(art, art)));
+
+    final used = art > 0 ? art + gap + details.height : details.height;
+    final top = ((size.height - used) / 2).clamp(0.0, double.infinity);
+
+    positionChild(_TrackIdentity._artId, Offset((size.width - art) / 2, top));
+    positionChild(
+      _TrackIdentity._detailsId,
+      Offset((size.width - details.width) / 2, art > 0 ? top + art + gap : top),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_IdentityLayout oldDelegate) =>
+      oldDelegate.maxArt != maxArt || oldDelegate.gap != gap;
 }
 
 /// The format pills and the listening history, as one quiet block.

@@ -10,6 +10,7 @@ import '../../ui/widgets/playlist_artwork.dart';
 import '../../ui/widgets/selection_toolbar.dart';
 import '../../ui/widgets/track_row.dart';
 import '../library/bulk_actions.dart';
+import '../library/filter_bar.dart';
 import '../library/selection_menu.dart';
 import '../library/track_menu.dart';
 import '../player/now_playing_screen.dart';
@@ -59,7 +60,13 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
   @override
   Widget build(BuildContext context) {
     final playlist = ref.watch(playlistProvider(widget.playlistId));
-    final tracks = ref.watch(playlistTracksProvider(widget.playlistId));
+    // The filtered list throughout: every count, every button and every bulk
+    // action is about the tracks the user can actually see. Acting on the
+    // hidden ones is how "select all" deletes forty songs that are not on
+    // screen.
+    final tracks = ref.watch(filteredPlaylistTracksProvider(widget.playlistId));
+    final query = ref.watch(playlistQueryProvider(widget.playlistId));
+    final total = ref.watch(playlistTracksProvider(widget.playlistId)).length;
 
     if (playlist == null) {
       return const Center(child: Text('This playlist is gone'));
@@ -103,7 +110,9 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
                   onPressed: chosen.isEmpty
                       ? null
                       : () {
-                          ref.read(libraryProvider).setFavorites(
+                          ref
+                              .read(libraryProvider)
+                              .setFavorites(
                                 chosen.map((track) => track.id),
                                 favorite: false,
                               );
@@ -125,11 +134,12 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
                   onPressed: chosen.isEmpty
                       ? null
                       : () {
-                          final removed =
-                              ref.read(libraryProvider).removeFromPlaylist(
-                                    playlist.id,
-                                    chosen.map((track) => track.id),
-                                  );
+                          final removed = ref
+                              .read(libraryProvider)
+                              .removeFromPlaylist(
+                                playlist.id,
+                                chosen.map((track) => track.id),
+                              );
                           invalidateLibraryFrom(ref);
                           _clearSelection();
                           ScaffoldMessenger.of(context).showSnackBar(
@@ -147,12 +157,9 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
                 label: 'Add to playlist',
                 onPressed: chosen.isEmpty
                     ? null
-                    : () => showAddToPlaylistSheet(
-                          context,
-                          ref,
-                          [for (final track in chosen) track.id],
-                          excludePlaylistId: playlist.id,
-                        ),
+                    : () => showAddToPlaylistSheet(context, ref, [
+                        for (final track in chosen) track.id,
+                      ], excludePlaylistId: playlist.id),
               ),
               SelectionAction(
                 icon: Icons.download,
@@ -168,8 +175,11 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
                 label: 'Find artwork and lyrics',
                 onPressed: chosen.isEmpty
                     ? null
-                    : () =>
-                        BulkActions.findArtworkAndLyrics(context, ref, chosen),
+                    : () => BulkActions.findArtworkAndLyrics(
+                        context,
+                        ref,
+                        chosen,
+                      ),
               ),
               SelectionAction(
                 icon: Icons.delete_outline,
@@ -189,17 +199,23 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
           _Header(
             playlist: playlist,
             tracks: tracks,
+            total: total,
             onSelect: tracks.isEmpty
                 ? null
                 : () => setState(() => _selecting = true),
           ),
+        // Below the header rather than above it, exactly as in the library, and
+        // always present: a playlist of four hundred imported tracks is as
+        // unsearchable as a library of them was.
+        if (total > 0) FilterBar(playlistId: widget.playlistId),
         const Divider(height: 1),
         Expanded(
           child: tracks.isEmpty
-              ? _EmptyState(playlist: playlist)
+              ? _EmptyState(playlist: playlist, filtered: query.hasFilters)
               : _TrackList(
                   playlist: playlist,
                   tracks: tracks,
+                  reorderable: !query.hasFilters,
                   selecting: _selecting,
                   selected: _selected,
                   onToggle: _toggle,
@@ -216,22 +232,29 @@ class _Header extends ConsumerWidget {
   const _Header({
     required this.playlist,
     required this.tracks,
+    required this.total,
     required this.onSelect,
   });
 
   final Playlist playlist;
+
+  /// The tracks on screen, which is the whole playlist unless it is filtered.
   final List<Track> tracks;
+
+  /// How many tracks the playlist holds in all, so a filtered view can say so.
+  final int total;
+
   final VoidCallback? onSelect;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final player = ref.watch(playerProvider);
-    final isWide =
-        MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
-    final total = tracks.fold(
+    final isWide = MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
+    final totalDuration = tracks.fold(
       Duration.zero,
       (sum, track) => sum + track.duration,
     );
+    final filtered = tracks.length != total;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(
@@ -268,10 +291,12 @@ class _Header extends ConsumerWidget {
                 ),
                 Text(
                   tracks.isEmpty
-                      ? 'Empty · ${playlist.origin.label}'
-                      : '${Fmt.count(tracks.length, 'track')} · '
-                          '${Fmt.durationLong(total)} · '
-                          '${playlist.origin.label}',
+                      ? (filtered
+                            ? 'No matches · ${playlist.origin.label}'
+                            : 'Empty · ${playlist.origin.label}')
+                      : '${filtered ? '${tracks.length} of $total tracks' : Fmt.count(tracks.length, 'track')} · '
+                            '${Fmt.durationLong(totalDuration)} · '
+                            '${playlist.origin.label}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall,
@@ -324,11 +349,14 @@ class _Header extends ConsumerWidget {
 /// dragging a row you are also ticking is ambiguous, and the drag handle would
 /// sit exactly where the tick box goes. Liked Songs is never reorderable: its
 /// order is the order things were starred in, and it is not the user's to
-/// rearrange.
+/// rearrange. Nor is a filtered list: the rows are numbered by what is on
+/// screen, and the library reorders by position in the whole playlist, so
+/// dropping row three onto row one would move two tracks nobody can see.
 class _TrackList extends ConsumerWidget {
   const _TrackList({
     required this.playlist,
     required this.tracks,
+    required this.reorderable,
     required this.selecting,
     required this.selected,
     required this.onToggle,
@@ -338,6 +366,7 @@ class _TrackList extends ConsumerWidget {
 
   final Playlist playlist;
   final List<Track> tracks;
+  final bool reorderable;
   final bool selecting;
   final Set<String> selected;
   final void Function(String trackId) onToggle;
@@ -365,24 +394,20 @@ class _TrackList extends ConsumerWidget {
         // in any other playlist it is the same heart the library shows — there
         // was no reason it only existed on one screen.
         onToggleFavorite: () {
-          ref.read(libraryProvider).setFavorite(
-                track.id,
-                favorite: !track.favorite,
-              );
+          ref
+              .read(libraryProvider)
+              .setFavorite(track.id, favorite: !track.favorite);
           invalidateLibraryFrom(ref);
         },
-        onTap: () => player.playAll(
-          tracks,
-          startIndex: index,
-          collectionId: playlistId,
-        ),
+        onTap: () =>
+            player.playAll(tracks, startIndex: index, collectionId: playlistId),
         onArtworkTap: () => NowPlayingScreen.open(context),
         onMenu: (position) => _openMenu(context, ref, track, position),
         onContextMenu: (position) => _openMenu(context, ref, track, position),
       );
     }
 
-    if (selecting || playlist.isLiked) {
+    if (selecting || playlist.isLiked || !reorderable) {
       return ListView.builder(
         primary: false,
         itemCount: tracks.length,
@@ -455,43 +480,89 @@ class _TrackList extends ConsumerWidget {
   }
 }
 
-class _EmptyState extends StatelessWidget {
-  const _EmptyState({required this.playlist});
+class _EmptyState extends ConsumerWidget {
+  const _EmptyState({required this.playlist, required this.filtered});
 
   final Playlist playlist;
 
+  /// Whether the playlist has tracks and the filter is hiding all of them,
+  /// which needs a different offer than a playlist that is genuinely empty.
+  final bool filtered;
+
   @override
-  Widget build(BuildContext context) => Center(
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (filtered) {
+      return Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 380),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
-                playlist.isLiked ? Icons.favorite_border : Icons.queue_music,
+                Icons.filter_alt_off_outlined,
                 size: 34,
                 color: context.colors.textTertiary,
               ),
               const SizedBox(height: XSpace.lg),
               Text(
-                playlist.isLiked
-                    ? 'Nothing liked yet'
-                    : 'Nothing in "${playlist.name}" yet',
+                'No tracks in "${playlist.name}" match',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.titleSmall,
               ),
               const SizedBox(height: XSpace.sm),
               Text(
-                playlist.isLiked
-                    ? 'Like a track anywhere in XPlay and it appears here. '
-                        'Remove the like and it leaves.'
-                    : 'Select tracks in your library and choose '
-                        '"Add to playlist".',
+                'Try removing a filter, or clear them all.',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              const SizedBox(height: XSpace.lg),
+              OutlinedButton(
+                onPressed: () {
+                  final notifier = ref.read(
+                    playlistQueryProvider(playlist.id).notifier,
+                  );
+                  notifier.state = notifier.state.cleared();
+                },
+                child: const Text('Clear filters'),
               ),
             ],
           ),
         ),
       );
+    }
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              playlist.isLiked ? Icons.favorite_border : Icons.queue_music,
+              size: 34,
+              color: context.colors.textTertiary,
+            ),
+            const SizedBox(height: XSpace.lg),
+            Text(
+              playlist.isLiked
+                  ? 'Nothing liked yet'
+                  : 'Nothing in "${playlist.name}" yet',
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: XSpace.sm),
+            Text(
+              playlist.isLiked
+                  ? 'Like a track anywhere in XPlay and it appears here. '
+                        'Remove the like and it leaves.'
+                  : 'Select tracks in your library and choose '
+                        '"Add to playlist".',
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

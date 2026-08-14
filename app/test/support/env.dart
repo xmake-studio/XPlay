@@ -16,6 +16,7 @@ import 'package:xplay/data/storage/media_store.dart';
 import 'package:xplay/domain/download_job.dart';
 import 'package:xplay/downloads/download_manager.dart';
 import 'package:xplay/downloads/file_downloader.dart';
+import 'package:xplay/downloads/rate_governor.dart';
 import 'package:xplay/imports/import_service.dart';
 import 'package:xplay/playback/player_controller.dart';
 import 'package:xplay/sources/source_registry.dart';
@@ -153,6 +154,8 @@ class TestEnv {
     // test is in the middle of asserting on.
     Duration recoverySweep = const Duration(hours: 1),
     AudioSource? liveAudio,
+    RateGovernor? governor,
+    BulkPace bulkPace = BulkPace.unlimited,
   }) async {
     // Tests are noisy enough without every DAO write printing a line.
     log.minimumLevel = LogLevel.error;
@@ -169,6 +172,11 @@ class TestEnv {
         maxConcurrentDownloads: maxConcurrentDownloads,
         autoFetchArtwork: autoFetchArtwork,
         autoFetchLyrics: autoFetchLyrics,
+        // Unpaced unless a test asks otherwise. Pacing is a property of the
+        // real queue that is measured in seconds per request, and switching it
+        // on everywhere would add a minute and a half to a suite that is
+        // testing what the queue does, not how patiently it does it.
+        bulkPace: bulkPace,
       ),
     );
     final settings = SettingsController(settingsStore);
@@ -216,6 +224,15 @@ class TestEnv {
       // The real ladder starts at half a minute, which is right in the app and
       // unusable in a test.
       cooldownSteps: cooldownSteps,
+      // Same reasoning as the ladder: the real spacing is a second and a half
+      // and climbing, which is correct in the app and unusable here.
+      governor: governor ??
+          RateGovernor(
+            initialSpacing: Duration.zero,
+            minSpacing: Duration.zero,
+            maxSpacing: const Duration(milliseconds: 20),
+            relaxStep: Duration.zero,
+          ),
       recoverySweep: recoverySweep,
       artworkClient: artwork.client,
     );
@@ -463,8 +480,12 @@ Future<TestEnv> newTestEnv({
   ],
   Duration recoverySweep = const Duration(hours: 1),
   AudioSource? liveAudio,
+  RateGovernor? governor,
+  BulkPace bulkPace = BulkPace.unlimited,
 }) async {
   final env = await TestEnv.create(
+    governor: governor,
+    bulkPace: bulkPace,
     downloadQuality: downloadQuality,
     maxConcurrentDownloads: maxConcurrentDownloads,
     autoFetchArtwork: autoFetchArtwork,

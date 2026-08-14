@@ -10,6 +10,7 @@ import '../core/app_log.dart';
 import '../core/ids.dart';
 import '../data/db/download_dao.dart';
 import '../data/repositories/library_repository.dart';
+import '../data/settings/app_settings.dart';
 import '../data/settings/settings_controller.dart';
 import '../domain/download_job.dart';
 import '../sources/http_json.dart';
@@ -18,6 +19,8 @@ import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
 import '../sources/track_matcher.dart';
 import 'file_downloader.dart';
+import 'pacer.dart';
+import 'rate_governor.dart';
 
 /// Runs the download queue.
 ///
@@ -39,10 +42,12 @@ class DownloadManager extends ChangeNotifier {
     Duration requeueDelay = const Duration(seconds: 2),
     List<Duration>? cooldownSteps,
     SourceHealth? health,
+    RateGovernor? governor,
     Duration recoverySweep = const Duration(minutes: 5),
     http.Client? artworkClient,
   })  : _dao = dao,
         _health = health ?? SourceHealth(ladder: cooldownSteps),
+        _governor = governor ?? RateGovernor(),
         _recoverySweep = recoverySweep,
         _library = library,
         _sources = sources,
@@ -51,6 +56,7 @@ class DownloadManager extends ChangeNotifier {
         _retryDelay = retryDelay ?? _defaultRetryDelay,
         _requeueDelay = requeueDelay,
         _artworkClient = artworkClient ?? http.Client() {
+    _governor.restore(_settings.value.learnedSpacing);
     _startRecoverySweep();
   }
 
@@ -114,6 +120,34 @@ class DownloadManager extends ChangeNotifier {
   /// Which recording each running job is fetching, so a failure can be
   /// attributed back to its source.
   final Map<String, String> _jobSourceKeys = {};
+
+  /// Jobs the user cancelled by hand, as opposed to ones whose token tripped
+  /// for some other reason.
+  ///
+  /// The two are the same exception and they need opposite treatment: a token
+  /// tripped by a pause or from inside the transfer must leave the row
+  /// startable, while "cancel" means the user is done with it.
+  ///
+  /// [cancel] does write `cancelled` to the row, but that write is not proof of
+  /// anything by the time the failure arrives: the runner overwrites the row
+  /// with `downloading` the moment its stream resolves, and a cancel that
+  /// lands in between was being read back as "the token tripped internally"
+  /// and quietly requeued — so the job the user cancelled downloaded itself
+  /// anyway. Who asked is a fact about the request, not about the row, so it
+  /// is recorded as one.
+  final Set<String> _userCancelled = {};
+
+  /// Which lane each running job belongs to.
+  ///
+  /// Decided once, when the job is started, rather than re-read from the row:
+  /// "move to the front of the queue" rewrites the priority, and a transfer
+  /// that changed lane halfway through would start being paced — or stop —
+  /// mid-file.
+  final Map<String, DownloadLane> _lanes = {};
+
+  /// How many bulk transfers are running right now.
+  int get _bulkRunning =>
+      _lanes.values.where((lane) => lane == DownloadLane.bulk).length;
 
   bool _pumping = false;
   bool _paused = false;
@@ -329,6 +363,7 @@ class DownloadManager extends ChangeNotifier {
   }
 
   void cancel(String jobId) {
+    _userCancelled.add(jobId);
     _running[jobId]?.cancel();
     final job = _dao.byId(jobId);
     if (job != null) {
@@ -349,6 +384,7 @@ class DownloadManager extends ChangeNotifier {
     _running[jobId]?.cancel();
     _progress.remove(jobId);
     _deferred.remove(jobId);
+    _userCancelled.remove(jobId);
     _dao.remove(jobId);
     notifyListeners();
   }
@@ -367,6 +403,9 @@ class DownloadManager extends ChangeNotifier {
     // backoff they did not ask for.
     _failedSources.clear();
     _deferred.remove(jobId);
+    // Asking for it again withdraws the cancellation, if that is what stopped
+    // it. Left behind, the flag would stop the retry the moment it started.
+    _userCancelled.remove(jobId);
     _dao.update(
       job.copyWith(
         state: DownloadState.queued,
@@ -416,9 +455,13 @@ class DownloadManager extends ChangeNotifier {
     _paused = false;
     _failedSources.clear();
     _deferred.clear();
+    // Resuming requeues cancelled rows on purpose, so the flags that would
+    // stop them again go too.
+    _userCancelled.clear();
     // Pressing play on a paused queue is also "try now" for a wait it is
     // sitting out. The strikes survive, so it starts again gently.
     _health.wakeAll();
+    _governor.wake();
     // Anything the pause stopped goes back in the queue, in one statement
     // rather than one per row: a paused import can be thousands of them.
     _dao.requeue(const [DownloadState.paused, DownloadState.cancelled]);
@@ -486,7 +529,90 @@ class DownloadManager extends ChangeNotifier {
           if (!_health.isAvailable(source.key)) source.displayName,
       ];
 
+  // ---------------------------------------------------------------- pacing
+
+  /// Decides how fast the bulk lane may ask, and learns the answer.
+  ///
+  /// Health, above, deals with a source that has already refused. This deals
+  /// with not being refused in the first place, which is a different job: the
+  /// blocks the queue used to sit out were mostly ones it had earned by
+  /// running three transfers flat out until something gave.
+  final RateGovernor _governor;
+
+  RateGovernor get governor => _governor;
+
+  /// Whether pacing is switched on at all.
+  bool get _pacingOn => _settings.value.bulkPace != BulkPace.unlimited;
+
+  /// Whether the queue is deliberately holding itself back right now.
+  bool get isPacing => _pacingOn && _bulkRunning > 0;
+
+  /// How the current pace reads to a person, for the downloads screen.
+  ///
+  /// Both halves, because they are separately surprising: the gap between
+  /// requests is what the governor learned, and the transfer speed is what the
+  /// user chose. A queue that is visibly slow for two different reasons should
+  /// not have to be guessed at.
+  String get paceDescription {
+    if (!_pacingOn) return 'Full speed';
+    final times = _settings.value.bulkPace.multiplier.toInt();
+    final provider = _sources.audio.key;
+    return _governor.isSpacing(provider)
+        ? '${_governor.describe(provider)}, $times× playback speed'
+        : 'Imports held at $times× playback speed';
+  }
+
+  /// Waits until [lane] may call [provider].
+  ///
+  /// Interactive jobs are never held: being made to wait on a track you just
+  /// clicked is the exact cost this whole mechanism exists to avoid, and one
+  /// request does not move a limit measured in hundreds.
+  Future<void> _awaitTurn(String provider, DownloadLane lane) async {
+    if (!_pacingOn) return;
+    await _governor.acquire(provider, lane);
+  }
+
+  /// Wraps [bytes] so a bulk transfer reads at something like playback speed.
+  ///
+  /// Returns the stream untouched for the interactive lane, for an unpaced
+  /// setting, or for a stream whose bitrate the provider did not report —
+  /// there being no realtime to take a multiple of.
+  Stream<List<int>> _paced(
+    Stream<List<int>> bytes,
+    StreamCandidate stream,
+    DownloadLane lane,
+  ) {
+    if (lane == DownloadLane.interactive) return bytes;
+    final pacer = BytePacer.forStream(
+      bitrateKbps: stream.bitrateKbps,
+      multiplier: _settings.value.bulkPace.multiplier,
+    );
+    return pacer == null ? bytes : pacer.pace(bytes);
+  }
+
+  /// Writes the learned spacing back to settings.
+  ///
+  /// Only after a refusal: that is the event that carries information worth
+  /// keeping, and the relaxation steps in between are a hundred writes an hour
+  /// saying the same thing more slowly.
+  void _persistSpacing() {
+    final learned = <String, int>{
+      for (final entry in _governor.toJson().entries)
+        if (entry.value is int) entry.key: entry.value! as int,
+    };
+    _settings.update((current) => current.copyWith(learnedSpacing: learned));
+  }
+
   int get _concurrencyLimit => _settings.value.maxConcurrentDownloads;
+
+  /// How many slots the bulk lane may occupy.
+  ///
+  /// One is held back whenever there is more than one, so a track the user
+  /// clicks during a large import starts now rather than behind three paced
+  /// transfers. Paced transfers hold their slot for far longer than they used
+  /// to, which is what turns "wait for a slot" from a moment into a minute.
+  int get _bulkConcurrencyLimit =>
+      _concurrencyLimit > 1 && _pacingOn ? _concurrencyLimit - 1 : _concurrencyLimit;
 
   /// Ends the wait now, because the user asked.
   ///
@@ -495,6 +621,10 @@ class DownloadManager extends ChangeNotifier {
   /// sooner than you were going to".
   void resumeNow() {
     _health.wakeAll();
+    // Same bargain as the strikes above: the booked slots are released so the
+    // next request goes now, but the pace those slots were spaced by was
+    // learned from real refusals and is not thrown away on a button press.
+    _governor.wake();
     // The jobs that ran into the refusal are being held back until it lifts,
     // and lifting it without releasing them is a button that appears to do
     // nothing for half a minute.
@@ -523,6 +653,26 @@ class DownloadManager extends ChangeNotifier {
   /// Notes that a transfer from [provider] finished cleanly.
   void _noteSuccess(String provider) {
     _health.noteSuccess(provider);
+    if (_pacingOn) _governor.noteSuccess(provider);
+  }
+
+  /// Tells the governor a provider pushed back, when that is what happened.
+  ///
+  /// Wider than [_enterCooldown], deliberately. A cooldown is only entered for
+  /// an outright rate limit, but "sign in to confirm you're not a bot" and a
+  /// run of timeouts are the same message delivered more politely, and the
+  /// pace should come down for those too — before they escalate into the
+  /// refusal that does stop the queue.
+  void _noteBackPressure(DownloadJob job, XPlayFailure failure) {
+    if (!_pacingOn || !RateGovernor.isPressure(failure)) return;
+
+    final provider = failure is RateLimitFailure
+        ? failure.service.toLowerCase()
+        : _jobSourceKeys[job.id]?.split(':').first;
+    if (provider == null) return;
+
+    _governor.noteRefusal(provider, failure);
+    _persistSpacing();
   }
 
   // -------------------------------------------------------------- recovery
@@ -620,12 +770,30 @@ class DownloadManager extends ChangeNotifier {
         ].take(free).toList();
         if (next.isEmpty) break;
 
+        var started = 0;
         for (final job in next) {
+          final lane = DownloadLane.forPriority(job.priority);
+          // The held-back slot. A bulk transfer now runs at something like
+          // playback speed, so it occupies its slot for a minute rather than
+          // for a second, and without this a track the user clicked mid-import
+          // would queue behind all of them.
+          if (lane == DownloadLane.bulk &&
+              _bulkRunning >= _bulkConcurrencyLimit) {
+            continue;
+          }
+
           // Mark it taken before awaiting, so the next loop iteration does not
           // pick up the same job.
+          _lanes[job.id] = lane;
           _dao.update(job.copyWith(state: DownloadState.resolving));
           unawaited(_run(job));
+          started++;
         }
+
+        // Nothing startable: the free slots are all reserved for a lane that
+        // has no work. Without this the loop spins on the same rows forever.
+        if (started == 0) break;
+
         // Give the started jobs a chance to register before recounting.
         await Future<void>.delayed(Duration.zero);
       }
@@ -656,6 +824,7 @@ class DownloadManager extends ChangeNotifier {
       _running.remove(job.id);
       _progress.remove(job.id);
       _jobSourceKeys.remove(job.id);
+      _lanes.remove(job.id);
       notifyListeners();
       // Keep the queue moving.
       unawaited(pump());
@@ -988,6 +1157,16 @@ class DownloadManager extends ChangeNotifier {
           (throw SourceFailure.noAudioStream(title: track.title));
 
       try {
+        // The pace is taken here rather than around the whole job: this is the
+        // first request that actually reaches the provider, and waiting before
+        // the database and file-system work above would spend the delay on
+        // nothing.
+        await _awaitTurn(
+          source.provider,
+          _lanes[job.id] ?? DownloadLane.forPriority(job.priority),
+        );
+        token.throwIfCancelled();
+
         final candidates = await provider.resolveStreams(source);
         final chosen = StreamCandidate.pickBest(candidates, job.quality);
         if (chosen == null) {
@@ -1010,7 +1189,16 @@ class DownloadManager extends ChangeNotifier {
           // The source streams its own bytes: it knows how to chunk a
           // throttled stream and how to recover when the resolved URL has
           // expired, which a plain GET of chosen.url does not.
-          bytes: provider.download(source, chosen),
+          //
+          // Held to something like playback speed on the way past for a bulk
+          // job. Reading a three-minute song in half a second is not a shape
+          // playback ever produces, and it is visible without anyone needing
+          // to know who is asking.
+          bytes: _paced(
+            provider.download(source, chosen),
+            chosen,
+            _lanes[job.id] ?? DownloadLane.forPriority(job.priority),
+          ),
           partialPath: partialPath,
           // Only when the provider really counted the bytes. The transfer
           // treats a shortfall against this as a truncated download and throws
@@ -1497,6 +1685,8 @@ class DownloadManager extends ChangeNotifier {
   static const Duration _artworkRetryDelay = Duration(milliseconds: 800);
 
   void _fail(DownloadJob job, XPlayFailure failure) {
+    _noteBackPressure(job, failure);
+
     // Being refused is not this track's fault, and counting it against the
     // track is how a heavily limited afternoon ended with hundreds of songs
     // marked permanently failed for a block that had long since lifted. The
@@ -1535,11 +1725,23 @@ class DownloadManager extends ChangeNotifier {
 
     if (failure is CancelledFailure) {
       log.debug(_tag, 'job ${job.id} cancelled');
+      final current = _dao.byId(job.id);
+
+      // The user asked for this one to stop, so it stops — whatever the row
+      // says. See [_userCancelled] for why the row cannot be trusted here.
+      if (_userCancelled.remove(job.id)) {
+        if (current != null && !current.state.isTerminal) {
+          _dao.update(
+            current.copyWith(state: DownloadState.cancelled, bytesDone: 0),
+          );
+        }
+        return;
+      }
+
       // A cancellation that nobody has already recorded — a pause, or a token
       // tripped somewhere below — must still leave the row in a state the
       // runner can pick up again. Leaving it `downloading` strands the job for
       // good, because only `queued` rows are ever started.
-      final current = _dao.byId(job.id);
       if (current != null && current.state.isActive) {
         _dao.update(
           current.copyWith(

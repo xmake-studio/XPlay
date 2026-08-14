@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:xplay/domain/download_job.dart';
 import 'package:xplay/imports/import_service.dart';
 import 'package:xplay/sources/chapter_parser.dart';
+import 'package:xplay/sources/youtube_session.dart';
 import 'package:xplay/sources/youtube_source.dart';
 import 'package:xplay_core/xplay_core.dart';
 
@@ -327,4 +328,64 @@ void main() {
           'at ${paths.single}');
     }, timeout: const Timeout(Duration(minutes: 10)));
   });
+
+  // The gate on whether the signed-in half of the pacing work ships at all.
+  //
+  // Cookies force a different InnerTube client: `ANDROID_VR` does not work
+  // with a logged-in session, so a session request goes out as `TVHTML5`
+  // instead. That client is not the one the anonymous path was built around,
+  // and the thing to prove is not that it answers — it is that its URLs serve
+  // a *whole file*. A client that hands over the first megabyte and then 403s
+  // passes every cheap check and fails every real download, which is exactly
+  // the trap this file's header describes.
+  //
+  // Point it at an export and run:
+  //   XPLAY_YT_COOKIES=C:/path/cookies.txt flutter test   //     test/manual/youtube_download_test.dart --run-skipped
+  group('a signed-in session', () {
+    final cookiesPath = Platform.environment['XPLAY_YT_COOKIES'];
+
+    late YoutubeSource signedIn;
+
+    setUp(() {
+      signedIn = YoutubeSource(
+        sessions: YoutubeSessionStore(cookiesPath),
+      );
+    });
+    tearDown(() => signedIn.close());
+
+    test('the cookies file parses to a usable session', () {
+      final (session, status) = YoutubeSession.load(cookiesPath);
+      expect(status, YoutubeSessionStatus.ready, reason: status.label);
+      expect(session, isNotNull);
+      // ignore: avoid_print
+      print('  ${session!.cookieCount} cookies, '
+          '${session.isModern ? 'current' : 'older'} export');
+    });
+
+    test('YouTube answers the session as the TV client', () async {
+      // Without the anonymous fallback, deliberately: a broken session that
+      // silently succeeds on the headset client is worse than a failure,
+      // because it reports cookies as working when they are not.
+      await signedIn.verifySession();
+    }, timeout: const Timeout(Duration(minutes: 1)));
+
+    test('a signed-in transfer delivers the whole file', () async {
+      final streams = await signedIn.resolveStreams(shortRef);
+      final chosen = StreamCandidate.pickBest(streams, AudioQuality.high)!;
+
+      var received = 0;
+      await for (final chunk in signedIn.download(shortRef, chosen)) {
+        received += chunk.length;
+      }
+
+      // Exact equality. A shortfall of any size is the failure mode above, and
+      // if this is what fails, the session path is the part to drop — the
+      // pacing does not depend on it.
+      expect(received, chosen.sizeBytes);
+      // ignore: avoid_print
+      print('  ${chosen.sizeBytes} bytes over a signed-in session');
+    }, timeout: const Timeout(Duration(minutes: 3)));
+  }, skip: (Platform.environment['XPLAY_YT_COOKIES'] ?? '').isEmpty
+      ? 'set XPLAY_YT_COOKIES to an exported cookies.txt to run these'
+      : null);
 }

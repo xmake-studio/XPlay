@@ -6,6 +6,7 @@ import 'lrclib_source.dart';
 import 'soundcloud_source.dart';
 import 'spotify_source.dart';
 import 'track_source.dart';
+import 'youtube_session.dart';
 import 'youtube_source.dart';
 
 /// What kind of thing a pasted string refers to.
@@ -33,17 +34,28 @@ enum LinkKind {
 /// Everything above this talks to the registry rather than to a specific
 /// provider, so adding a source is a change to this file plus one new class.
 class SourceRegistry {
-  SourceRegistry({required AppSettings settings})
-      : this.of(
-          audio: YoutubeSource(),
-          fallbacks: [SoundcloudSource()],
-          spotify: SpotifySource(
-            clientId: settings.spotifyClientId,
-            clientSecret: settings.spotifyClientSecret,
-          ),
-          lyrics: LrclibSource(),
-          metadata: DeezerSource(),
-        );
+  /// Builds the registry the app uses, reading anything configurable out of
+  /// [settings].
+  ///
+  /// A factory rather than a redirecting constructor because loading the
+  /// YouTube session produces two things — the session and why it is or is not
+  /// usable — and the settings screen needs the second one to say anything
+  /// useful about a file that did not work.
+  factory SourceRegistry({required AppSettings settings}) {
+    final sessions = YoutubeSessionStore(settings.youtubeCookiesPath);
+
+    return SourceRegistry.of(
+      audio: YoutubeSource(sessions: sessions),
+      fallbacks: [SoundcloudSource()],
+      spotify: SpotifySource(
+        clientId: settings.spotifyClientId,
+        clientSecret: settings.spotifyClientSecret,
+      ),
+      lyrics: LrclibSource(),
+      metadata: DeezerSource(),
+      youtubeSessions: sessions,
+    );
+  }
 
   /// Builds a registry from explicit providers.
   ///
@@ -56,7 +68,16 @@ class SourceRegistry {
     required this.lyrics,
     required this.metadata,
     this.fallbacks = const [],
-  });
+    YoutubeSessionStore? youtubeSessions,
+  }) : youtubeSessions = youtubeSessions ?? YoutubeSessionStore();
+
+  /// The signed-in YouTube session in use, and what became of the file it was
+  /// read from.
+  ///
+  /// Exposed because the settings screen both reads the status and points it
+  /// at a new file; see [YoutubeSessionStore] for why the swap happens here
+  /// rather than by rebuilding the registry.
+  final YoutubeSessionStore youtubeSessions;
 
   /// The provider that serves audio, and can also read its own playlists.
   final AudioSource audio;

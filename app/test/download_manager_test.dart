@@ -3,8 +3,10 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/data/settings/app_settings.dart';
 import 'package:xplay/domain/download_job.dart';
 import 'package:xplay/downloads/download_manager.dart';
+import 'package:xplay/downloads/rate_governor.dart';
 import 'package:xplay/providers.dart';
 import 'package:xplay/sources/source_models.dart';
 import 'package:xplay/sources/track_source.dart';
@@ -2018,6 +2020,160 @@ void main() {
         searchesWhenFailed,
         reason: 'asking a fourth time will not make the song exist',
       );
+    });
+  });
+
+  // The queue is allowed to be slow, because being slow is what stops it being
+  // refused. What it is not allowed to do is be slow about something the user
+  // is sitting and watching.
+  group('pacing the queue', () {
+    test('an imported track is governed, a clicked one is not', () async {
+      final waits = <Duration>[];
+      final env = await newTestEnv(
+        bulkPace: BulkPace.balanced,
+        governor: RateGovernor(
+          initialSpacing: const Duration(milliseconds: 40),
+          minSpacing: const Duration(milliseconds: 40),
+          jitter: 0,
+          sleep: (duration) async {
+            waits.add(duration);
+            await Future<void>.delayed(duration);
+          },
+        ),
+      );
+
+      final imported = env.addTrack(
+        title: 'Imported',
+        source: const SourceRef(provider: 'youtube', id: 'bulk1'),
+      );
+      final alsoImported = env.addTrack(
+        title: 'Imported two',
+        source: const SourceRef(provider: 'youtube', id: 'bulk2'),
+      );
+      env.offerStream('bulk1');
+      env.offerStream('bulk2');
+
+      // Priority 10 is what the importer uses.
+      env.downloads.enqueue(imported, priority: 10);
+      env.downloads.enqueue(alsoImported, priority: 10);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(waits, isNotEmpty, reason: 'imports wait their turn');
+
+      waits.clear();
+      final clicked = env.addTrack(
+        title: 'Clicked',
+        source: const SourceRef(provider: 'youtube', id: 'now1'),
+      );
+      env.offerStream('now1');
+
+      // Priority 100 is what pressing play, or picking a source, uses.
+      env.downloads.enqueue(clicked, priority: 100);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(env.stateOf(clicked.id), DownloadState.completed);
+      expect(waits, isEmpty, reason: 'a track you clicked never waits');
+    });
+
+    test('a clicked track always has a slot, however busy the import is',
+        () async {
+      final env = await newTestEnv(
+        maxConcurrentDownloads: 2,
+        bulkPace: BulkPace.balanced,
+        governor: RateGovernor(
+          initialSpacing: Duration.zero,
+          minSpacing: Duration.zero,
+          jitter: 0,
+        ),
+      );
+
+      // Held open, so the bulk lane cannot drain and free a slot by finishing.
+      final gate = Completer<void>();
+      env.audio.gate = gate;
+
+      final bulk = [
+        for (var i = 0; i < 4; i++)
+          env.addTrack(
+            title: 'Bulk $i',
+            source: SourceRef(provider: 'youtube', id: 'b$i'),
+          ),
+      ];
+      for (var i = 0; i < 4; i++) {
+        env.offerStream('b$i');
+      }
+      for (final track in bulk) {
+        env.downloads.enqueue(track, priority: 10);
+      }
+
+      // One of the two slots is held back, so only one import runs.
+      await env.waitFor(() => env.downloads.activeCount == 1);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(env.downloads.activeCount, 1);
+
+      final clicked = env.addTrack(
+        title: 'Clicked',
+        source: const SourceRef(provider: 'youtube', id: 'now'),
+      );
+      env.offerStream('now');
+      env.downloads.enqueue(clicked, priority: 100);
+
+      // It starts straight away rather than queueing behind a paced transfer.
+      await env.waitFor(() => env.downloads.activeCount == 2);
+
+      gate.complete();
+      env.audio.gate = null;
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+    });
+
+    test('being rate limited slows the queue down for next time', () async {
+      final governor = RateGovernor(
+        initialSpacing: const Duration(milliseconds: 20),
+        minSpacing: const Duration(milliseconds: 20),
+        maxSpacing: const Duration(seconds: 1),
+        jitter: 0,
+        sleep: (_) async {},
+      );
+      final env = await newTestEnv(
+        bulkPace: BulkPace.balanced,
+        governor: governor,
+        cooldownSteps: const [Duration(milliseconds: 10)],
+      );
+
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'limited'),
+      );
+      env.offerStream('limited');
+      env.audio.downloadFailures['limited'] =
+          const RateLimitFailure(service: 'YouTube');
+
+      env.downloads.enqueue(track, priority: 10);
+      await env.waitFor(
+        () => governor.spacingFor('youtube') > const Duration(milliseconds: 20),
+        describe: 'the governor to back off',
+      );
+
+      // Learned the expensive way, so it is worth keeping for the next launch.
+      expect(env.settings.value.learnedSpacing['youtube'], greaterThan(20));
+    });
+
+    test('an unpaced setting leaves the queue exactly as it was', () async {
+      final waits = <Duration>[];
+      final env = await newTestEnv(
+        governor: RateGovernor(
+          initialSpacing: const Duration(seconds: 30),
+          sleep: (duration) async => waits.add(duration),
+        ),
+      );
+
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'free'),
+      );
+      env.offerStream('free');
+      env.downloads.enqueue(track, priority: 10);
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(waits, isEmpty);
     });
   });
 }
