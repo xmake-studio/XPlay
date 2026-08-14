@@ -234,8 +234,14 @@ class _Header extends ConsumerWidget {
     final tracks = ref.watch(libraryTracksProvider);
     final query = ref.watch(libraryQueryProvider);
     final player = ref.watch(playerProvider);
-    final isWide =
-        MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
+    // Sort, Play, Shuffle and a labelled Select come to a little under 500,
+    // and the heading beside them needs the rest: below this the label goes
+    // and Select falls back to its icon. Narrower still — a phone — and even
+    // Shuffle's label has to go, or the four controls run off the edge on
+    // their own.
+    final width = XSpace.contentWidth(context);
+    final isWide = width >= 620;
+    final labelledShuffle = width >= 440;
 
     final totalDuration = tracks.fold(
       Duration.zero,
@@ -302,15 +308,28 @@ class _Header extends ConsumerWidget {
                 icon: const Icon(Icons.check_box_outlined),
                 onPressed: onSelect,
               ),
-            OutlinedButton.icon(
-              onPressed: () {
-                player
-                  ..setShuffle(ShuffleMode.random)
-                  ..playAll(tracks);
-              },
-              icon: const Icon(Icons.shuffle, size: 17),
-              label: const Text('Shuffle'),
-            ),
+            if (labelledShuffle)
+              OutlinedButton.icon(
+                onPressed: () {
+                  player
+                    ..setShuffle(ShuffleMode.random)
+                    ..playAll(tracks);
+                },
+                icon: const Icon(Icons.shuffle, size: 17),
+                label: const Text('Shuffle'),
+              )
+            else
+              IconButton(
+                tooltip: 'Shuffle',
+                iconSize: 19,
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.shuffle),
+                onPressed: () {
+                  player
+                    ..setShuffle(ShuffleMode.random)
+                    ..playAll(tracks);
+                },
+              ),
             const SizedBox(width: XSpace.sm),
             FilledButton.icon(
               onPressed: () => player.playAll(tracks),

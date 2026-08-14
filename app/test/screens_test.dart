@@ -383,6 +383,27 @@ void main() {
       expect(find.text('Kavinsky'), findsWidgets);
       expect(find.text('Nothing playing'), findsNothing);
     });
+
+    // The bar gives its right-hand controls a third of the window, and a
+    // third of anything under about 1150 used to be less than five default
+    // Material buttons and a slider need — so every window between the
+    // desktop breakpoint and a wide one overflowed as soon as a track played.
+    for (final width in [720.0, 800.0, 900.0, 1100.0]) {
+      testWidgets('fits a ${width.toInt()}-wide window', (tester) async {
+        final env = testEnv;
+        final track = env.addTrack(
+          title: 'Nightcall',
+          artist: 'Kavinsky',
+          downloaded: true,
+        );
+
+        await pumpApp(tester, env, size: Size(width, 380));
+        await env.player.playTrack(track);
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+      });
+    }
   });
 
   group('the full player and its sheets', () {
