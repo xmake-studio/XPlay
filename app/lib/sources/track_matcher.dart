@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:xplay_core/xplay_core.dart';
 
@@ -163,6 +164,59 @@ class TrackMatcher {
     return best;
   }
 
+  /// Everything the sources offered for [track], best first, with the score
+  /// each one was given.
+  ///
+  /// [findAudioFor] answers "which of these is it, if any", and refuses when
+  /// nothing is convincing enough — which is the right answer for a queue
+  /// running unattended, and a dead end for the person watching it. Plenty of
+  /// tracks that cannot be picked *automatically* are perfectly obvious to
+  /// someone reading the list: an OST credited to a studio, a song whose only
+  /// upload is on a fan channel, anything whose artist nobody writes the same
+  /// way twice.
+  ///
+  /// So this returns the same candidates without the verdict, including the
+  /// ones scored far below the threshold, and leaves the choosing to the user.
+  /// Every source is asked whether or not it is resting: a person waiting on
+  /// an answer is not the traffic a cooldown exists to hold back.
+  Future<List<RankedCandidate>> rank(Track track, {int limit = 20}) async {
+    final seen = <SourceRef>{};
+    final ranked = <RankedCandidate>[];
+    final approximate = track.source?.needsMatching ?? false;
+
+    // Every query, always. The early exit in [findAudioFor] is there to stop
+    // paying for searches that cannot change its mind; here a later query
+    // turning up three more options is the entire point.
+    for (final query in _queriesFor(track)) {
+      final answers = await Future.wait([
+        for (final source in _sources) _ask(source, query),
+      ]);
+
+      for (final answer in answers) {
+        for (final candidate in answer.results) {
+          if (!seen.add(candidate.ref)) continue;
+          ranked.add(
+            RankedCandidate(
+              candidate: candidate,
+              sourceName: answer.source.displayName,
+              score: scoreCandidate(
+                candidate,
+                title: track.title,
+                artist: track.artist,
+                duration: track.duration,
+                wantedVariant: track.variant,
+                approximateDuration: approximate,
+              ),
+            ),
+          );
+        }
+      }
+    }
+
+    ranked.sort((a, b) => b.score.compareTo(a.score));
+    return ranked.take(limit).toList();
+  }
+
   /// The match to take, given what each source has offered.
   ///
   /// The first source good enough, in registry order; failing that, whatever
@@ -259,13 +313,15 @@ class TrackMatcher {
     }
 
     // --- artist --------------------------------------------------------
+    final int artistScore;
     if (candidateArtist == wantedArtist) {
-      score += 30;
+      artistScore = 30;
     } else if (haystack.contains(wantedArtist)) {
-      score += 22;
+      artistScore = 22;
     } else {
-      score += (_wordOverlap(wantedArtist, candidateArtist) * 18).round();
+      artistScore = (_wordOverlap(wantedArtist, candidateArtist) * 18).round();
     }
+    score += artistScore;
 
     // --- duration ------------------------------------------------------
     // Nothing to compare against, which is every track imported from a
@@ -349,8 +405,44 @@ class TrackMatcher {
       if (_containsPhrase(haystack, unwanted)) score -= 25;
     }
 
+    // --- nothing vouches for this being the same artist ------------------
+    // Not one word of the artist we asked for appears in the candidate's
+    // title, its artist, its uploader or its publisher. Everything else that
+    // got the candidate this far — the title, the length, the variant — is
+    // shared by every cover, every re-upload and every unrelated song that
+    // happens to be called the same thing.
+    //
+    // The case this exists for: "Gaijin Entertainment - Dancing on the Edge"
+    // was matched to a Korean song of exactly the same name, by OpalROSE, of
+    // very nearly the same length. Title 45 + duration 30 + variant 10 = 85
+    // against a threshold of 60, with the artist contributing nothing at all —
+    // comfortably enough to be accepted, and enough to stop the search early.
+    //
+    // So a candidate no artist evidence supports can no longer clear the bar
+    // on its own. It is still scored and still ranked, because when it *is*
+    // the only thing on offer the caller wants to report how close it came.
+    //
+    // This deliberately takes back some of what the "exact title is worth more
+    // when it is the only thing there is" bonus above was added to rescue:
+    // tracks whose Spotify artist is a rights holder no upload names will now
+    // report "not found" rather than matching on the title alone. That is the
+    // intended trade. A track the user is told was not found costs them a
+    // manual search; a track quietly filled with the wrong song costs them the
+    // rest of the library's credibility, and is only ever noticed by listening.
+    if (artistScore == 0 && _isCheckableArtist(wantedArtist)) {
+      return math.min(score, _acceptThreshold - 1);
+    }
+
     return score;
   }
+
+  /// Whether [matchKeyedArtist] is a name a candidate can be held against.
+  ///
+  /// A track with no artist, or one the parsers gave up on, has nothing to
+  /// check — refusing every candidate for failing to match "unknown artist"
+  /// would leave those tracks with no way to be downloaded at all.
+  static bool _isCheckableArtist(String matchKeyedArtist) =>
+      matchKeyedArtist.isNotEmpty && matchKeyedArtist != 'unknown artist';
 
   /// Words that mean the upload is not the song.
   static const List<String> _noiseTerms = [
@@ -430,6 +522,30 @@ class TrackMatcher {
     final hits = wantedWords.where(candidateWords.contains).length;
     return hits / wantedWords.length;
   }
+}
+
+/// One search result, with what the matcher made of it.
+///
+/// The score is carried so the picker can order the list and mark the ones the
+/// matcher would have accepted on its own — which is the difference between a
+/// list of twenty songs and a list with the likely answer at the top of it.
+class RankedCandidate {
+  const RankedCandidate({
+    required this.candidate,
+    required this.sourceName,
+    required this.score,
+  });
+
+  final SourceTrack candidate;
+
+  /// The provider's display name, e.g. `YouTube`. Shown because which service
+  /// a recording comes from is part of choosing between two of them.
+  final String sourceName;
+
+  final int score;
+
+  /// Whether the matcher would have taken this one unattended.
+  bool get isConfident => score >= TrackMatcher._acceptThreshold;
 }
 
 /// What one source made of one query.

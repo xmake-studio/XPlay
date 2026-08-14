@@ -737,4 +737,77 @@ Tracklist:
       expect(env.stateOf(added.id), DownloadState.completed);
     });
   });
+
+  // What the picker shows when the matcher has refused. It is deliberately
+  // *not* the matcher's shortlist: the refusal is the reason the list is on
+  // screen, so filtering by the rule that produced it would show nothing.
+  group('offering every source for a track', () {
+    test('candidates come back ranked, refused ones included', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Dancing on the Edge',
+        artist: 'Gaijin Entertainment',
+        duration: const Duration(minutes: 4),
+      );
+      env.audio.searchResults = [
+        video(id: 'weak', title: 'Something Else', artist: 'Nobody'),
+        video(
+          id: 'strong',
+          title: 'Dancing on the Edge',
+          artist: 'Gaijin Entertainment',
+        ),
+      ];
+
+      final found = await env.imports.findSourcesFor(track);
+
+      expect(found.length, 2, reason: 'the weak one is offered too');
+      expect(found.first.candidate.ref.id, 'strong');
+      expect(found.first.isConfident, isTrue);
+      expect(found.last.isConfident, isFalse);
+      // The provider's display name, which the row shows: choosing between two
+      // near-identical uploads is partly choosing which service to take it from.
+      expect(found.first.sourceName, env.sources.audio.displayName);
+    });
+
+    test('a candidate several queries return is offered once', () async {
+      // The fake answers every query with the same list, which is exactly the
+      // shape a real search has: three queries, heavily overlapping results.
+      final env = await newTestEnv();
+      final track = env.addTrack(title: 'Song', artist: 'Artist');
+      env.audio.searchResults = [video(id: 'v1', title: 'Song')];
+
+      expect((await env.imports.findSourcesFor(track)).length, 1);
+    });
+
+    test('the track nothing could be matched to still gets a list', () async {
+      // The exact case: an OST credited to a studio no upload names. The
+      // matcher refuses every candidate, and the picker has to show them
+      // anyway or the refusal is a dead end.
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Dancing on the Edge',
+        artist: 'Gaijin Entertainment',
+        duration: const Duration(minutes: 4),
+      );
+      env.audio.searchResults = [
+        video(
+          id: 'ost',
+          title: 'Dancing on the Edge',
+          artist: 'War Thunder OST',
+        ),
+      ];
+
+      expect(
+        () => env.imports.findSourcesFor(track),
+        returnsNormally,
+      );
+      final found = await env.imports.findSourcesFor(track);
+      expect(found.single.candidate.ref.id, 'ost');
+      expect(
+        found.single.isConfident,
+        isFalse,
+        reason: 'nothing vouches for the artist, so it is shown unstarred',
+      );
+    });
+  });
 }

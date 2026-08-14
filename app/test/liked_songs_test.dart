@@ -456,12 +456,12 @@ void main() {
 
       expect(find.byType(TrackRow), findsOneWidget);
 
-      await tester.tap(find.byTooltip('Remove star'));
+      await tester.tap(find.byTooltip('Unlike'));
       await tester.pumpAndSettle();
 
       expect(env.library.track(track.id)!.favorite, isFalse);
       expect(find.byType(TrackRow), findsNothing);
-      expect(find.textContaining('Nothing starred yet'), findsOneWidget);
+      expect(find.textContaining('Nothing liked yet'), findsOneWidget);
       expect(find.byType(PlaylistView), findsOneWidget);
     });
 

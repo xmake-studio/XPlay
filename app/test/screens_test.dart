@@ -63,11 +63,11 @@ void main() {
       final track = env.addTrack(title: 'Nightcall', downloaded: true);
 
       await pumpApp(tester, env);
-      await tester.tap(find.byTooltip('Star').first);
+      await tester.tap(find.byTooltip('Like').first);
       await tester.pump();
 
       expect(env.library.track(track.id)!.favorite, isTrue);
-      expect(find.byTooltip('Remove star'), findsWidgets);
+      expect(find.byTooltip('Unlike'), findsWidgets);
     });
 
     testWidgets('searching narrows the list', (tester) async {
@@ -388,13 +388,17 @@ void main() {
   group('the full player and its sheets', () {
     setUpTestEnv();
 
-    Future<void> playSomething(WidgetTester tester, TestEnv env) async {
+    Future<void> playSomething(
+      WidgetTester tester,
+      TestEnv env, {
+      Size size = const Size(1280, 900),
+    }) async {
       final track = env.addTrack(
         title: 'Nightcall',
         artist: 'Kavinsky',
         downloaded: true,
       );
-      await pumpApp(tester, env);
+      await pumpApp(tester, env, size: size);
       await env.player.playTrack(track);
       await tester.pump();
     }
@@ -549,6 +553,32 @@ void main() {
       // The lyrics panel beside it has always offered to look again; the
       // cover, which is the bigger thing on screen, offered nothing.
       expect(find.text('Try to find artwork'), findsOneWidget);
+    });
+
+    testWidgets('a short window keeps the transport on screen', (tester) async {
+      final env = testEnv;
+      // The panel used to be one centred column: shrink the window and the
+      // scrubber and the play button went off the bottom, unreachable.
+      await playSomething(tester, env, size: const Size(1280, 380));
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(PlayerBar),
+          matching: find.text('Nightcall'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      final play = find.byIcon(Icons.pause).last;
+      expect(
+        tester.getBottomLeft(play).dy,
+        lessThanOrEqualTo(380.0),
+        reason: 'the play button has fallen off the window',
+      );
+      await tester.tap(play);
+      await tester.pump();
+      expect(env.player.isPlaying, isFalse);
     });
 
     testWidgets('each shuffle mode has an icon of its own', (tester) async {

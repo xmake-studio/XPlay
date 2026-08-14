@@ -18,8 +18,9 @@ class PlayerBar extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final player = ref.watch(playerProvider);
-    final track = player.currentTrack;
+    // The library's row, so the heart reflects liking it from here. See
+    // [currentTrackProvider].
+    final track = ref.watch(currentTrackProvider);
     final isWide = MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
 
     return Container(
@@ -115,9 +116,9 @@ class _NowPlaying extends ConsumerWidget {
           ),
           IconButton(
             iconSize: 17,
-            tooltip: track.favorite ? 'Remove star' : 'Star',
+            tooltip: track.favorite ? 'Unlike' : 'Like',
             icon: Icon(
-              track.favorite ? Icons.star : Icons.star_border,
+              track.favorite ? Icons.favorite : Icons.favorite_border,
               color: track.favorite ? context.colors.accent : context.colors.textTertiary,
             ),
             onPressed: () {

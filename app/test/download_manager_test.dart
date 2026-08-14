@@ -1144,6 +1144,150 @@ void main() {
     });
   });
 
+  // The ref the matcher writes outlives the file it fetched, and the download
+  // path only matches a track whose ref is *not* already an audio source. So a
+  // track matched to the wrong recording was re-fetched from that same wrong
+  // recording every time, and "re-download" could not change the one thing the
+  // user wanted changed.
+  group('undoing a bad match', () {
+    test('re-downloading goes back to the source it was imported under',
+        () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Dancing on the Edge',
+        artist: 'Gaijin Entertainment',
+        source: const SourceRef(provider: 'spotify', id: 'sp1'),
+      );
+      // What the queue writes once the matcher has chosen. Both refs are now
+      // recorded against the track.
+      env.library.save(
+        track.copyWith(source: const SourceRef(provider: 'youtube', id: 'bad')),
+      );
+
+      final reset = env.downloads.forgetMatch(env.library.track(track.id)!);
+
+      expect(reset.source, const SourceRef(provider: 'spotify', id: 'sp1'));
+      expect(
+        env.library.track(track.id)!.source,
+        const SourceRef(provider: 'spotify', id: 'sp1'),
+        reason: 'the reset has to be saved, not just returned',
+      );
+    });
+
+    test('the next download then picks a different recording', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Dancing on the Edge',
+        artist: 'Gaijin Entertainment',
+        duration: const Duration(seconds: 200),
+        source: const SourceRef(provider: 'spotify', id: 'sp1'),
+      );
+      env.library.save(
+        track.copyWith(source: const SourceRef(provider: 'youtube', id: 'bad')),
+      );
+      env.audio.searchResults = [
+        const SourceTrackFixture(
+          id: 'right',
+          title: 'Dancing on the Edge',
+          artist: 'Gaijin Entertainment',
+          seconds: 200,
+        ).build(),
+      ];
+      env.offerStream('right');
+
+      env.downloads.enqueue(env.downloads.forgetMatch(env.library.track(track.id)!));
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.source, const SourceRef(provider: 'youtube', id: 'right'));
+      expect(stored.audio, isNotNull);
+    });
+
+    test('choosing a recording downloads it and clears the failed row',
+        () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Dancing on the Edge',
+        artist: 'Gaijin Entertainment',
+        duration: Duration.zero,
+        source: const SourceRef(provider: 'spotify', id: 'sp1'),
+      );
+      // The queue tried and gave up, which is how the picker gets opened.
+      env.audio.searchResults = const [];
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.stateOf(track.id) == DownloadState.failed,
+        timeout: const Duration(seconds: 10),
+      );
+
+      env.offerStream('chosen');
+      await env.downloads.useSource(
+        env.library.track(track.id)!,
+        const SourceTrackFixture(
+          id: 'chosen',
+          title: 'Dancing on the Edge',
+          artist: 'War Thunder OST',
+          seconds: 200,
+        ).build(),
+      );
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.source, const SourceRef(provider: 'youtube', id: 'chosen'));
+      expect(stored.audio, isNotNull);
+      expect(
+        stored.duration,
+        const Duration(seconds: 200),
+        reason: 'an import with no length takes the chosen upload\'s',
+      );
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(
+        env.downloadDao.byTrack(track.id)!.failure,
+        isNull,
+        reason: 'the old error was about a recording nobody is fetching now',
+      );
+    });
+
+    test('choosing replaces the file a wrong match already produced', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'wrong'),
+        downloaded: true,
+      );
+      env.offerStream('right');
+
+      await env.downloads.useSource(
+        track,
+        const SourceTrackFixture(
+          id: 'right',
+          title: 'Song',
+          artist: 'Artist',
+          seconds: 180,
+        ).build(),
+      );
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      final stored = env.library.track(track.id)!;
+      expect(stored.source, const SourceRef(provider: 'youtube', id: 'right'));
+      expect(stored.audio, isNotNull);
+      expect(env.stateOf(track.id), DownloadState.completed);
+    });
+
+    test('a track the user picked out themselves is left alone', () async {
+      // Added straight from a YouTube or SoundCloud search: that upload *is*
+      // the track, and re-downloading must not go looking for a different one.
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'youtube', id: 'chosen'),
+      );
+
+      expect(
+        env.downloads.forgetMatch(track).source,
+        const SourceRef(provider: 'youtube', id: 'chosen'),
+      );
+    });
+  });
+
   group('a queue the size of an imported library', () {
     /// Roughly what a Spotify export produces: a metadata-only source and no
     /// length, because the export does not carry one.

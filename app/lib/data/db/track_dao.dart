@@ -500,6 +500,23 @@ class TrackDao {
     return rows.isEmpty ? null : _hydrate(rows).single;
   }
 
+  /// Every ref [trackId] has ever been known by.
+  ///
+  /// See [_rememberSource]: a track imported from Spotify and then matched to a
+  /// SoundCloud upload carries both, and the Spotify one is the only record of
+  /// where the track came from before this app guessed. That is what makes a
+  /// bad guess undoable.
+  List<SourceRef> sourcesFor(String trackId) {
+    final rows = _raw.select(
+      'SELECT provider, id FROM track_sources WHERE track_id = ?',
+      [trackId],
+    );
+    return [
+      for (final row in rows)
+        SourceRef(provider: row.string('provider'), id: row.string('id')),
+    ];
+  }
+
   /// How many live tracks reference [relativePath].
   ///
   /// The download is only safe to delete when this reaches zero.

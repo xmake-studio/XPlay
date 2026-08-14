@@ -27,6 +27,7 @@ class TrackRow extends StatelessWidget {
     this.selected = false,
     this.onToggleSelected,
     this.onContextMenu,
+    this.onArtworkTap,
     super.key,
   });
 
@@ -45,6 +46,14 @@ class TrackRow extends StatelessWidget {
 
   /// Opens the row's context menu at a pointer position.
   final void Function(Offset position)? onContextMenu;
+
+  /// Tapping the cover of the row that is *already* playing.
+  ///
+  /// Only wired while [isCurrent]: on any other row the cover is part of the
+  /// row, and tapping it plays the track like the rest of it does. On the
+  /// playing row there is nothing to start, and the cover is the same handle
+  /// that opens the full player from the player bar.
+  final VoidCallback? onArtworkTap;
 
   /// Replaces the duration column, for screens that need something else there.
   final Widget? trailing;
@@ -101,6 +110,9 @@ class TrackRow extends StatelessWidget {
                   track: track,
                   isCurrent: isCurrent,
                   isPlaying: isPlaying,
+                  // Not while selecting: there a tap anywhere on the row,
+                  // cover included, ticks it.
+                  onTap: selectable ? null : onArtworkTap,
                 ),
                 const SizedBox(width: XSpace.md),
                 Expanded(
@@ -155,11 +167,11 @@ class TrackRow extends StatelessWidget {
                   ),
                 if (onToggleFavorite != null)
                   _IconAction(
-                    icon: track.favorite ? Icons.star : Icons.star_border,
+                    icon: track.favorite ? Icons.favorite : Icons.favorite_border,
                     colour: track.favorite
                         ? context.colors.accent
                         : context.colors.textTertiary,
-                    tooltip: track.favorite ? 'Remove star' : 'Star',
+                    tooltip: track.favorite ? 'Unlike' : 'Like',
                     onTap: onToggleFavorite!,
                   ),
                 SizedBox(
@@ -199,17 +211,20 @@ class _Artwork extends StatelessWidget {
     required this.track,
     required this.isCurrent,
     required this.isPlaying,
+    this.onTap,
   });
 
   final Track track;
   final bool isCurrent;
   final bool isPlaying;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final artwork = TrackArtwork(track: track, size: 36);
     if (!isCurrent) return artwork;
 
+    final tap = onTap;
     return SizedBox(
       width: 36,
       height: 36,
@@ -224,6 +239,20 @@ class _Artwork extends StatelessWidget {
             ),
             child: Center(child: PlayingBars(animate: isPlaying, size: 15)),
           ),
+          if (tap != null)
+            Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: tap,
+                borderRadius: XRadius.allSmall,
+                // The row beneath would otherwise restart the track as well.
+                child: Tooltip(
+                  message: 'Open now playing',
+                  waitDuration: const Duration(milliseconds: 600),
+                  child: const SizedBox.expand(),
+                ),
+              ),
+            ),
         ],
       ),
     );

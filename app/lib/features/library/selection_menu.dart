@@ -31,8 +31,8 @@ Future<void> showSelectionMenu(
   if (tracks.isEmpty) return Future.value();
   final player = ref.read(playerProvider);
 
-  // Starring a mixed selection stars the lot; only when every one of them is
-  // already starred does the entry become the way to take them out again. Any
+  // Liking a mixed selection likes the lot; only when every one of them is
+  // already liked does the entry become the way to take them out again. Any
   // other rule turns one menu entry into a coin toss.
   final allStarred = tracks.every((track) => track.favorite);
 
@@ -68,8 +68,8 @@ Future<void> showSelectionMenu(
         },
       ),
       ContextMenuEntry(
-        icon: allStarred ? Icons.star_border : Icons.star,
-        label: allStarred ? 'Remove star' : 'Star',
+        icon: allStarred ? Icons.favorite_border : Icons.favorite,
+        label: allStarred ? 'Unlike' : 'Like',
         detail: allStarred
             ? 'Takes them out of Liked Songs'
             : 'Puts them in Liked Songs',
@@ -79,7 +79,7 @@ Future<void> showSelectionMenu(
                 favorite: !allStarred,
               );
           invalidateLibraryFrom(ref);
-          // Unstarring inside Liked Songs empties the selection of everything
+          // Unliking inside Liked Songs empties the selection of everything
           // it was about, so the mode goes with it.
           if (allStarred && playlistId == Playlist.likedId) {
             onClearSelection?.call();
@@ -107,7 +107,7 @@ Future<void> showSelectionMenu(
         label: 'Download again',
         onSelected: () => BulkActions.redownload(context, ref, tracks),
       ),
-      // Liked Songs has no "remove": the star entry above is it.
+      // Liked Songs has no "remove": the like entry above is it.
       if (playlistId != null && playlistId != Playlist.likedId)
         ContextMenuEntry(
           icon: Icons.playlist_remove,

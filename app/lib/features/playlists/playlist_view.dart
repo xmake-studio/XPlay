@@ -12,6 +12,7 @@ import '../../ui/widgets/track_row.dart';
 import '../library/bulk_actions.dart';
 import '../library/selection_menu.dart';
 import '../library/track_menu.dart';
+import '../player/now_playing_screen.dart';
 import 'add_to_playlist.dart';
 import 'playlist_actions.dart';
 
@@ -92,13 +93,13 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
             }),
             onClear: _clearSelection,
             actions: [
-              // In Liked Songs the way out is the star, so that is what the
+              // In Liked Songs the way out is the like, so that is what the
               // button does. Everywhere else it takes the tracks out of the
-              // playlist and leaves them starred or not as they were.
+              // playlist and leaves them liked or not as they were.
               if (playlist.isLiked)
                 SelectionAction(
-                  icon: Icons.star_border,
-                  label: 'Remove star',
+                  icon: Icons.favorite_border,
+                  label: 'Unlike',
                   onPressed: chosen.isEmpty
                       ? null
                       : () {
@@ -360,8 +361,8 @@ class _TrackList extends ConsumerWidget {
         onToggleSelected: () => onToggle(track.id),
         onLongPress: () => onStartSelecting(track.id),
         leading: handle,
-        // The star is the whole of the membership control in Liked Songs, and
-        // in any other playlist it is the same star the library shows — there
+        // The heart is the whole of the membership control in Liked Songs, and
+        // in any other playlist it is the same heart the library shows — there
         // was no reason it only existed on one screen.
         onToggleFavorite: () {
           ref.read(libraryProvider).setFavorite(
@@ -375,6 +376,7 @@ class _TrackList extends ConsumerWidget {
           startIndex: index,
           collectionId: playlistId,
         ),
+        onArtworkTap: () => NowPlayingScreen.open(context),
         onMenu: (position) => _openMenu(context, ref, track, position),
         onContextMenu: (position) => _openMenu(context, ref, track, position),
       );
@@ -466,14 +468,14 @@ class _EmptyState extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
-                playlist.isLiked ? Icons.star_border : Icons.queue_music,
+                playlist.isLiked ? Icons.favorite_border : Icons.queue_music,
                 size: 34,
                 color: context.colors.textTertiary,
               ),
               const SizedBox(height: XSpace.lg),
               Text(
                 playlist.isLiked
-                    ? 'Nothing starred yet'
+                    ? 'Nothing liked yet'
                     : 'Nothing in "${playlist.name}" yet',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.titleSmall,
@@ -481,8 +483,8 @@ class _EmptyState extends StatelessWidget {
               const SizedBox(height: XSpace.sm),
               Text(
                 playlist.isLiked
-                    ? 'Star a track anywhere in XPlay and it appears here. '
-                        'Remove the star and it leaves.'
+                    ? 'Like a track anywhere in XPlay and it appears here. '
+                        'Remove the like and it leaves.'
                     : 'Select tracks in your library and choose '
                         '"Add to playlist".',
                 textAlign: TextAlign.center,

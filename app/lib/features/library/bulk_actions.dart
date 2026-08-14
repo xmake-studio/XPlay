@@ -80,7 +80,11 @@ abstract final class BulkActions {
     for (final track in tracks) {
       if (track.isDownloaded) await library.removeDownload(track.id);
       final refreshed = library.track(track.id);
-      if (refreshed != null) requeued.add(refreshed);
+      if (refreshed == null) continue;
+      // The file is only half of what "wrong song" means. The other half is the
+      // recording the matcher picked, which outlives the file and would be
+      // fetched again unchanged — see [DownloadManager.forgetMatch].
+      requeued.add(downloads.forgetMatch(refreshed));
     }
     downloads.enqueueAll(requeued, quality: quality);
 

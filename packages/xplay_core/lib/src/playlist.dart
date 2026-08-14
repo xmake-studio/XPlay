@@ -11,7 +11,7 @@ enum PlaylistOrigin {
 
   /// The one playlist the app owns rather than the user: everything starred,
   /// and nothing else. See [Playlist.likedId].
-  liked('Everything you have starred');
+  liked('Everything you have liked');
 
   const PlaylistOrigin(this.label);
 

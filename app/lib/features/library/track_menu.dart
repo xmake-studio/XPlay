@@ -5,6 +5,7 @@ import 'package:xplay_core/xplay_core.dart';
 import '../../core/formatting.dart';
 import '../../providers.dart';
 import '../../ui/widgets/context_menu.dart';
+import '../downloads/source_picker_sheet.dart';
 import '../player/variants_sheet.dart';
 import '../playlists/add_to_playlist.dart';
 import 'bulk_actions.dart';
@@ -52,8 +53,8 @@ Future<void> showTrackMenu(
         onSelected: () => player.addToQueue(track),
       ),
       ContextMenuEntry(
-        icon: track.favorite ? Icons.star_border : Icons.star,
-        label: track.favorite ? 'Remove star' : 'Star',
+        icon: track.favorite ? Icons.favorite_border : Icons.favorite,
+        label: track.favorite ? 'Unlike' : 'Like',
         detail: track.favorite
             ? 'Takes it out of Liked Songs'
             : 'Puts it in Liked Songs',
@@ -99,7 +100,16 @@ Future<void> showTrackMenu(
         label: 'Download again',
         onSelected: () => BulkActions.redownload(context, ref, [track]),
       ),
-      // Not offered inside Liked Songs: the star above is what takes a track
+      // Also here, not only on the failed row in the queue: the row is easy to
+      // dismiss, and the complaint about a wrong or missing download is far
+      // more often made while looking at the track itself.
+      ContextMenuEntry(
+        icon: Icons.playlist_add_check_circle_outlined,
+        label: 'Pick a source…',
+        detail: 'Choose which recording to download',
+        onSelected: () => showSourcePicker(context, track),
+      ),
+      // Not offered inside Liked Songs: the heart above is what takes a track
       // out of it, and a second entry claiming to do the same thing another way
       // would be a lie.
       if (playlistId != null && playlistId != Playlist.likedId)

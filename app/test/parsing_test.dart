@@ -392,7 +392,17 @@ Tracklist:
     // that upload and a length of zero. Measured on a real queue, that pair
     // was most of what "nothing found" meant: 97 tracks refused with an exact
     // title match sitting at the top of the results from both sources, scoring
-    // 55 against a threshold of 60.
+    // 55 against a threshold of 60. An exact title was made worth ten more
+    // points when it was the only signal there was, which let those through.
+    //
+    // That has since been taken back, and the group below now asserts the
+    // opposite of what it used to. The reason is a track it let through:
+    // "Gaijin Entertainment - Dancing on the Edge" was matched to a Korean
+    // song of the same name by OpalROSE and downloaded, silently, with nothing
+    // but the title agreeing. See the "no artist evidence" case further down.
+    // An exact title shared by two different songs is not rare — it is how
+    // covers, remakes and coincidences all look — and the cost of being wrong
+    // is a library that quietly contains the wrong music.
     group('an import with no length and an artist nobody else uses', () {
       int loose(SourceTrack candidate) => TrackMatcher.scoreCandidate(
             candidate,
@@ -401,12 +411,27 @@ Tracklist:
             duration: Duration.zero,
           );
 
-      test('an exact title is enough on its own', () {
+      test('an exact title is not enough on its own', () {
         expect(
           loose(_candidate(
             title: 'Red Sun In The Sky',
             artist: 'DJ Z3D0NG',
             seconds: 374,
+          )),
+          lessThan(60),
+        );
+      });
+
+      test('the same upload is taken once anything names the artist', () {
+        // The rescue that survives, and the one that was always sound: the
+        // uploader, the publisher or the title itself saying "Gippeul" is real
+        // evidence, and it is what separates this from a coincidence of names.
+        expect(
+          loose(_candidate(
+            title: 'Red Sun In The Sky',
+            artist: 'DJ Z3D0NG',
+            seconds: 374,
+            uploader: 'Gippeul',
           )),
           greaterThanOrEqualTo(60),
         );
@@ -457,6 +482,65 @@ Tracklist:
       });
     });
 
+    // The match that made all of the above worth revisiting. Downloaded and
+    // committed at score 85, and only ever detectable by listening to it.
+    group('no artist evidence', () {
+      test('a same-named song by a stranger is refused', () {
+        expect(
+          TrackMatcher.scoreCandidate(
+            // matchKey drops the bracketed part, so this is an *exact* title
+            // match, of very nearly the right length. Everything agreed except
+            // the one thing that identifies a recording.
+            _candidate(
+              title: 'Dancing on the Edge (끝자락에서의 춤)',
+              artist: 'OpalROSE',
+              seconds: 199,
+              uploader: 'NuWaaV entertainment',
+            ),
+            title: 'Dancing on the Edge',
+            artist: 'Gaijin Entertainment',
+            duration: const Duration(seconds: 200),
+          ),
+          lessThan(60),
+        );
+      });
+
+      test('the real upload is unaffected', () {
+        expect(
+          TrackMatcher.scoreCandidate(
+            _candidate(
+              title: 'Dancing on the Edge',
+              artist: 'Gaijin Entertainment',
+              seconds: 200,
+            ),
+            title: 'Dancing on the Edge',
+            artist: 'Gaijin Entertainment',
+            duration: const Duration(seconds: 200),
+          ),
+          greaterThanOrEqualTo(60),
+        );
+      });
+
+      test('a track with no artist to check is still matchable', () {
+        // Nothing to hold a candidate against, so the rule must not apply:
+        // refusing everything for failing to match "unknown artist" would
+        // leave these with no way to be downloaded at all.
+        expect(
+          TrackMatcher.scoreCandidate(
+            _candidate(
+              title: 'Dancing on the Edge',
+              artist: 'Whoever',
+              seconds: 200,
+            ),
+            title: 'Dancing on the Edge',
+            artist: 'Unknown artist',
+            duration: const Duration(seconds: 200),
+          ),
+          greaterThanOrEqualTo(60),
+        );
+      });
+    });
+
     group('noise words the request asked for', () {
       // "mix" is inside "remix", so every upload of a track the user imported
       // *because* it is a remix lost 25 points for being one. Live scores for
@@ -475,8 +559,29 @@ Tracklist:
             artist: 'Aditya Bajpai',
             seconds: 121,
             variant: TrackVariant.remix,
+            // The upload credits the artist the request named. Needed since a
+            // candidate nothing at all vouches for can no longer clear the
+            // threshold on its title alone; this test is about the noise-word
+            // penalty, so it is given the artist evidence to keep it there.
+            uploader: 'William Jacobs',
           )),
           greaterThanOrEqualTo(60),
+        );
+      });
+
+      test('the remix label itself still costs nothing', () {
+        // The point of the group, isolated from the artist rule: the same
+        // upload must not score lower for carrying the variant the request
+        // asked for by name.
+        int forVariant(TrackVariant variant) => wanted(_candidate(
+              title: 'Krusty Krab Spongebob Trap Remix Vine Theme',
+              artist: 'William Jacobs',
+              seconds: 121,
+              variant: variant,
+            ));
+        expect(
+          forVariant(TrackVariant.remix),
+          greaterThanOrEqualTo(forVariant(TrackVariant.original)),
         );
       });
 

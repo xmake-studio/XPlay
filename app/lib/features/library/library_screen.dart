@@ -9,6 +9,7 @@ import '../../providers.dart';
 import '../../ui/widgets/selection_toolbar.dart';
 import '../../ui/widgets/track_row.dart';
 import '../../ui/widgets/x_scrollbar.dart';
+import '../player/now_playing_screen.dart';
 import '../playlists/add_to_playlist.dart';
 import 'bulk_actions.dart';
 import 'filter_bar.dart';
@@ -171,6 +172,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                             _toggle(index, track.id, tracks),
                         onLongPress: () => _startSelecting(index, track.id),
                         onTap: () => player.playAll(tracks, startIndex: index),
+                        onArtworkTap: () => NowPlayingScreen.open(context),
                         onToggleFavorite: () {
                           ref.read(libraryProvider).setFavorite(
                                 track.id,

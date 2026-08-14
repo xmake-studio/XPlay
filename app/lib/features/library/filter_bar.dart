@@ -101,8 +101,8 @@ class _FilterBarState extends ConsumerState<FilterBar> {
               ),
               const SizedBox(width: XSpace.xs),
               _Toggle(
-                icon: Icons.star,
-                tooltip: 'Starred only',
+                icon: Icons.favorite,
+                tooltip: 'Liked only',
                 selected: query.favouritesOnly,
                 onTap: () => _update(
                   (q) => q.copyWith(favouritesOnly: !q.favouritesOnly),

@@ -194,6 +194,25 @@ final currentTrackIdProvider = Provider<String?>(
   (ref) => ref.watch(playerProvider.select((player) => player.currentTrack?.id)),
 );
 
+/// The playing track as the *library* currently has it.
+///
+/// [PlayerController.currentTrack] is the copy the queue was handed when
+/// playback started, and it never changes again: starring the track, or finding
+/// it a cover, writes to the database and leaves that copy untouched. Anything
+/// that draws the track's own state — the heart, the artwork, the "no cover"
+/// prompt — has to re-read the row instead, or it shows the state the track was
+/// in when it began playing for as long as it plays.
+final currentTrackProvider = Provider<Track?>((ref) {
+  ref.watch(libraryChangedProvider);
+  final id = ref.watch(currentTrackIdProvider);
+  if (id == null) return null;
+  // Falls back to the player's copy for a track that is not in the library —
+  // nothing plays that way today, but "playing yet invisible" is the worse
+  // failure of the two.
+  return ref.watch(libraryProvider).track(id) ??
+      ref.read(playerProvider).currentTrack;
+});
+
 /// Whether the engine is running, and nothing else about it.
 ///
 /// Narrow for the same reason as [currentTrackIdProvider]: the playing marker

@@ -890,6 +890,17 @@ class ImportService {
     ].take(limit).toList();
   }
 
+  /// Everything the audio sources offer for [track], best first.
+  ///
+  /// For the picker the download queue falls back to when it cannot choose by
+  /// itself. Unfiltered on purpose: the whole reason it is being shown is that
+  /// the automatic rules said no to everything.
+  Future<List<RankedCandidate>> findSourcesFor(
+    Track track, {
+    int limit = 20,
+  }) =>
+      TrackMatcher.across(_sources.audioSources).rank(track, limit: limit);
+
   /// Adds a chosen variant, linked back to the original.
   Future<Track> addVariant(
     Track original,

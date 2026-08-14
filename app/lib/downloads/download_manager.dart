@@ -229,6 +229,95 @@ class DownloadManager extends ChangeNotifier {
     unawaited(pump());
   }
 
+  /// Undoes the matcher's choice of recording for [track].
+  ///
+  /// "Re-download" used to mean only "fetch that file again". But the ref the
+  /// matcher wrote at download time survives the file, and [_downloadAndCommit]
+  /// runs the matcher only for a track whose ref is *not* already an audio
+  /// source — so a track matched to the wrong recording was re-fetched from
+  /// that same wrong recording, every time, for good. The one thing the user
+  /// wanted to change was the one thing the button could not change.
+  ///
+  /// So the audio ref is put back to the origin the track was imported under —
+  /// its Spotify entry, or whatever else named it without offering audio — and
+  /// the next download starts by asking the matcher again.
+  ///
+  /// Returns the track as it now stands, saved. A track with no such origin is
+  /// returned untouched: a song added straight from a SoundCloud or YouTube
+  /// search *is* that upload, the user picked it, and re-downloading it must
+  /// not quietly go looking for a different one.
+  Track forgetMatch(Track track) {
+    final current = track.source;
+    if (current == null || current.isLocal) return track;
+    // Not a ref the matcher chose, so there is nothing to undo.
+    if (_sources.audioSourceFor(current.provider) == null) return track;
+
+    final origin = _originRefFor(track);
+    if (origin == null) return track;
+
+    final reset = track.copyWith(source: origin);
+    _library.save(reset);
+    log.info(_tag, '${track.title}: forgetting $current, will match again');
+    return reset;
+  }
+
+  /// The ref [track] was known by before an audio source was matched to it.
+  ///
+  /// Anything that is not an audio provider qualifies: a Spotify entry, or the
+  /// `lookup` placeholder a compilation's track list is imported under. Both
+  /// mean "named, but with no audio yet", which is precisely the state the
+  /// matcher exists to resolve.
+  SourceRef? _originRefFor(Track track) {
+    for (final ref in _library.sourcesFor(track.id)) {
+      if (ref.isLocal) continue;
+      if (_sources.audioSourceFor(ref.provider) != null) continue;
+      return ref;
+    }
+    return null;
+  }
+
+  /// Downloads [track] from [chosen], because the user said so.
+  ///
+  /// The end of the road the matcher cannot always finish. Whatever it decided
+  /// — a wrong recording, or nothing at all — is replaced outright: this ref
+  /// was not guessed, so nothing here second-guesses it. The job jumps the
+  /// queue, since somebody is watching it.
+  Future<DownloadJob?> useSource(
+    Track track,
+    SourceTrack chosen, {
+    AudioQuality? quality,
+  }) async {
+    // Whatever is on disk was fetched from a recording the user has just
+    // rejected by picking a different one.
+    if (track.isDownloaded) await _library.removeDownload(track.id);
+
+    final current = _library.track(track.id) ?? track;
+    final picked = current.copyWith(
+      source: chosen.ref,
+      artworkUrl: current.artworkUrl ?? chosen.artworkUrl,
+      // A Spotify export carries no length. The upload the user pointed at
+      // does, and it is now the best number anyone has.
+      duration: current.duration > Duration.zero
+          ? current.duration
+          : chosen.duration,
+    );
+    _library.save(picked);
+
+    // The failed row describes an attempt at a recording nobody is going to
+    // fetch now, and leaving it there would show the old error against a
+    // download that has started again.
+    final existing = _dao.byTrack(picked.id);
+    if (existing != null) remove(existing.id);
+
+    // This recording may itself be one that failed earlier — the user is
+    // entitled to insist, and to not sit out a backoff they did not cause.
+    _failedSources.remove('${chosen.ref.provider}:${chosen.ref.baseId}');
+    _health.wakeAll();
+
+    log.info(_tag, '${picked.title}: user chose ${chosen.ref}');
+    return enqueue(picked, quality: quality, priority: 100);
+  }
+
   /// Moves a job to the front, for when the user presses play on something
   /// that is still waiting behind a large import.
   void prioritise(String trackId) {
@@ -776,12 +865,19 @@ class DownloadManager extends ChangeNotifier {
   /// Returns null when there is nowhere else to look or nothing good enough
   /// there, in which case the caller reports the original failure — which is
   /// the more informative one.
+  ///
+  /// [durationIsBorrowed] says the length on [track] was copied off the
+  /// candidate that is now being rejected, rather than stated by the metadata
+  /// source. Length is the matcher's strongest signal, so handing it a guess
+  /// and letting it treat that as fact is how one bad match becomes the
+  /// evidence for the next one.
   Future<(Track, SourceRef)?> _rematchAway(
     Track track,
     SourceRef from,
     Set<String> rejected,
-    CancellationToken token,
-  ) async {
+    CancellationToken token, {
+    bool durationIsBorrowed = false,
+  }) async {
     final others = [
       for (final source in _sources.audioSources)
         if (!rejected.contains(source.key)) source,
@@ -792,7 +888,10 @@ class DownloadManager extends ChangeNotifier {
     final SourceTrack match;
     try {
       match = await TrackMatcher.across(others, health: _health).findAudioFor(
-        track,
+        // A borrowed length is put back to "unknown" for the search. The
+        // matcher then judges the candidate the way it judges any track whose
+        // length nobody stated, which is exactly what the situation is.
+        durationIsBorrowed ? track.copyWith(duration: Duration.zero) : track,
         approximateDuration: from.needsMatching,
       );
     } on XPlayFailure catch (failure) {
@@ -803,8 +902,12 @@ class DownloadManager extends ChangeNotifier {
     final moved = track.copyWith(
       source: match.ref,
       artworkUrl: track.artworkUrl ?? match.artworkUrl,
-      duration:
-          track.duration > Duration.zero ? track.duration : match.duration,
+      // The length stored against a rejected candidate belongs to that
+      // candidate, so the new one's replaces it. A length the metadata source
+      // stated is the better number and is kept.
+      duration: track.duration > Duration.zero && !durationIsBorrowed
+          ? track.duration
+          : match.duration,
     );
     _library.save(moved);
     log.info(_tag, '${track.title}: moved to ${match.ref}');
@@ -819,6 +922,10 @@ class DownloadManager extends ChangeNotifier {
   ) async {
     var track = initialTrack;
     var source = initialSource;
+
+    // Whether the length now on [track] is one a candidate supplied rather
+    // than one the metadata source stated. See [_rematchAway].
+    var durationIsBorrowed = false;
 
     // ---- match -----------------------------------------------------------
     // Spotify and similar provide a track list but never audio. Those entries
@@ -849,6 +956,7 @@ class DownloadManager extends ChangeNotifier {
             ? track.duration
             : match.duration,
       );
+      durationIsBorrowed = initialTrack.duration <= Duration.zero;
       _library.save(track);
     }
 
@@ -945,9 +1053,18 @@ class DownloadManager extends ChangeNotifier {
           '(${failure.code}), looking elsewhere',
         );
 
-        final moved = await _rematchAway(track, source, rejected, token);
+        final moved = await _rematchAway(
+          track,
+          source,
+          rejected,
+          token,
+          durationIsBorrowed: durationIsBorrowed,
+        );
         if (moved == null) rethrow;
         (track, source) = moved;
+        // The replacement's length is a guess in exactly the same way, so a
+        // second rejection must not treat it as fact either.
+        durationIsBorrowed = initialTrack.duration <= Duration.zero;
       }
     }
 

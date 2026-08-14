@@ -210,6 +210,9 @@ class LibraryRepository {
   /// migration that introduced it, so every library has one.
   Playlist? likedSongs() => _playlists.byId(Playlist.likedId);
 
+  /// Every ref [trackId] has ever been known by.
+  List<SourceRef> sourcesFor(String trackId) => _tracks.sourcesFor(trackId);
+
   /// A downloaded track sharing [source]'s underlying recording, if any.
   Track? downloadedSharingSource(SourceRef source) =>
       _tracks.downloadedSharingSource(source);

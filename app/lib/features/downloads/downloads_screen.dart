@@ -7,6 +7,7 @@ import '../../core/formatting.dart';
 import '../../core/theme.dart';
 import '../../domain/download_job.dart';
 import '../../providers.dart';
+import 'source_picker_sheet.dart';
 
 /// Live view of the download queue.
 ///
@@ -347,6 +348,15 @@ class _JobRow extends ConsumerWidget {
                   child: const Text('Try again'),
                 ),
                 const SizedBox(width: XSpace.sm),
+                // "Try again" is the wrong offer for a track nothing could be
+                // matched to: trying again runs the same rules over the same
+                // results and refuses in the same way, which is what made the
+                // error look like a dead end. This is the way out of it.
+                TextButton(
+                  onPressed: () => _pickSourceFor(context, ref, job),
+                  child: const Text('Pick a source'),
+                ),
+                const SizedBox(width: XSpace.sm),
                 // Takes the track out of the library and every playlist, not
                 // just off this list. Dropping the queue row alone left a
                 // library entry with no audio, which the next thing to touch it
@@ -368,6 +378,18 @@ class _JobRow extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  /// Opens the recording picker for the track this job is for.
+  void _pickSourceFor(BuildContext context, WidgetRef ref, DownloadJob job) {
+    final track = ref.read(libraryProvider).track(job.trackId);
+    if (track == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('That track is no longer in the library')),
+      );
+      return;
+    }
+    unawaited(showSourcePicker(context, track));
   }
 
   /// Drops the job *and* the track it was for.
