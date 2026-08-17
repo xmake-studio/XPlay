@@ -565,6 +565,34 @@ fetched from `sw.js_data`. XPlay also walks the file in eight-megabyte ranges
 itself rather than using the library's reader, whose recovery path for a
 refused range goes back through the watch page.
 
+**Download speed** comes from that ranged walk, and the numbers are worth
+stating because they are counter-intuitive. A plain range-less `GET` of a
+stream is served at roughly twice playback rate — one 3.27 MB track took 106
+seconds — while the identical file read in ranged windows arrives at 2 to 4
+MB/s. Ranging is not a workaround for the ten-megabyte ceiling so much as the
+only full-speed way to read a YouTube stream at all. The request rate is not a
+constraint in the way it looks: 480 InnerTube searches sent with no spacing,
+240 of them across sixteen threads at 21.5 requests a second, were all answered
+200, with no 429 at any rate reachable from one address. Bulk downloads are
+therefore unpaced by default, and a thousand tracks take about half an hour
+single-threaded rather than an afternoon.
+
+The one thing that does get an install refused is **parallel ranges against a
+single stream URL**. Eight at once finish that file roughly twice as fast and
+burn the visitor id doing it — reproduced three times out of three, never once
+by reading sequentially. The refusal lands on the *next* resolve as "sign in to
+confirm you're not a bot", which is why it reads as an unrelated failure. It
+attaches to the visitor id rather than to the address (a burnt id answered 0 of
+5 player calls; ids minted seconds later from the same address answered 3 of
+5) and it clears on its own within a couple of minutes, so XPlay answers it by
+minting a new visitor id rather than by slowing down. Concurrency lives one
+level up instead, across tracks: six at once, each walking its own file in
+order, moved 62 MB in 14 seconds without a refusal.
+
+All of the above is one address on one evening. The pacing machinery and its
+settings entry are kept, switched off, as the dial to reach for if a long run
+starts collecting refusals.
+
 ---
 
 ## Licensing and use

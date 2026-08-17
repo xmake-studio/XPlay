@@ -175,12 +175,36 @@ void main() {
           const Duration(milliseconds: 1000));
     });
 
-    test('being told to prove it is not a bot counts as pressure', () {
+    test('being told to prove it is not a bot is NOT pressure', () {
+      // Measured against the live service: this refusal is produced by opening
+      // parallel ranges against one stream URL, not by asking too often, and it
+      // attaches to the visitor id rather than to the address — a burnt id
+      // answered 0 of 5 player calls while ids minted seconds later from the
+      // same address answered 3 of 5. YoutubeSource answers it by minting a new
+      // id. Treating it as pressure here made the queue crawl for the rest of
+      // the night over something a fresh id clears in 300 ms.
       expect(
         RateGovernor.isPressure(SourceFailure.signInRequired(title: 'abc')),
-        isTrue,
+        isFalse,
       );
       expect(RateGovernor.isPressure(unrelated), isFalse);
+    });
+
+    test('a real rate limit is still pressure', () {
+      expect(
+        RateGovernor.isPressure(const RateLimitFailure(service: 'YouTube')),
+        isTrue,
+      );
+    });
+
+    test('being told to prove it is not a bot leaves the pace alone', () {
+      final env = build();
+      env.governor.noteRefusal(
+        'youtube',
+        SourceFailure.signInRequired(title: 'abc'),
+      );
+      expect(env.governor.spacingFor('youtube'),
+          const Duration(milliseconds: 1000));
     });
   });
 

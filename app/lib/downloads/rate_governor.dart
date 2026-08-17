@@ -55,13 +55,23 @@ enum DownloadLane {
 /// it converges on "just under whatever today's limit is" without ever needing
 /// to know the number.
 ///
+/// The starting point used to be 1500 ms, which was a guess made without a
+/// measurement. The measurement has since been taken: 480 InnerTube searches
+/// were sent with no spacing at all, 240 of them across sixteen threads at
+/// 21.5 requests a second, and every single one was answered 200. Nothing was
+/// refused at any rate that could be produced from one address. So the guess
+/// was roughly thirty times too cautious, and an import spent most of its night
+/// asleep between requests that YouTube was never going to object to. The
+/// ladder above it is unchanged and still climbs on real pressure — the floor
+/// simply starts where the evidence puts it.
+///
 /// The interactive lane is exempt. Being made to wait two seconds for a track
 /// you clicked is exactly the cost this is supposed to avoid, and one request
 /// does not move the needle on a limit measured in hundreds.
 class RateGovernor {
   RateGovernor({
-    Duration initialSpacing = const Duration(milliseconds: 1500),
-    Duration minSpacing = const Duration(milliseconds: 400),
+    Duration initialSpacing = const Duration(milliseconds: 150),
+    Duration minSpacing = const Duration(milliseconds: 50),
     Duration maxSpacing = const Duration(seconds: 45),
     Duration relaxStep = const Duration(milliseconds: 150),
     int successesPerStep = 4,
@@ -191,10 +201,24 @@ class RateGovernor {
   }
 
   /// Whether [failure] is the provider saying we are going too fast.
+  ///
+  /// `source.sign_in_required` used to be on this list and has been taken off,
+  /// because it was the one entry that made things worse. It is YouTube's
+  /// "sign in to confirm you're not a bot", and it is not a statement about
+  /// pace: it was reproduced deliberately, three times out of three, by opening
+  /// eight parallel ranges against a single stream URL, and never once by
+  /// transferring quickly in sequence. It attaches to the visitor id rather
+  /// than to the address — once refused, the burnt id answered 0 of 5 player
+  /// calls while ids minted seconds later from the same address answered 3 of
+  /// 5 — and it clears on its own within a couple of minutes.
+  ///
+  /// So the cure is a new visitor id, which [YoutubeSource] now mints, and the
+  /// old response of doubling the spacing was exactly wrong: the queue crawled
+  /// for the rest of the night over something a fresh id fixes in 300 ms, and
+  /// every refusal made the next one likelier by keeping the dead id in use.
   static bool isPressure(XPlayFailure failure) =>
       failure is RateLimitFailure ||
       const {
-        'source.sign_in_required',
         'source.extractor_broken',
         'network.timeout',
       }.contains(failure.code);

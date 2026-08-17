@@ -28,18 +28,35 @@ enum AppThemeMode {
 
 /// How hard the bulk download queue is allowed to pull.
 ///
-/// Expressed as a multiple of the speed the track would play at, because that
-/// is the thing YouTube can actually see: a transfer running at many hundreds
-/// of times realtime is not a shape playback ever produces. The queue spends
-/// its slack on looking ordinary — nobody is waiting on any one track of a
-/// thousand — and a track the user clicked is never paced at all.
+/// Expressed as a multiple of the speed the track would play at, on the theory
+/// that a transfer running at hundreds of times realtime is not a shape
+/// playback ever produces and is therefore visible.
+///
+/// That theory was measured against the live service and did not hold, which is
+/// why the default is now [unlimited]. What YouTube actually throttles is a
+/// *range-less* read: one plain GET of a whole stream is served at roughly
+/// twice playback rate (0.03 MB/s observed), while the same file pulled in
+/// ranged windows comes down at 2–4 MB/s. XPlay already walks ranged windows,
+/// so it is already past the only byte-rate limit there is, and holding the
+/// result back to 6× realtime cost 20–40× throughput to defend against nothing.
+/// Twelve and sixteen track runs at full speed drew no refusal of any kind.
+///
+/// The real refusal — `LOGIN_REQUIRED`, "sign in to confirm you're not a bot" —
+/// is not earned by speed. It is earned by opening many parallel ranges against
+/// one stream URL, which burned the visitor id every time it was tried, and it
+/// is answered by minting a new visitor id rather than by slowing down. See
+/// [YoutubeSource] for that half.
+///
+/// The scale is kept, and the settings entry with it, because all of the above
+/// is one address on one evening. If a long run does start collecting refusals,
+/// turning this back up is the dial to reach for first.
 enum BulkPace {
   patient('Patient', 3),
   balanced('Balanced', 6),
   fast('Fast', 12),
 
-  /// No pacing. What the app did before, kept because a small library on a
-  /// forgiving connection never needed any of this.
+  /// No pacing, and the default: the measurements above found nothing for the
+  /// throttle to protect.
   unlimited('Full speed', 0);
 
   const BulkPace(this.label, this.multiplier);
@@ -55,7 +72,7 @@ enum BulkPace {
 
   static BulkPace fromName(String? name) => BulkPace.values.firstWhere(
         (pace) => pace.name == name,
-        orElse: () => BulkPace.balanced,
+        orElse: () => BulkPace.unlimited,
       );
 }
 
@@ -76,7 +93,7 @@ class AppSettings {
     this.tempo = TempoSettings.normal,
     this.reverb = ReverbSettings.off,
     this.downloadQuality = AudioQuality.high,
-    this.maxConcurrentDownloads = 3,
+    this.maxConcurrentDownloads = 6,
     this.mediaRootOverride,
     this.autoFetchLyrics = true,
     this.autoFetchArtwork = true,
@@ -91,7 +108,7 @@ class AppSettings {
     this.spotifyClientSecret,
     this.spotifyRefreshToken,
     this.youtubeCookiesPath,
-    this.bulkPace = BulkPace.balanced,
+    this.bulkPace = BulkPace.unlimited,
     this.learnedSpacing = const {},
     this.railWidth = 216,
     this.normalizeLoudness = false,
@@ -345,7 +362,7 @@ class AppSettings {
               ),
         downloadQuality: AudioQuality.fromId(json['downloadQuality'] as String?),
         maxConcurrentDownloads:
-            (json['maxConcurrentDownloads'] as num?)?.toInt().clamp(1, 8) ?? 3,
+            (json['maxConcurrentDownloads'] as num?)?.toInt().clamp(1, 8) ?? 6,
         mediaRootOverride: json['mediaRootOverride'] as String?,
         autoFetchLyrics: json['autoFetchLyrics'] as bool? ?? true,
         autoFetchArtwork: json['autoFetchArtwork'] as bool? ?? true,

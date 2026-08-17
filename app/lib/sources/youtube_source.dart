@@ -288,26 +288,30 @@ class YoutubeSource implements AudioSource {
 
   /// Calls the player endpoint and turns `videoDetails` into a [SourceTrack].
   ///
-  /// Retries once with a fresh visitor id, for the same reason [_manifest]
-  /// does: a stale one is the cheapest suspect.
+  /// Retries with a fresh visitor id, for the same reason and on the same
+  /// evidence as [_manifest]: a bot check is a fact about the id, not about the
+  /// video, and one replacement clears it about half the time.
+  ///
+  /// The bot check specifically is what earns the extra attempts. Every other
+  /// [SourceFailure] here — deleted, private, age gated, blocked in this
+  /// country — is the endpoint's considered answer, and asking again with a
+  /// different id gets the same answer more slowly.
   Future<SourceTrack> _playerDetails(String videoId) async {
     Object? lastError;
     StackTrace? lastStack;
 
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < 3; attempt++) {
       try {
         return await _requestPlayerDetails(videoId);
-      } on SourceFailure catch (failure) {
-        // A bot check or a genuinely gone video is the endpoint's real answer;
-        // asking again with a new id changes nothing on the second attempt.
-        if (attempt > 0 || failure.code != 'source.sign_in_required') rethrow;
+      } on SourceFailure catch (failure, stackTrace) {
+        if (failure.code != 'source.sign_in_required') rethrow;
         lastError = failure;
-        lastStack = StackTrace.current;
-        _visitorId = null;
+        lastStack = stackTrace;
+        if (attempt < 2) await _refreshVisitorData();
       } catch (error, stackTrace) {
         lastError = error;
         lastStack = stackTrace;
-        _visitorId = null;
+        if (attempt < 2) await _refreshVisitorData();
       }
     }
 
@@ -468,19 +472,33 @@ class YoutubeSource implements AudioSource {
   /// manifest cannot end up holding another client's crippled URL for a tag
   /// the headset client also offered.
   ///
-  /// A refusal is usually a stale visitor id, so the second attempt mints a
-  /// fresh one and widens the net: the phone and tablet clients still cover
+  /// A refusal is usually a burnt visitor id, so the later attempts mint fresh
+  /// ones before widening the net: the phone and tablet clients still cover
   /// short videos, and between them they reach a few uploads the headset
   /// client will not play.
+  ///
+  /// Three attempts rather than two, and the middle one is deliberately the
+  /// same request again with nothing changed but the id. That is not
+  /// superstition — it is what the failure actually responds to. A visitor id
+  /// that has collected "sign in to confirm you're not a bot" answered 0 of 5
+  /// player calls, while ids minted seconds later from the same address
+  /// answered 3 of 5. One fresh id is therefore a coin flip and two are most of
+  /// the way to certain, at 300 ms each. The wider client list stays last,
+  /// because those clients' URLs serve about a megabyte before returning 403
+  /// and are a worse outcome than a retry.
   Future<yt.StreamManifest> _manifest(String videoId) async {
     Object? lastError;
     StackTrace? lastStack;
 
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      // Attempt 0 uses whatever is cached; every attempt after it insists on an
+      // id minted after the refusal that sent us here.
+      if (attempt > 0) await _refreshVisitorData();
+
       final clients = <yt.YoutubeApiClient>[
         if (_signedIn) _sessionClient(),
         await _headsetClient(),
-        if (attempt > 0) ...[
+        if (attempt > 1) ...[
           yt.YoutubeApiClient.androidSdkless,
           yt.YoutubeApiClient.ios,
           yt.YoutubeApiClient.tv,
@@ -496,9 +514,6 @@ class YoutubeSource implements AudioSource {
       } catch (error, stackTrace) {
         lastError = error;
         lastStack = stackTrace;
-        // Whatever went wrong, a visitor id we have been reusing is the
-        // cheapest suspect and the cheapest thing to replace.
-        _visitorId = null;
       }
     }
 
@@ -687,6 +702,32 @@ class YoutubeSource implements AudioSource {
         .whenComplete(() => _visitorIdInFlight = null);
   }
 
+  /// Throws away the current visitor id and mints one to replace it.
+  ///
+  /// The response to a refusal, rather than something done on a timer: an id
+  /// that is working is worth keeping, and the whole queue sharing one is fine
+  /// — six concurrent transfers on a single id ran sixteen tracks without a
+  /// refusal. It is only once an id has been told to sign in that it is worth
+  /// nothing, and at that point it is worth nothing to every job holding it.
+  ///
+  /// Reuses the in-flight fetch when there is one, so six workers that all hit
+  /// the same burnt id replace it once between them instead of six times. That
+  /// matters more than it looks: six separate mints would be six ids where one
+  /// is wanted, and hammering `sw.js_data` is its own signal.
+  Future<String?> _refreshVisitorData() {
+    final inFlight = _visitorIdInFlight;
+    // Someone else noticed first and is already replacing it. Their answer is
+    // by definition newer than the id this call wanted rid of.
+    if (inFlight != null) return inFlight;
+
+    _visitorId = null;
+    // A refusal is not the network failing, so a recent lookup failure must not
+    // suppress the one thing that fixes it.
+    _visitorFailedAt = null;
+    return _visitorIdInFlight ??= _fetchVisitorData()
+        .whenComplete(() => _visitorIdInFlight = null);
+  }
+
   Future<String?> _fetchVisitorData() async {
     try {
       final response = await _http
@@ -733,6 +774,26 @@ class YoutubeSource implements AudioSource {
   /// does not error, it simply never completes — so the transfer is a walk of
   /// windows rather than one long read. Eight leaves room under the ceiling
   /// while still costing only nine round trips for an hour of Opus.
+  ///
+  /// Ranging is also, incidentally, the thing that makes the transfer fast. A
+  /// plain range-less GET of the same stream is served at about twice playback
+  /// rate — 3.27 MB took 106 seconds — while the identical file walked in
+  /// windows arrives at 2 to 4 MB/s. The windows are not a workaround for the
+  /// ten-megabyte ceiling so much as the only full-speed way to read a stream.
+  ///
+  /// ## Do not fetch these windows in parallel
+  ///
+  /// It is the obvious next optimisation and it is a trap. Eight ranges opened
+  /// at once against one stream URL do finish about twice as fast — and they
+  /// burn the visitor id doing it, every single time it was tried. The transfer
+  /// itself completes; it is the *next* resolve that comes back "sign in to
+  /// confirm you're not a bot", so the cost lands on a different track and
+  /// looks like an unrelated bug. Sequential windows never once produced it,
+  /// and a sequential walk already saturates a normal connection.
+  ///
+  /// Concurrency belongs one level up, across tracks, where the queue already
+  /// puts it: six tracks at once, each walking its own file in order, moved
+  /// 62 MB in 14 seconds without a single refusal.
   static const int _windowBytes = 8 * 1024 * 1024;
 
   /// How many times a refused window may be answered with a fresh URL.
