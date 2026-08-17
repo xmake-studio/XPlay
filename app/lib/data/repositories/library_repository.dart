@@ -91,6 +91,15 @@ class LibraryRepository {
 
   List<FacetCount> artists() => _tracks.facets(TagKind.artist);
 
+  List<FacetCount> albums() => _tracks.albums();
+
+  /// Everything credited to [artist], for their page.
+  List<Track> tracksByArtist(String artist) => _tracks.byArtist(artist);
+
+  /// Everything on [album], for its page.
+  List<Track> tracksByAlbum(String album, {String? artist}) =>
+      _tracks.byAlbum(album, artist: artist);
+
   Lyrics? lyrics(String trackId) => _lyrics.byTrack(trackId);
 
   bool lyricsChecked(String trackId) => _lyrics.hasBeenChecked(trackId);

@@ -88,6 +88,7 @@ abstract interface class AudioEngine {
     required EqualizerSettings equalizer,
     required TempoSettings tempo,
     ReverbSettings reverb = ReverbSettings.off,
+    bool normalizeLoudness = false,
   });
 
   /// Whether this backend can run the reverb at all.

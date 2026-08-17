@@ -63,6 +63,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   /// being swapped when the chapter mode changes.
   final Set<String> _selected = {};
 
+  /// Source ids the user has hearted, to be starred by the import.
+  ///
+  /// Empty by default, unlike [_selected]: importing everything shown is the
+  /// obvious intent, liking everything shown is not.
+  final Set<String> _liked = {};
+
   @override
   void initState() {
     super.initState();
@@ -104,6 +110,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     setState(() {
       _state = const _Working('Looking that up');
       _selected.clear();
+      _liked.clear();
     });
 
     try {
@@ -155,6 +162,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             mode: _chapterMode,
             createPlaylist: _createPlaylist,
             only: chosen,
+            starSourceIds: {..._liked},
           );
 
       if (!mounted) return;
@@ -162,6 +170,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       setState(() {
         _state = const _Idle();
         _input.clear();
+        _liked.clear();
       });
 
       ScaffoldMessenger.of(context).showSnackBar(
@@ -277,6 +286,20 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                   }
                 }),
                 onImport: () => _import(preview),
+                liked: _liked,
+                onToggleLiked: (id) => setState(() {
+                  if (!_liked.remove(id)) _liked.add(id);
+                }),
+                onLikeAll: () => setState(() {
+                  final all = preview.tracksFor(_chapterMode);
+                  if (_liked.length >= all.length) {
+                    _liked.clear();
+                  } else {
+                    _liked
+                      ..clear()
+                      ..addAll(all.map((track) => track.ref.id));
+                  }
+                }),
               ),
           },
         ),
@@ -376,6 +399,9 @@ class _PreviewPanel extends ConsumerWidget {
     required this.onToggleSelected,
     required this.onSelectAll,
     required this.onImport,
+    required this.liked,
+    required this.onToggleLiked,
+    required this.onLikeAll,
   });
 
   final ImportPreview preview;
@@ -389,6 +415,11 @@ class _PreviewPanel extends ConsumerWidget {
   final ValueChanged<String> onToggleSelected;
   final VoidCallback onSelectAll;
   final VoidCallback onImport;
+
+  /// Source ids that will be starred by the import.
+  final Set<String> liked;
+  final ValueChanged<String> onToggleLiked;
+  final VoidCallback onLikeAll;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -507,6 +538,16 @@ class _PreviewPanel extends ConsumerWidget {
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const Spacer(),
+                  TextButton.icon(
+                    onPressed: onLikeAll,
+                    icon: Icon(
+                      liked.length >= tracks.length && tracks.isNotEmpty
+                          ? Icons.favorite
+                          : Icons.favorite_border,
+                      size: 16,
+                    ),
+                    label: const Text('Like all'),
+                  ),
                   TextButton(
                     onPressed: onSelectAll,
                     child: Text(allSelected ? 'Select none' : 'Select all'),
@@ -530,6 +571,8 @@ class _PreviewPanel extends ConsumerWidget {
               selected: selected.contains(track.ref.id),
               alreadyInLibrary: existingIds.contains(track.ref.id),
               onToggle: () => onToggleSelected(track.ref.id),
+              liked: liked.contains(track.ref.id),
+              onToggleLiked: () => onToggleLiked(track.ref.id),
             );
           },
         ),
@@ -690,6 +733,8 @@ class _ResultRow extends StatelessWidget {
     required this.selected,
     required this.alreadyInLibrary,
     required this.onToggle,
+    required this.liked,
+    required this.onToggleLiked,
   });
 
   final SourceTrack track;
@@ -698,6 +743,10 @@ class _ResultRow extends StatelessWidget {
   final bool selected;
   final bool alreadyInLibrary;
   final VoidCallback onToggle;
+
+  /// Whether this one will be starred when the import runs.
+  final bool liked;
+  final VoidCallback onToggleLiked;
 
   @override
   Widget build(BuildContext context) => InkWell(
@@ -753,6 +802,22 @@ class _ResultRow extends StatelessWidget {
               Text(
                 Fmt.duration(track.duration),
                 style: Theme.of(context).textTheme.bodySmall,
+              ),
+              // Liking at the moment of adding, rather than importing first
+              // and then going to find the song in the library to like it
+              // there. Applied by the import itself, so a song the library
+              // already had is starred too.
+              IconButton(
+                iconSize: 16,
+                visualDensity: VisualDensity.compact,
+                tooltip: liked ? 'Do not like' : 'Like when imported',
+                onPressed: onToggleLiked,
+                icon: Icon(
+                  liked ? Icons.favorite : Icons.favorite_border,
+                  color: liked
+                      ? context.colors.accent
+                      : context.colors.textTertiary,
+                ),
               ),
             ],
           ),

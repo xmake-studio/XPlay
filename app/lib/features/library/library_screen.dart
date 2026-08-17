@@ -241,7 +241,8 @@ class _Header extends ConsumerWidget {
     // and Select falls back to its icon. Narrower still — a phone — and even
     // Shuffle's label has to go, or the four controls run off the edge on
     // their own.
-    final width = XSpace.contentWidth(context);
+    final width =
+        XSpace.contentWidth(context, rail: ref.watch(railWidthProvider));
     final isWide = width >= 620;
     final labelledShuffle = width >= 440;
 

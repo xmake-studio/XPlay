@@ -77,6 +77,23 @@ class PlaylistDao {
     return _fromRow(rows.first, _trackIdsFor(id));
   }
 
+  /// The live playlist called [name], if there is one.
+  ///
+  /// For the manual archive, which has to decide whether a playlist arriving
+  /// under an id this library has never seen is the one already sitting here
+  /// under the same name. Deleted ones are excluded: a playlist the user threw
+  /// away should not swallow an incoming one.
+  Playlist? byName(String name) {
+    final rows = _raw.select(
+      'SELECT * FROM playlists WHERE deleted = 0 AND name = ? COLLATE NOCASE '
+      'ORDER BY created_at, id LIMIT 1',
+      [name.trim()],
+    );
+    if (rows.isEmpty) return null;
+    final id = rows.first.string('id');
+    return _fromRow(rows.first, _trackIdsFor(id));
+  }
+
   /// Every playlist, Liked Songs first and the rest most recently played first.
   ///
   /// A playlist that has never been played sorts by when it was created, which
@@ -388,7 +405,11 @@ class PlaylistDao {
     );
   }
 
-  bool applyRemote(Playlist remote) {
+  /// Applies a playlist received from the server, merging with any local copy.
+  ///
+  /// [pushBack] keeps the result dirty even when the incoming side won, for a
+  /// manually imported archive: see `TrackDao.applyRemote`.
+  bool applyRemote(Playlist remote, {bool pushBack = false}) {
     // Liked Songs is local: it is rebuilt from the stars that arrive with the
     // tracks in this same pull. A server that has an older client's copy of it
     // must not be allowed to write over that.
@@ -396,7 +417,7 @@ class PlaylistDao {
 
     final local = byId(remote.id);
     if (local == null) {
-      upsert(remote, dirty: false);
+      upsert(remote, dirty: pushBack);
       return true;
     }
     final merged = SyncMerge.playlist(local, remote);
@@ -404,7 +425,7 @@ class PlaylistDao {
         local.trackIds.length == merged.trackIds.length) {
       return false;
     }
-    upsert(merged, dirty: identical(merged, local));
+    upsert(merged, dirty: pushBack || identical(merged, local));
     return true;
   }
 

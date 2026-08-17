@@ -152,6 +152,16 @@ class DownloadManager extends ChangeNotifier {
   bool _pumping = false;
   bool _paused = false;
 
+  /// Asked to let go of a track's file before it is replaced, and told again
+  /// once the replacement has landed.
+  ///
+  /// Set by [AppServices], which builds the player after this object — the
+  /// queue has to exist first so that pressing play on something undownloaded
+  /// can fetch it. Both are optional so the manager stays constructible in a
+  /// test with no player behind it.
+  Future<void> Function(String trackId)? onAudioReplacing;
+  void Function(String trackId)? onAudioReplaced;
+
   /// Counts tracks that have gained a playable file.
   ///
   /// The runner writes the finished file straight into the database, which the
@@ -322,8 +332,13 @@ class DownloadManager extends ChangeNotifier {
     AudioQuality? quality,
   }) async {
     // Whatever is on disk was fetched from a recording the user has just
-    // rejected by picking a different one.
-    if (track.isDownloaded) await _library.removeDownload(track.id);
+    // rejected by picking a different one. If that is what is playing, the
+    // engine has to let the file go before it can be deleted — and be told to
+    // pick the new one up when it arrives.
+    if (track.isDownloaded) {
+      await onAudioReplacing?.call(track.id);
+      await _library.removeDownload(track.id);
+    }
 
     final current = _library.track(track.id) ?? track;
     final picked = current.copyWith(
@@ -998,6 +1013,7 @@ class DownloadManager extends ChangeNotifier {
     );
     log.info(_tag, '${track.title}: attached to existing ${shared.relativePath}');
     _completions++;
+    onAudioReplaced?.call(track.id);
     notifyListeners();
     unawaited(enrich(_library.track(track.id) ?? track));
   }
@@ -1302,6 +1318,7 @@ class DownloadManager extends ChangeNotifier {
     log.info(_tag, 'completed ${track.artist} - ${track.title}');
     _completions++;
     _noteSuccess(source.provider);
+    onAudioReplaced?.call(track.id);
     notifyListeners();
 
     // ---- enrich ----------------------------------------------------------

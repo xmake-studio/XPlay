@@ -23,6 +23,7 @@ import 'playback/media_controls_binder.dart';
 import 'playback/media_kit_engine.dart';
 import 'playback/player_controller.dart';
 import 'sources/source_registry.dart';
+import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
 
 /// Everything the app needs, constructed once at startup.
@@ -45,6 +46,7 @@ class AppServices {
     required this.downloadManager,
     required this.imports,
     required this.sync,
+    required this.archive,
     required this.relocator,
   });
 
@@ -86,6 +88,15 @@ class AppServices {
         downloadManager: downloadManager,
         imports: imports,
         sync: sync,
+        // Built from the database rather than taken as an argument: the DAOs
+        // hold no state of their own, so a fresh pair reads and writes exactly
+        // the rows the rest of the test is looking at.
+        archive: LibraryArchive(
+          database: database,
+          tracks: TrackDao(database),
+          playlists: PlaylistDao(database),
+          settings: settings,
+        ),
         relocator: LibraryRelocator(
           storage: storage,
           settings: settings,
@@ -115,6 +126,10 @@ class AppServices {
   /// Talks to the self-hosted server. Metadata only; audio never leaves the
   /// device.
   final SyncService sync;
+
+  /// The same library in a zip, for syncing by hand between two devices that
+  /// share no server.
+  final LibraryArchive archive;
 
   /// Moves the library folder to another place on disk.
   final LibraryRelocator relocator;
@@ -182,6 +197,15 @@ class AppServices {
     );
     await player.restoreSettings();
 
+    // Closed here rather than in either constructor, because the two need each
+    // other: the queue must exist before the player so play-an-undownloaded-
+    // track can fetch it, and the player must exist before the queue can hand
+    // back the file it is holding open.
+    downloadManager
+      ..onAudioReplacing = player.releaseForReplacement
+      ..onAudioReplaced =
+          (trackId) => unawaited(player.resumeReplacedTrack(trackId));
+
     final mediaControls = MediaControlsBinder(
       player: player,
       library: library,
@@ -194,6 +218,12 @@ class AppServices {
       downloads: downloadManager,
     );
     final sync = SyncService(
+      database: database,
+      tracks: tracks,
+      playlists: playlists,
+      settings: settings,
+    );
+    final archive = LibraryArchive(
       database: database,
       tracks: tracks,
       playlists: playlists,
@@ -243,6 +273,7 @@ class AppServices {
       downloadManager: downloadManager,
       imports: imports,
       sync: sync,
+      archive: archive,
       relocator: LibraryRelocator(
         storage: storage,
         settings: settings,

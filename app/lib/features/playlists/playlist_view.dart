@@ -59,7 +59,7 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
 
   @override
   Widget build(BuildContext context) {
-    final playlist = ref.watch(playlistProvider(widget.playlistId));
+    final playlist = ref.watch(playlistProvider(widget.playlistId)).playlist;
     // The filtered list throughout: every count, every button and every bulk
     // action is about the tracks the user can actually see. Acting on the
     // hidden ones is how "select all" deletes forty songs that are not on

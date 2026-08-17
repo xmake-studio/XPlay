@@ -310,20 +310,28 @@ class MediaKitEngine implements AudioEngine {
   bool get supportsReverb => _backend == DspBackend.full;
 
   @override
-  Future<void> setTempo(TempoSettings tempo) =>
-      setDsp(equalizer: _equalizer, tempo: tempo, reverb: _reverb);
+  Future<void> setTempo(TempoSettings tempo) => setDsp(
+        equalizer: _equalizer,
+        tempo: tempo,
+        reverb: _reverb,
+        normalizeLoudness: _normalizeLoudness,
+      );
+
+  bool _normalizeLoudness = false;
 
   @override
   Future<void> setDsp({
     required EqualizerSettings equalizer,
     required TempoSettings tempo,
     ReverbSettings reverb = ReverbSettings.off,
+    bool normalizeLoudness = false,
   }) async {
     _assertReady();
 
     _equalizer = equalizer;
     await _prepareImpulse(reverb);
     _reverb = reverb;
+    _normalizeLoudness = normalizeLoudness;
 
     final chain = DspFilters.build(
       equalizer: equalizer,
@@ -331,6 +339,7 @@ class MediaKitEngine implements AudioEngine {
       reverb: reverb,
       backend: _backend,
       impulse: _impulse,
+      normalizeLoudness: normalizeLoudness,
     );
 
     // Correction decides what `speed` *means* — mpv's own stretcher, or plain

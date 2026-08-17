@@ -8,6 +8,7 @@ import '../../providers.dart';
 import '../../ui/navigation.dart';
 import '../../ui/playback_icons.dart';
 import '../../ui/widgets/track_artwork.dart';
+import '../library/collection_screen.dart';
 import 'effects_sheet.dart';
 import 'lyrics_view.dart';
 import 'variants_sheet.dart';
@@ -24,7 +25,7 @@ class NowPlayingScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     // The library's copy, not the queue's: see [currentTrackProvider]. The heart
     // and the missing-cover prompt below both depend on the row being current.
-    final track = ref.watch(currentTrackProvider);
+    final track = ref.watch(currentTrackProvider).track;
     final isWide = MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
 
     return Scaffold(
@@ -151,16 +152,7 @@ class _TrackIdentity extends StatelessWidget {
                   style: Theme.of(context).textTheme.titleLarge,
                 ),
                 const SizedBox(height: XSpace.xs),
-                Text(
-                  [
-                    track.displayArtist,
-                    if (track.album != null) track.album!,
-                  ].join(' — '),
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodyMedium,
-                ),
+                _Credits(track: track),
                 const SizedBox(height: XSpace.lg),
                 _TrackFacts(track: track),
                 _PlaylistMemberships(track: track),
@@ -181,6 +173,62 @@ class _TrackIdentity extends StatelessWidget {
       ],
     ),
   );
+}
+
+/// The artist and album under the title, each of which goes to its page.
+///
+/// A `Wrap` of buttons rather than one line of text, because the two are two
+/// destinations and a single tappable string cannot say which half was meant.
+class _Credits extends ConsumerWidget {
+  const _Credits({required this.track});
+
+  final Track track;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final album = track.album;
+
+    return Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        _CreditLink(
+          label: track.displayArtist,
+          onTap: () => openArtistOf(context, ref, track),
+        ),
+        if (album != null && album.trim().isNotEmpty) ...[
+          Text(' — ', style: Theme.of(context).textTheme.bodyMedium),
+          _CreditLink(
+            label: album,
+            onTap: () => openCollection(
+              context,
+              AlbumCollection(album, artist: track.artist),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _CreditLink extends StatelessWidget {
+  const _CreditLink({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => TextButton(
+        onPressed: onTap,
+        style: TextButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: XSpace.xs),
+          minimumSize: Size.zero,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          foregroundColor: context.colors.textSecondary,
+          textStyle: Theme.of(context).textTheme.bodyMedium,
+        ),
+        child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+      );
 }
 
 /// Measures the text block, then gives the cover whatever is left over.

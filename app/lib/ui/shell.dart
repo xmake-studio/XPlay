@@ -40,6 +40,12 @@ class AppShell extends ConsumerWidget {
   static Key playlistNavKey(String playlistId) =>
       ValueKey('nav-playlist-$playlistId');
 
+  /// The draggable boundary between the rail and the tracks.
+  ///
+  /// Only present on the wide layout — a phone has no rail to resize — which
+  /// is what makes it the thing to look for when asking which layout is up.
+  static const Key railHandleKey = ValueKey('rail-handle');
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final section = ref.watch(selectedSectionProvider);
@@ -68,7 +74,7 @@ class AppShell extends ConsumerWidget {
               ? const Row(
                   children: [
                     _Sidebar(),
-                    VerticalDivider(width: 1),
+                    _RailHandle(key: AppShell.railHandleKey),
                     Expanded(child: screens),
                   ],
                 )
@@ -110,7 +116,7 @@ class _Sidebar extends ConsumerWidget {
     final playlists = ref.watch(playlistsProvider);
 
     return SizedBox(
-      width: XSpace.railWidth,
+      width: ref.watch(railWidthProvider),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -144,6 +150,68 @@ class _Sidebar extends ConsumerWidget {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// The boundary between the playlists and the tracks, which can be dragged.
+///
+/// A one-pixel divider is not something anybody can grab, so the handle is a
+/// nine-pixel strip with the divider painted down the middle of it — the
+/// standard trick, and the reason the line looks exactly as it did while being
+/// four times easier to hit. Double-clicking puts it back where it started.
+///
+/// The width is written to settings, which debounce their own saves, so a drag
+/// costs one write when it ends rather than one per frame.
+class _RailHandle extends ConsumerStatefulWidget {
+  const _RailHandle({super.key});
+
+  static const double _hitWidth = 9;
+
+  @override
+  ConsumerState<_RailHandle> createState() => _RailHandleState();
+}
+
+class _RailHandleState extends ConsumerState<_RailHandle> {
+  bool _hovering = false;
+  bool _dragging = false;
+
+  void _setWidth(double width) => ref.read(settingsControllerProvider).update(
+        (current) => current.copyWith(
+          railWidth: width.clamp(XSpace.minRailWidth, XSpace.maxRailWidth),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final active = _hovering || _dragging;
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeLeftRight,
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragStart: (_) => setState(() => _dragging = true),
+        onHorizontalDragEnd: (_) => setState(() => _dragging = false),
+        onHorizontalDragCancel: () => setState(() => _dragging = false),
+        // The delta rather than the pointer's position: the handle sits at the
+        // rail's right edge by definition, so moving it *by* how far the finger
+        // moved keeps the grab point under the finger however the rail is
+        // padded.
+        onHorizontalDragUpdate: (details) =>
+            _setWidth(ref.read(railWidthProvider) + details.delta.dx),
+        onDoubleTap: () => _setWidth(XSpace.railWidth),
+        child: SizedBox(
+          width: _RailHandle._hitWidth,
+          child: Center(
+            child: Container(
+              width: active ? 2 : 1,
+              color: active ? context.colors.accent : context.colors.divider,
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -431,6 +431,7 @@ class FakeAudioEngine implements AudioEngine {
     required EqualizerSettings equalizer,
     required TempoSettings tempo,
     ReverbSettings reverb = ReverbSettings.off,
+    bool normalizeLoudness = false,
   }) async =>
       dsp.add((equalizer: equalizer, tempo: tempo, reverb: reverb));
 

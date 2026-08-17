@@ -469,6 +469,31 @@ final class ImportFailure extends XPlayFailure {
             'from Spotify again, or unpack it and pick the folder instead.',
       );
 
+  /// A file offered as an XPlay library archive that is not one, or is one
+  /// that cannot be opened.
+  factory ImportFailure.notALibraryArchive({required String what}) =>
+      ImportFailure._(
+        code: 'import.not_a_library_archive',
+        message: '"${_truncate(what, 60)}" is not an XPlay library archive.',
+        hint: 'Pick the .zip that "Export library" wrote on the other device. '
+            'If this is that file, it may be damaged or only partly copied.',
+      );
+
+  /// An archive written by a version of XPlay that this one cannot read.
+  ///
+  /// Refused outright rather than read as far as it goes: a partly understood
+  /// library is merged into the real one, and there is no undo for that.
+  factory ImportFailure.archiveTooNew({
+    required int format,
+    required int supported,
+  }) =>
+      ImportFailure._(
+        code: 'import.archive_too_new',
+        message: 'That archive was written by a newer version of XPlay.',
+        hint: 'It is in format $format and this version reads up to '
+            '$supported. Update XPlay on this device, then import it again.',
+      );
+
   factory ImportFailure.credentialsMissing({required String service}) =>
       ImportFailure._(
         code: 'import.credentials_missing',

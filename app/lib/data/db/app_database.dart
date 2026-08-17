@@ -2,6 +2,7 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/app_log.dart';
+import '../../core/ids.dart';
 import 'schema.dart';
 
 /// Owns the SQLite connection and keeps the schema at [Schema.targetVersion].
@@ -68,6 +69,33 @@ class AppDatabase {
     // Wait rather than failing immediately if another connection holds a lock.
     database.execute('PRAGMA busy_timeout = 5000');
     database.execute('PRAGMA temp_store = MEMORY');
+    _registerFunctions(database);
+  }
+
+  /// Name of the SQL function that lowercases text of any script.
+  ///
+  /// SQLite ships an ASCII-only `lower()` and an ASCII-only `NOCASE`
+  /// collation, so "ЦЕЛУЙ" and "целуй" are different strings to both of them
+  /// and searching a library with Russian, Greek or Turkish titles in it was
+  /// case-sensitive for exactly those titles. Dart's `toLowerCase` knows the
+  /// whole Unicode case table, so it is handed to SQLite as a function the
+  /// queries can call.
+  static const String foldFunction = 'xfold';
+
+  static void _registerFunctions(Database database) {
+    database.createFunction(
+      functionName: foldFunction,
+      argumentCount: const AllowedArgumentCount(1),
+      // Same input, same output, forever — which is what lets SQLite hoist the
+      // call out of a loop when it can. `directOnly` is left at its default:
+      // this is only ever called from a query the DAOs write, so there is no
+      // reason to let a view or a trigger in a database file reach it.
+      deterministic: true,
+      function: (args) {
+        final value = args.first;
+        return value is String ? Ids.fold(value) : value;
+      },
+    );
   }
 
   void _migrate() {

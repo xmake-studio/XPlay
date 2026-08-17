@@ -13,6 +13,7 @@ import '../../data/storage/library_relocator.dart';
 import '../../data/storage/media_store.dart';
 import '../../providers.dart';
 import '../../ui/widgets/x_scrollbar.dart';
+import 'manual_sync_section.dart';
 import 'sync_section.dart';
 import 'youtube_section.dart';
 
@@ -211,6 +212,10 @@ class SettingsScreen extends ConsumerWidget {
         // ---- Sync -----------------------------------------------------------
         const _SectionTitle('Sync'),
         const _Card(child: SyncSection()),
+
+        // ---- Manual sync ----------------------------------------------------
+        const _SectionTitle('Manual sync'),
+        const _Card(child: ManualSyncSection()),
 
         // ---- Imports --------------------------------------------------------
         const _SectionTitle('Imports'),

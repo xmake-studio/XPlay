@@ -290,6 +290,27 @@ Then in the app: *Settings → Sync*, enter the address, username and password.
 | `quota <name> <MB>`                  | Sets the upload allowance                   |
 | `users`                              | Lists accounts and their usage              |
 
+### Syncing without a server
+
+*Settings → Manual sync* writes the same thing a push carries — your tracks,
+what you have starred and played, and your playlists — to a zip you move
+between devices yourself.
+
+Importing one **merges** it; it is not a restore. Songs the archive does not
+mention stay, songs it adds are added, and where both libraries changed the
+same song the newer change wins and play counts add up — the same rules the
+server applies, run against a file.
+
+The one thing a file cannot assume is that both sides mean the same thing by an
+id. Two libraries built separately give the same song two different ones, so an
+id XPlay does not recognise is looked up the way an import is: by every source
+the track has been known by, then by artist and title. A song already here is
+recognised rather than duplicated. Deletions are the exception — a tombstone
+only ever matches on its id, because a guess is not enough to remove a song on.
+
+Audio files are not in the archive, for the same reason they never reach the
+server. Anything new arrives ready to download.
+
 ---
 
 ## Importing
@@ -401,9 +422,17 @@ same artist apart, and a "rediscover" mode weighted toward tracks you have
 played least.
 
 **Effects** are realtime: a ten-band equaliser at the ISO frequencies, playback
-speed, pitch in semitones, and a reverb. Speed and pitch are independent — turn
-pitch preservation off and slowing a track lowers its key like tape, which is
-what people usually want for slowed edits.
+speed, pitch in semitones, a reverb, and a loudness match. Speed and pitch are
+independent — turn pitch preservation off and slowing a track lowers its key
+like tape, which is what people usually want for slowed edits.
+
+**Evening out track loudness** is off by default and lives with the effects. It
+is `dynaudnorm` with a fifteen-second smoothing window either side, which moves
+the whole track rather than pumping its quiet passages up to meet its chorus —
+a level match, not a compressor. Like the reverb it needs a real libavfilter, so
+it is a desktop feature and the switch says so on Android. A proper ReplayGain
+scan, measuring each file once and storing one number, would be better and is
+not something a realtime filter can do.
 
 All of it is one libavfilter graph plus mpv's `speed` property, handed to
 libmpv. XPlay owns that graph exclusively, because `media_kit`'s own
@@ -450,7 +479,21 @@ nothing is worse than one that clicks.
 wordmark rather than as destinations of their own — a music library is made of
 music, not of tools. Hovering a playlist turns its cover into a play button, so
 one can be started without being opened, and opening one happens *inside* the
-shell: the sidebar and the player bar stay exactly where they were.
+shell: the sidebar and the player bar stay exactly where they were. The
+boundary between the sidebar and the tracks can be dragged, and stays where you
+put it; double-clicking it goes back to the default.
+
+**Artists and albums** are pages. Clicking an artist — in the player bar, in the
+full player, or from any track's menu — opens what you have by them, in album
+order, with everything a track list can normally do. An album opens the same
+way. Both are scoped to your library: this shows what you *have*, not a
+catalogue, because playing what you have not downloaded is a different feature.
+
+**A track's details can be corrected.** *Edit details* on any track fixes the
+title, the artist, the featured artists and the album, and offers to look the
+cover and lyrics up again under the new name — which matters more than it
+looks, because the title and artist are what the cover lookup, the lyrics
+lookup and the source matcher all search on.
 
 Imports write a playlist when you leave *Create a playlist* on, and you can make
 your own, rename them, drag tracks into a different order, and add or remove
@@ -481,6 +524,23 @@ a qualifier from its upload. `Never Gonna Give You Up [4K Remaster]` finds no
 lyrics and no cover; `Never Gonna Give You Up` finds both. Video titles are full
 of those, so an exact hit still costs one request and only a miss pays for the
 fallbacks.
+
+**Names are compared as text of any script, not as ASCII.** Everything that
+matches a track against a search result — the source matcher, the cover-art
+picker, the versions browser — reduces both names to a key first. That key used
+to keep `[a-z0-9]`, which turns a Cyrillic, Greek or Japanese title into the
+empty string, and an empty key compares *equal* to every other empty key: a
+track called "Целуй меня" matched every candidate perfectly on both title and
+artist, and was chosen — and given cover art — on duration alone. The key keeps
+letters and digits of every script now, and both the matcher and the cover
+picker refuse a comparison where either side reduced to nothing.
+
+Searching your own library is Unicode-aware for the same reason and by a
+different route: SQLite's `LIKE` and its `NOCASE` collation are both ASCII-only,
+so the query calls a folding function registered from Dart instead. A search
+also orders its results by relevance before the sort you chose — the artist you
+typed first, then the title, and a hit that is only in the list of featured
+artists last.
 
 **Chapters** are windows onto one file, so playing one means starting libmpv
 partway into a recording — and that start position has to travel *with* the

@@ -211,20 +211,33 @@ abstract final class XSpace {
   /// Height of the persistent player bar.
   static const double playerBarHeight = 72;
 
-  /// Width of the desktop navigation rail.
+  /// Width of the desktop navigation rail, before the user has dragged it.
   static const double railWidth = 216;
+
+  /// How far the rail may be dragged.
+  ///
+  /// The lower bound is where a playlist's cover, its name and its row menu
+  /// still fit; below that the rail is not narrow, it is broken. The upper one
+  /// is generous — some people keep long playlist names — but not so generous
+  /// that the rail can eat the window it lives in.
+  static const double minRailWidth = 150;
+  static const double maxRailWidth = 460;
 
   /// Below this width the app switches to the mobile layout.
   static const double compactBreakpoint = 720;
 
   /// The width a screen actually has: the window, less the rail beside it.
   ///
-  /// A screen that asks the window how wide it is gets an answer 216 pixels
+  /// A screen that asks the window how wide it is gets an answer a rail's worth
   /// too generous on every desktop layout, which is how header rows came to
   /// overflow on windows only a little over the breakpoint.
-  static double contentWidth(BuildContext context) {
+  ///
+  /// [rail] is the rail's current width, which the user can drag. Callers that
+  /// do not have it to hand get the default, which is what the constant was
+  /// before the rail could be resized.
+  static double contentWidth(BuildContext context, {double rail = railWidth}) {
     final width = MediaQuery.sizeOf(context).width;
-    return width >= compactBreakpoint ? width - railWidth : width;
+    return width >= compactBreakpoint ? width - rail : width;
   }
 }
 

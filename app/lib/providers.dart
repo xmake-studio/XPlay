@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:xplay_core/xplay_core.dart';
 
@@ -11,6 +12,7 @@ import 'imports/import_service.dart';
 import 'imports/spotify_account_service.dart';
 import 'playback/player_controller.dart';
 import 'sources/source_registry.dart';
+import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
 
 /// The service container. Overridden in `main` with the booted instance.
@@ -40,6 +42,14 @@ final settingsControllerProvider = ChangeNotifierProvider<SettingsController>(
 /// controller's every notification.
 final settingsProvider = Provider<AppSettings>(
   (ref) => ref.watch(settingsControllerProvider).value,
+);
+
+/// How wide the playlists rail is, as the user has dragged it.
+///
+/// Narrowed out of [settingsProvider] on purpose: settings change on every
+/// frame of a volume drag, and the sidebar has no business rebuilding for that.
+final railWidthProvider = Provider<double>(
+  (ref) => ref.watch(settingsProvider.select((settings) => settings.railWidth)),
 );
 
 /// Bumped after any write to the library.
@@ -104,10 +114,36 @@ final playlistsProvider = Provider<List<Playlist>>((ref) {
   return ref.watch(libraryProvider).playlists();
 });
 
-/// One playlist, or null once it has been deleted.
-final playlistProvider = Provider.family<Playlist?, String>((ref, id) {
-  ref.watch(libraryChangedProvider);
-  return ref.watch(libraryProvider).playlist(id);
+/// One playlist, or null once it has been deleted, stamped with when it was
+/// read.
+///
+/// Stamped for the same reason [currentTrackProvider] is: [Playlist] compares
+/// by id, so renaming the open playlist produced a value Riverpod considered
+/// identical to the last one and the header kept its old name.
+@immutable
+class OpenPlaylist {
+  const OpenPlaylist({required this.playlist, required this.stamp});
+
+  final Playlist? playlist;
+  final (int, int, int) stamp;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is OpenPlaylist &&
+          other.playlist?.id == playlist?.id &&
+          other.stamp == stamp);
+
+  @override
+  int get hashCode => Object.hash(playlist?.id, stamp);
+}
+
+final playlistProvider = Provider.family<OpenPlaylist, String>((ref, id) {
+  final stamp = ref.watch(libraryChangedProvider);
+  return OpenPlaylist(
+    playlist: ref.watch(libraryProvider).playlist(id),
+    stamp: stamp,
+  );
 });
 
 /// A playlist's tracks, in playlist order.
@@ -178,6 +214,34 @@ final artistFacetsProvider = Provider<List<FacetCount>>((ref) {
   return ref.watch(libraryProvider).artists();
 });
 
+final albumFacetsProvider = Provider<List<FacetCount>>((ref) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).albums();
+});
+
+/// Everything credited to one artist, for their page.
+final artistTracksProvider = Provider.family<List<Track>, String>((
+  ref,
+  artist,
+) {
+  ref.watch(libraryChangedProvider);
+  return ref.watch(libraryProvider).tracksByArtist(artist);
+});
+
+/// One album's tracks, in track order.
+///
+/// Keyed on the pair, because an album title is not unique — "Greatest Hits"
+/// names dozens of records — and a family keyed on the title alone would hand
+/// two different albums the same cached list.
+typedef AlbumKey = ({String album, String? artist});
+
+final albumTracksProvider = Provider.family<List<Track>, AlbumKey>((ref, key) {
+  ref.watch(libraryChangedProvider);
+  return ref
+      .watch(libraryProvider)
+      .tracksByAlbum(key.album, artist: key.artist);
+});
+
 final libraryStatsProvider = Provider<LibraryStats>((ref) {
   ref.watch(libraryChangedProvider);
   return ref.watch(libraryProvider).stats();
@@ -213,6 +277,11 @@ final syncServiceProvider = ChangeNotifierProvider<SyncService>(
   (ref) => ref.watch(servicesProvider).sync,
 );
 
+/// Export and import of the library as a zip, for syncing by hand.
+final libraryArchiveProvider = Provider<LibraryArchive>(
+  (ref) => ref.watch(servicesProvider).archive,
+);
+
 /// The id of whatever is playing, and nothing else about it.
 ///
 /// The player notifies on every position tick, so anything that watches it
@@ -223,7 +292,8 @@ final currentTrackIdProvider = Provider<String?>(
       ref.watch(playerProvider.select((player) => player.currentTrack?.id)),
 );
 
-/// The playing track as the *library* currently has it.
+/// The playing track as the *library* currently has it, stamped with when it
+/// was read.
 ///
 /// [PlayerController.currentTrack] is the copy the queue was handed when
 /// playback started, and it never changes again: starring the track, or finding
@@ -231,15 +301,47 @@ final currentTrackIdProvider = Provider<String?>(
 /// that draws the track's own state — the heart, the artwork, the "no cover"
 /// prompt — has to re-read the row instead, or it shows the state the track was
 /// in when it began playing for as long as it plays.
-final currentTrackProvider = Provider<Track?>((ref) {
-  ref.watch(libraryChangedProvider);
+///
+/// The stamp is what makes that re-read *visible*. [Track] compares by id
+/// alone, and Riverpod only tells a widget to rebuild when the new value is
+/// `!=` the old one — so a provider handing out a bare `Track` recomputed the
+/// starred row and then decided nothing had changed, every time. The heart in
+/// the player bar therefore did not move until something unrelated forced a
+/// rebuild, which is how "the like button does not work down there" while the
+/// identical button in the row menu worked fine.
+@immutable
+class NowPlaying {
+  const NowPlaying({required this.track, required this.stamp});
+
+  /// The library's row for whatever is playing, or null when nothing is.
+  final Track? track;
+
+  /// [libraryChangedProvider] as it stood when [track] was read.
+  final (int, int, int) stamp;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is NowPlaying &&
+          other.track?.id == track?.id &&
+          other.stamp == stamp);
+
+  @override
+  int get hashCode => Object.hash(track?.id, stamp);
+}
+
+final currentTrackProvider = Provider<NowPlaying>((ref) {
+  final stamp = ref.watch(libraryChangedProvider);
   final id = ref.watch(currentTrackIdProvider);
-  if (id == null) return null;
+  if (id == null) return NowPlaying(track: null, stamp: stamp);
   // Falls back to the player's copy for a track that is not in the library —
   // nothing plays that way today, but "playing yet invisible" is the worse
   // failure of the two.
-  return ref.watch(libraryProvider).track(id) ??
-      ref.read(playerProvider).currentTrack;
+  return NowPlaying(
+    track: ref.watch(libraryProvider).track(id) ??
+        ref.read(playerProvider).currentTrack,
+    stamp: stamp,
+  );
 });
 
 /// Whether the engine is running, and nothing else about it.

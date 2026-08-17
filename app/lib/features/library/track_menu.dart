@@ -9,6 +9,8 @@ import '../downloads/source_picker_sheet.dart';
 import '../player/variants_sheet.dart';
 import '../playlists/add_to_playlist.dart';
 import 'bulk_actions.dart';
+import 'collection_screen.dart';
+import 'edit_track_sheet.dart';
 
 /// The menu a track offers, wherever it is looked at.
 ///
@@ -16,6 +18,30 @@ import 'bulk_actions.dart';
 /// the same song, and the only honest difference between them is that a
 /// playlist can also take it out again. Everything else being identical is
 /// what makes the right-click predictable.
+/// The same menu, opened under a `⋯` button rather than at the pointer.
+///
+/// Used by the player bar, where there is no right-click to anchor to and the
+/// menu has to sit against the control that opened it.
+Future<void> showTrackMenuFor(
+  BuildContext context,
+  WidgetRef ref,
+  Track track, {
+  required GlobalKey anchor,
+  String? playlistId,
+}) {
+  final box = anchor.currentContext?.findRenderObject() as RenderBox?;
+  final position = box == null
+      ? Offset.zero
+      : box.localToGlobal(Offset.zero);
+  return showTrackMenu(
+    context,
+    ref,
+    track,
+    position: position,
+    playlistId: playlistId,
+  );
+}
+
 Future<void> showTrackMenu(
   BuildContext context,
   WidgetRef ref,
@@ -64,6 +90,28 @@ Future<void> showTrackMenu(
               .setFavorite(track.id, favorite: !track.favorite);
           invalidateLibraryFrom(ref);
         },
+      ),
+      ContextMenuEntry(
+        icon: Icons.person_outline,
+        label: 'Go to artist',
+        detail: track.displayArtist,
+        onSelected: () => openArtistOf(context, ref, track),
+      ),
+      if (track.album != null && track.album!.trim().isNotEmpty)
+        ContextMenuEntry(
+          icon: Icons.album_outlined,
+          label: 'Go to album',
+          detail: track.album,
+          onSelected: () => openCollection(
+            context,
+            AlbumCollection(track.album!, artist: track.artist),
+          ),
+        ),
+      ContextMenuEntry(
+        icon: Icons.edit_outlined,
+        label: 'Edit details…',
+        detail: 'Title, artist, album',
+        onSelected: () => showEditTrackSheet(context, ref, track),
       ),
       ContextMenuEntry(
         icon: Icons.playlist_add,

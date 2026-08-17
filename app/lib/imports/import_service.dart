@@ -496,6 +496,18 @@ class ImportService {
     String? playlistName,
     List<SourceTrack>? only,
     bool star = false,
+
+    /// Source ids to star, for the hearts in the search preview.
+    ///
+    /// Liking a track used to mean importing it, going to find it in the
+    /// library and liking it there — three steps for the thing people do at
+    /// the moment they decide to add a song. This is that decision recorded
+    /// where it is made.
+    Set<String> starSourceIds = const {},
+
+    /// A playlist the imported tracks are appended to, on top of any the
+    /// import creates for itself.
+    String? addToPlaylistId,
   }) async {
     final incoming = only ?? preview.tracksFor(mode);
 
@@ -539,10 +551,22 @@ class ImportService {
 
     // Every track in the import, not only the new ones: a song already in the
     // library that turns up in Liked Songs is liked, whenever it arrived.
-    if (star) {
-      _library.setFavorites(
+    //
+    // [tracks] runs parallel to [incoming] — one entry per source, whether it
+    // was created or recognised — which is what lets a per-row heart be turned
+    // back into the id of the row it ended up as.
+    final starred = [
+      for (var i = 0; i < incoming.length; i++)
+        if (star || starSourceIds.contains(incoming[i].ref.id)) tracks[i].id,
+    ];
+    if (starred.isNotEmpty) {
+      _library.setFavorites(starred, favorite: true);
+    }
+
+    if (addToPlaylistId != null) {
+      _library.addToPlaylist(
+        addToPlaylistId,
         [for (final track in tracks) track.id],
-        favorite: true,
       );
     }
 
@@ -608,7 +632,7 @@ class ImportService {
       added: tracks.length - skipped,
       skipped: skipped,
       queued: queued,
-      starred: star ? tracks.length : 0,
+      starred: starred.length,
       playlist: playlist,
     );
   }
@@ -890,6 +914,53 @@ class ImportService {
     ].take(limit).toList();
   }
 
+  /// Every browsable variant at once, so the versions browser can offer an
+  /// "All" tab.
+  ///
+  /// Eight tabs each holding one search is eight clicks and eight waits to
+  /// find out that six of them are empty, which is the usual answer. Asked
+  /// together they cost one wait, and a variant no source has simply
+  /// contributes nothing.
+  ///
+  /// One variant failing must not take the rest with it: a source that refuses
+  /// mid-sweep is common enough, and the seven answers that did arrive are
+  /// still worth showing.
+  Future<List<VariantCandidate>> findAllVariants(
+    Track track, {
+    int perVariant = 6,
+  }) async {
+    final batches = await Future.wait([
+      for (final variant in TrackVariant.browsable)
+        _variantsOrNothing(track, variant, perVariant),
+    ]);
+
+    // Deduplicated across variants: one upload can plausibly answer both
+    // "slowed" and "nightcore", and listing it twice is not two options.
+    final seen = <SourceRef>{};
+    return [
+      for (var i = 0; i < batches.length; i++)
+        for (final candidate in batches[i])
+          if (seen.add(candidate.ref))
+            VariantCandidate(
+              variant: TrackVariant.browsable[i],
+              candidate: candidate,
+            ),
+    ];
+  }
+
+  Future<List<SourceTrack>> _variantsOrNothing(
+    Track track,
+    TrackVariant variant,
+    int limit,
+  ) async {
+    try {
+      return await findVariants(track, variant, limit: limit);
+    } on XPlayFailure catch (failure) {
+      log.info(_tag, 'no ${variant.label} results: ${failure.code}');
+      return const [];
+    }
+  }
+
   /// Everything the audio sources offer for [track], best first.
   ///
   /// For the picker the download queue falls back to when it cannot choose by
@@ -920,4 +991,17 @@ class ImportService {
   }
 
   void close() => _probe.dispose();
+}
+
+/// One search result, with which variant it turned up under.
+///
+/// The "All" tab of the versions browser mixes eight searches into one list,
+/// and adding a result to the library needs to know which of them it came from
+/// — that is what the new entry is stored as.
+@immutable
+class VariantCandidate {
+  const VariantCandidate({required this.variant, required this.candidate});
+
+  final TrackVariant variant;
+  final SourceTrack candidate;
 }

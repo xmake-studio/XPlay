@@ -93,6 +93,8 @@ class AppSettings {
     this.youtubeCookiesPath,
     this.bulkPace = BulkPace.balanced,
     this.learnedSpacing = const {},
+    this.railWidth = 216,
+    this.normalizeLoudness = false,
   });
 
   /// Stable per-install identifier used by the sync server.
@@ -168,6 +170,23 @@ class AppSettings {
   /// same expensive way.
   final Map<String, int> learnedSpacing;
 
+  /// Where the user has dragged the boundary between the playlists rail and the
+  /// tracks beside it.
+  ///
+  /// Local, like the theme: this is how *this* screen is arranged, and it has
+  /// no business travelling to a phone whose window is a different shape.
+  /// Clamped on read rather than trusted, so a settings row written by a build
+  /// with different bounds cannot produce a rail wider than the window.
+  final double railWidth;
+
+  /// Whether playback evens out how loud tracks are against each other.
+  ///
+  /// Off by default: it is a filter in the chain, and a library that was
+  /// downloaded from one source at one quality is already fairly consistent.
+  /// See `DspFilters.loudnessStage` for what it does and where it does not
+  /// work — the Android backend has no filter that can.
+  final bool normalizeLoudness;
+
   bool get hasYoutubeSession =>
       youtubeCookiesPath != null && youtubeCookiesPath!.trim().isNotEmpty;
 
@@ -219,6 +238,8 @@ class AppSettings {
     Object? youtubeCookiesPath = _unset,
     BulkPace? bulkPace,
     Map<String, int>? learnedSpacing,
+    double? railWidth,
+    bool? normalizeLoudness,
   }) =>
       AppSettings(
         deviceId: deviceId,
@@ -261,6 +282,8 @@ class AppSettings {
             : youtubeCookiesPath as String?,
         bulkPace: bulkPace ?? this.bulkPace,
         learnedSpacing: learnedSpacing ?? this.learnedSpacing,
+        railWidth: railWidth ?? this.railWidth,
+        normalizeLoudness: normalizeLoudness ?? this.normalizeLoudness,
       );
 
   Map<String, Object?> toJson() => {
@@ -293,6 +316,8 @@ class AppSettings {
           'youtubeCookiesPath': youtubeCookiesPath,
         'bulkPace': bulkPace.name,
         if (learnedSpacing.isNotEmpty) 'learnedSpacing': learnedSpacing,
+        'railWidth': railWidth,
+        'normalizeLoudness': normalizeLoudness,
       };
 
   static AppSettings fromJson(Map<String, Object?> json) => AppSettings(
@@ -343,6 +368,9 @@ class AppSettings {
             },
           _ => const {},
         },
+        railWidth:
+            (json['railWidth'] as num?)?.toDouble().clamp(150.0, 460.0) ?? 216,
+        normalizeLoudness: json['normalizeLoudness'] as bool? ?? false,
       );
 
   /// Defaults for a fresh install.

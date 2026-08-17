@@ -8,6 +8,8 @@ import '../../core/theme.dart';
 import '../../providers.dart';
 import '../../ui/playback_icons.dart';
 import '../../ui/widgets/track_artwork.dart';
+import '../library/collection_screen.dart';
+import '../library/track_menu.dart';
 import 'effects_sheet.dart';
 import 'now_playing_screen.dart';
 import 'variants_sheet.dart';
@@ -20,7 +22,7 @@ class PlayerBar extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     // The library's row, so the heart reflects liking it from here. See
     // [currentTrackProvider].
-    final track = ref.watch(currentTrackProvider);
+    final track = ref.watch(currentTrackProvider).track;
     final isWide = MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
 
     return Container(
@@ -98,15 +100,11 @@ class _NowPlaying extends ConsumerWidget {
                             color: context.colors.textPrimary,
                           ),
                         ),
-                        Text(
-                          track.displayArtist,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: context.colors.textTertiary,
-                          ),
-                        ),
+                        // The artist opens their page, as it does everywhere
+                        // else. Its own gesture rather than the row's, so the
+                        // cover and the title still open the full player and
+                        // the two do not fight over the same tap.
+                        _ArtistLink(track: track),
                       ],
                     ),
                   ),
@@ -128,7 +126,79 @@ class _NowPlaying extends ConsumerWidget {
               invalidateLibraryFrom(ref);
             },
           ),
+          // The same menu the row in the library offers, on the track that is
+          // actually playing. Everything in it — pick a source, edit the
+          // details, add to a playlist — used to mean first going and finding
+          // the song in a library of thousands, which is a strange thing to
+          // have to do about the one track the app is already showing you.
+          const _TrackMenuButton(),
         ],
+      );
+}
+
+/// The artist line, which goes to their page.
+class _ArtistLink extends ConsumerStatefulWidget {
+  const _ArtistLink({required this.track});
+
+  final Track track;
+
+  @override
+  ConsumerState<_ArtistLink> createState() => _ArtistLinkState();
+}
+
+class _ArtistLinkState extends ConsumerState<_ArtistLink> {
+  bool _hovering = false;
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovering = true),
+        onExit: (_) => setState(() => _hovering = false),
+        child: GestureDetector(
+          onTap: () => openArtistOf(context, ref, widget.track),
+          child: Text(
+            widget.track.displayArtist,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11.5,
+              color: _hovering
+                  ? context.colors.textPrimary
+                  : context.colors.textTertiary,
+              decoration: _hovering ? TextDecoration.underline : null,
+              decorationColor: context.colors.textPrimary,
+            ),
+          ),
+        ),
+      );
+}
+
+/// Opens the track menu for whatever is playing.
+///
+/// Anchored to the button rather than to the pointer, so it lands in the same
+/// place however it was reached. The menu draws itself inside the available
+/// space, which from a control this close to the bottom edge means upwards.
+class _TrackMenuButton extends ConsumerStatefulWidget {
+  const _TrackMenuButton();
+
+  @override
+  ConsumerState<_TrackMenuButton> createState() => _TrackMenuButtonState();
+}
+
+class _TrackMenuButtonState extends ConsumerState<_TrackMenuButton> {
+  final GlobalKey _anchor = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        key: _anchor,
+        iconSize: 17,
+        tooltip: 'More',
+        icon: Icon(Icons.more_vert, color: context.colors.textTertiary),
+        onPressed: () {
+          final track = ref.read(currentTrackProvider).track;
+          if (track == null) return;
+          showTrackMenuFor(context, ref, track, anchor: _anchor);
+        },
       );
 }
 

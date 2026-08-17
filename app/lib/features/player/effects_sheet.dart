@@ -146,6 +146,29 @@ class EffectsSheet extends ConsumerWidget {
 
             const Divider(height: XSpace.xl),
 
+            // ---- Loudness ---------------------------------------------------
+            // Not under the equaliser, where it would read as another tone
+            // control: it is a level thing, and the only setting here that is
+            // about the *library* rather than about the track being played.
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: player.normalizeLoudness && player.supportsLoudnessMatch,
+              onChanged: player.supportsLoudnessMatch
+                  ? (value) => player.setNormalizeLoudness(enabled: value)
+                  : null,
+              title: const Text('Even out track loudness'),
+              subtitle: Text(
+                player.supportsLoudnessMatch
+                    ? 'Brings quiet uploads up to meet the loud ones, without '
+                        'flattening the track itself.'
+                    : 'This backend has no filter that can do it. See '
+                        'Settings → Diagnostics.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+
+            const Divider(height: XSpace.xl),
+
             // ---- Reverb -----------------------------------------------------
             _ReverbSection(player: player),
             const SizedBox(height: XSpace.sm),

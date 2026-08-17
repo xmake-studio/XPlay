@@ -213,8 +213,38 @@ class TrackMatcher {
       }
     }
 
-    ranked.sort((a, b) => b.score.compareTo(a.score));
+    // Score first, then the length we asked for. Two uploads of the same song
+    // routinely score identically — same title, same artist, both within the
+    // top duration band — and which of them came back first is an accident of
+    // whose search answered first. Ordering the tie by how far the length is
+    // off puts the ordinary single ahead of the extended edit that shares its
+    // name, which is the complaint this list exists to answer.
+    ranked.sort((a, b) {
+      final byScore = b.score.compareTo(a.score);
+      if (byScore != 0) return byScore;
+
+      final byLength = _durationGap(a.candidate, track).compareTo(
+        _durationGap(b.candidate, track),
+      );
+      if (byLength != 0) return byLength;
+
+      // Last: how many people watched it. Between two uploads the scoring
+      // cannot separate — the same title, the same artist, the same length —
+      // the one with a hundred million views is the record and the one with
+      // four thousand is somebody's re-upload of it. Deliberately the weakest
+      // of the three, because popularity is evidence about the recording and
+      // not about whether it is the recording that was asked for.
+      return (b.candidate.viewCount ?? 0).compareTo(a.candidate.viewCount ?? 0);
+    });
     return ranked.take(limit).toList();
+  }
+
+  /// Seconds between a candidate's length and the one we are looking for, or
+  /// zero when there is no length to compare against.
+  static int _durationGap(SourceTrack candidate, Track track) {
+    if (track.duration <= Duration.zero) return 0;
+    if (candidate.duration <= Duration.zero) return 0;
+    return (candidate.duration.inSeconds - track.duration.inSeconds).abs();
   }
 
   /// The match to take, given what each source has offered.
@@ -287,7 +317,11 @@ class TrackMatcher {
     var score = 0;
 
     // --- title ---------------------------------------------------------
-    if (candidateTitle == wantedTitle) {
+    // An empty key matches another empty key exactly, which is a full-marks
+    // title agreement between two names that were never compared at all.
+    if (wantedTitle.isEmpty || candidateTitle.isEmpty) {
+      score += 0;
+    } else if (candidateTitle == wantedTitle) {
       score += 45;
       // An exact title is worth more when it is the only thing there is.
       //
@@ -314,7 +348,11 @@ class TrackMatcher {
 
     // --- artist --------------------------------------------------------
     final int artistScore;
-    if (candidateArtist == wantedArtist) {
+    if (wantedArtist.isEmpty || candidateArtist.isEmpty) {
+      // Same trap as the title above: two names that reduced to nothing are
+      // not the same name.
+      artistScore = 0;
+    } else if (candidateArtist == wantedArtist) {
       artistScore = 30;
     } else if (haystack.contains(wantedArtist)) {
       artistScore = 22;

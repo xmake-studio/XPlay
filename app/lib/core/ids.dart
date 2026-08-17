@@ -63,6 +63,15 @@ abstract final class Ids {
 
   /// Lowercase, punctuation-free key for fuzzy matching titles between
   /// services, e.g. matching a Spotify track to a YouTube result.
+  ///
+  /// Letters and digits of *every* script survive, not only ASCII ones. This
+  /// was `[^a-z0-9\s]` until it was noticed what that does to a library that is
+  /// half Cyrillic: "Целуй меня" reduces to the empty string, and so does every
+  /// candidate it is compared against — so every candidate matched exactly,
+  /// scoring full marks on title and artist alike. A track with a Russian name
+  /// was therefore matched, and given cover art, on duration alone. The same
+  /// held for Greek, Japanese, Hebrew and anything else outside ASCII.
+  ///
   static String matchKey(String input) => input
       .toLowerCase()
       // Drop bracketed qualifiers: "(Official Video)", "[HD]", "(Remastered)".
@@ -71,7 +80,17 @@ abstract final class Ids {
       // becomes "dont" and matches a provider that writes it without one.
       // Splitting it into "don t" would fail every such comparison.
       .replaceAll(RegExp("['’ʼ`]"), '')
-      .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+      .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
+
+  /// Case-insensitive form of [input], for comparing text the user typed
+  /// against text a provider or the database holds.
+  ///
+  /// SQLite's `lower()` and its `NOCASE` collation are both ASCII-only, so
+  /// neither can answer "does this row contain what was typed" for a library
+  /// with any non-English titles in it. This is registered as a SQL function so
+  /// the query can use Dart's Unicode-aware folding instead — see
+  /// `AppDatabase`.
+  static String fold(String input) => input.toLowerCase();
 }

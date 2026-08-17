@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:sqlite3/sqlite3.dart';
 import 'package:xplay_core/xplay_core.dart';
 
+import '../../core/ids.dart';
 import 'app_database.dart';
 
 /// Tag kinds stored in `track_tags`.
@@ -401,26 +402,125 @@ class TrackDao {
     addTagFilter(TagKind.mood, query.moods);
     addTagFilter(TagKind.artist, query.artists);
 
+    // How the rows are ordered once the filtering is done. A search adds a
+    // relevance pass in front of the user's sort; without one, "imagin" put a
+    // track whose *twelfth* credited artist is "Re:Imagined" among the Imagine
+    // Dragons songs with nothing to say why, because the chosen sort was the
+    // only thing ordering them.
+    var order = _orderBy(query.sort);
+
     final needle = query.text.trim();
     if (needle.isNotEmpty) {
-      // LIKE with a leading wildcard cannot use an index. For a personal
-      // library this stays well under a millisecond; if it ever matters, this
-      // is the one place to swap in FTS5.
+      // `instr` over the folded columns rather than LIKE: SQLite's LIKE is
+      // case-insensitive for ASCII only, so a Cyrillic or Greek title matched
+      // only when the capitalisation was typed exactly right. See
+      // [AppDatabase.foldFunction].
+      //
+      // Neither form can use an index — both wrap the column — so nothing is
+      // lost by it. For a personal library this stays well under a
+      // millisecond; if it ever matters, this is the one place to swap in FTS5.
+      const fold = AppDatabase.foldFunction;
+      // Numbered explicitly, because the needle is referenced five times and
+      // the filters above have already claimed the anonymous slots before it.
+      // (A bare `?1` here would have pointed at the first *filter's* value, so
+      // searching while a genre or artist facet was ticked matched on the
+      // facet's name.)
+      params.add(Ids.fold(needle));
+      final at = '?${params.length}';
+
       where.add(
-        '(t.title LIKE ?1 ESCAPE \'\\\' '
-        'OR t.artist LIKE ?1 ESCAPE \'\\\' '
-        'OR t.album LIKE ?1 ESCAPE \'\\\' '
-        'OR t.additional_artists LIKE ?1 ESCAPE \'\\\')',
+        '(instr($fold(t.title), $at) > 0 '
+        'OR instr($fold(t.artist), $at) > 0 '
+        'OR instr($fold(COALESCE(t.album, \'\')), $at) > 0 '
+        'OR instr($fold(t.additional_artists), $at) > 0)',
       );
-      params.add('%${_escapeLike(needle)}%');
+
+      // Best match first: the title or the main artist starting with what was
+      // typed, then containing it, then the album, and a hit that is only in
+      // the list of featured artists last — which is where "Redo - Sati Acura"
+      // belongs in a search for "imagin", rather than in the middle of the
+      // band whose name it is.
+      order = '''
+        CASE
+          WHEN instr($fold(t.artist), $at) = 1 THEN 0
+          WHEN instr($fold(t.title), $at) = 1 THEN 1
+          WHEN instr($fold(t.artist), $at) > 0 THEN 2
+          WHEN instr($fold(t.title), $at) > 0 THEN 3
+          WHEN instr($fold(COALESCE(t.album, '')), $at) > 0 THEN 4
+          ELSE 5
+        END, $order''';
     }
 
     final sql = StringBuffer('SELECT t.* FROM tracks t WHERE ')
       ..write(where.join(' AND '))
-      ..write(' ORDER BY ${_orderBy(query.sort)}');
+      ..write(' ORDER BY $order');
     if (limit != null) sql.write(' LIMIT $limit OFFSET $offset');
 
     return _hydrate(_raw.select(sql.toString(), params));
+  }
+
+  /// Everything credited to [artist], as a main or a featured artist.
+  ///
+  /// Read from `track_tags` rather than from the `artist` column, because the
+  /// column holds one name and a song can have four: a track where somebody is
+  /// the guest belongs on their page as much as one where they are the act.
+  /// Ordered the way an artist page reads — by album, then track number, then
+  /// title — rather than by whatever the library's own sort happens to be.
+  List<Track> byArtist(String artist) => _hydrate(
+        _raw.select(
+          '''
+          SELECT t.* FROM tracks t
+          WHERE t.deleted = 0
+            AND EXISTS (
+              SELECT 1 FROM track_tags tt
+              WHERE tt.track_id = t.id AND tt.kind = ?
+                AND tt.value = ? COLLATE NOCASE
+            )
+          ORDER BY t.album COLLATE NOCASE, t.track_number,
+                   t.title COLLATE NOCASE
+          ''',
+          [TagKind.artist, artist.trim()],
+        ),
+      );
+
+  /// Everything on [album], in track order.
+  ///
+  /// [artist] narrows it, because "Greatest Hits" is the name of a great many
+  /// different records. Left out, every album by that name is returned, which
+  /// is what a track with no artist to disambiguate by has to settle for.
+  List<Track> byAlbum(String album, {String? artist}) => _hydrate(
+        _raw.select(
+          '''
+          SELECT t.* FROM tracks t
+          WHERE t.deleted = 0
+            AND t.album = ?1 COLLATE NOCASE
+            ${artist == null ? '' : '''
+            AND EXISTS (
+              SELECT 1 FROM track_tags tt
+              WHERE tt.track_id = t.id AND tt.kind = 'artist'
+                AND tt.value = ?2 COLLATE NOCASE
+            )'''}
+          ORDER BY t.track_number, t.title COLLATE NOCASE
+          ''',
+          [album.trim(), if (artist != null) artist.trim()],
+        ),
+      );
+
+  /// Album names, with how many tracks each has, for the album facet.
+  List<FacetCount> albums() {
+    final rows = _raw.select(
+      '''
+      SELECT album AS value, COUNT(*) AS n
+      FROM tracks
+      WHERE deleted = 0 AND album IS NOT NULL AND album != ''
+      GROUP BY album COLLATE NOCASE
+      ORDER BY n DESC, album COLLATE NOCASE ASC
+      ''',
+    );
+    return [
+      for (final row in rows)
+        FacetCount(value: row.string('value'), count: row.integer('n')),
+    ];
   }
 
   /// Distinct values for a facet, with counts, most common first.
@@ -540,6 +640,16 @@ class TrackDao {
 
   // ------------------------------------------------------------------- sync
 
+  /// Every row this library holds, tombstones included.
+  ///
+  /// The manual archive's counterpart to [dirty]: a hand-carried export is a
+  /// full push rather than an incremental one, so it carries everything. The
+  /// tombstones matter as much as the live rows — without them a track deleted
+  /// here comes straight back from the other device's copy of the library.
+  List<Track> all() => _hydrate(
+        _raw.select('SELECT * FROM tracks ORDER BY added_at, id'),
+      );
+
   /// Rows changed locally since the last successful push.
   List<Track> dirty({int limit = 500}) => _hydrate(
         _raw.select(
@@ -562,11 +672,16 @@ class TrackDao {
   ///
   /// Returns true when the local row actually changed, so the caller knows
   /// whether to refresh the UI.
-  bool applyRemote(Track remote) {
+  ///
+  /// [pushBack] leaves the result dirty even when the incoming side won. A
+  /// pull does not want that — the server is where the change came from, and
+  /// echoing it back is pure noise — but a manually imported archive is a
+  /// change no server has seen, so it has to stay queued for the next sync.
+  bool applyRemote(Track remote, {bool pushBack = false}) {
     final local = byId(remote.id);
     if (local == null) {
       // Preserve nothing: the file simply is not downloaded on this device.
-      upsert(remote, dirty: false);
+      upsert(remote, dirty: pushBack);
       return true;
     }
 
@@ -587,7 +702,7 @@ class TrackDao {
     // the local side won and therefore still needs pushing.
     final localWon = merged.updatedAt.isAtSameMomentAs(local.updatedAt) &&
         !local.updatedAt.isAtSameMomentAs(remote.updatedAt);
-    upsert(withLocalFiles, dirty: localWon);
+    upsert(withLocalFiles, dirty: pushBack || localWon);
     return true;
   }
 
@@ -623,11 +738,6 @@ class TrackDao {
         TrackSort.longest => 't.duration_ms DESC, t.title COLLATE NOCASE ASC',
         TrackSort.shortest => 't.duration_ms ASC, t.title COLLATE NOCASE ASC',
       };
-
-  static String _escapeLike(String input) => input
-      .replaceAll(r'\', r'\\')
-      .replaceAll('%', r'\%')
-      .replaceAll('_', r'\_');
 
   /// Turns rows into [Track]s, fetching all their tags in one extra query
   /// rather than one query per track.

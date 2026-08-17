@@ -113,8 +113,23 @@ class PlayerController extends ChangeNotifier {
 
   ReverbSettings get reverb => _settings.value.reverb;
 
+  bool get normalizeLoudness => _settings.value.normalizeLoudness;
+
+  /// Turns the loudness match on or off. Takes effect on the spot.
+  Future<void> setNormalizeLoudness({required bool enabled}) async {
+    _settings.update((current) => current.copyWith(normalizeLoudness: enabled));
+    await _applyDsp();
+  }
+
   /// False on backends whose libmpv cannot convolve. See [AudioEngine].
   bool get supportsReverb => _engine.supportsReverb;
+
+  /// Whether the loudness match can run here.
+  ///
+  /// The same answer as [supportsReverb] and for the same reason — both need a
+  /// libavfilter that was not compiled down to one filter — but asked as its
+  /// own question, so a UI does not have to know they happen to coincide.
+  bool get supportsLoudnessMatch => _engine.supportsReverb;
 
   // -------------------------------------------------------------- lifecycle
 
@@ -129,6 +144,7 @@ class PlayerController extends ChangeNotifier {
       equalizer: settings.equalizerOrFlat,
       tempo: settings.tempo,
       reverb: settings.reverb,
+      normalizeLoudness: settings.normalizeLoudness,
     );
   }
 
@@ -167,6 +183,42 @@ class PlayerController extends ChangeNotifier {
         lastFailure.value = failure;
       }
     };
+  }
+
+  // -------------------------------------------------- replacing the file
+
+  /// The track whose file is being swapped out from under it, if any.
+  String? _awaitingReplacement;
+
+  /// Lets go of [trackId]'s file because a different recording of it is about
+  /// to be downloaded.
+  ///
+  /// Picking a new source for the song that is playing has to stop it. The old
+  /// file is deleted as part of the swap, and on Windows a file the engine
+  /// still has open cannot be deleted at all — so without this the delete
+  /// silently failed and the user went on listening to the recording they had
+  /// just rejected while its replacement downloaded behind it.
+  ///
+  /// The track stays *current*: the bar keeps naming it, and
+  /// [resumeReplacedTrack] picks it up again the moment there is a file.
+  Future<void> releaseForReplacement(String trackId) async {
+    if (_currentTrack?.id != trackId) return;
+    _awaitingReplacement = trackId;
+    await _engine.stop();
+    notifyListeners();
+  }
+
+  /// Starts playing [trackId] again once its new file has landed.
+  ///
+  /// Does nothing unless this is the same track [releaseForReplacement] was
+  /// called for — an ordinary download finishing must not hijack whatever is
+  /// playing.
+  Future<void> resumeReplacedTrack(String trackId) async {
+    if (_awaitingReplacement != trackId) return;
+    _awaitingReplacement = null;
+    if (_queue.currentTrackId != trackId) return;
+    log.info(_tag, 'playing the replacement recording of $trackId');
+    await _loadCurrent(autoPlay: true);
   }
 
   // ------------------------------------------------------------- transport
@@ -417,6 +469,7 @@ class PlayerController extends ChangeNotifier {
       equalizer: settings.equalizerOrFlat,
       tempo: settings.tempo,
       reverb: settings.reverb,
+      normalizeLoudness: settings.normalizeLoudness,
     );
     notifyListeners();
   }

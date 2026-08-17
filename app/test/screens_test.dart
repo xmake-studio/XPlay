@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/core/theme.dart';
 import 'package:xplay/domain/download_job.dart';
 import 'package:xplay/features/library/library_screen.dart';
 import 'package:xplay/features/player/player_bar.dart';
@@ -652,12 +653,63 @@ void main() {
 
     testWidgets('a wide window uses the side rail', (tester) async {
       await pumpApp(tester, testEnv, size: const Size(1280, 900));
-      expect(find.byType(VerticalDivider), findsOneWidget);
+      expect(find.byKey(AppShell.railHandleKey), findsOneWidget);
+    });
+
+    testWidgets('the rail can be dragged, and stays where it is put',
+        (tester) async {
+      final env = testEnv;
+      await pumpApp(tester, env, size: const Size(1280, 900));
+
+      final before = env.settings.value.railWidth;
+      await tester.drag(find.byKey(AppShell.railHandleKey), const Offset(60, 0));
+      await tester.pump();
+
+      // Less the slop the gesture recogniser eats before it decides this is a
+      // drag at all, which is real: the first few pixels of any drag move
+      // nothing, here and everywhere else.
+      expect(
+        env.settings.value.railWidth,
+        closeTo(before + 60 - kDragSlopDefault, 1),
+      );
+
+      // And back to the default on a double-click, which is the way out of a
+      // rail dragged somewhere unusable.
+      await tester.tap(find.byKey(AppShell.railHandleKey));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.byKey(AppShell.railHandleKey));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(env.settings.value.railWidth, XSpace.railWidth);
+
+      // Past the settings debounce, so the pending write is not left running
+      // after the tree is torn down.
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('the rail cannot be dragged past its bounds', (tester) async {
+      final env = testEnv;
+      await pumpApp(tester, env, size: const Size(1280, 900));
+
+      await tester.drag(
+        find.byKey(AppShell.railHandleKey),
+        const Offset(-9999, 0),
+      );
+      await tester.pump();
+      expect(env.settings.value.railWidth, XSpace.minRailWidth);
+
+      await tester.drag(
+        find.byKey(AppShell.railHandleKey),
+        const Offset(9999, 0),
+      );
+      await tester.pump();
+      expect(env.settings.value.railWidth, XSpace.maxRailWidth);
+
+      await tester.pump(const Duration(seconds: 1));
     });
 
     testWidgets('a narrow window uses the bottom bar', (tester) async {
       await pumpApp(tester, testEnv, size: const Size(420, 900));
-      expect(find.byType(VerticalDivider), findsNothing);
+      expect(find.byKey(AppShell.railHandleKey), findsNothing);
       // Every destination is still reachable.
       for (final section in AppSection.values) {
         expect(find.text(section.label), findsWidgets, reason: section.label);

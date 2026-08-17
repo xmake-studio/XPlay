@@ -186,6 +186,7 @@ abstract final class DspFilters {
     ReverbSettings reverb = ReverbSettings.off,
     DspBackend backend = DspBackend.limited,
     ImpulseFile? impulse,
+    bool normalizeLoudness = false,
   }) {
     final speed = tempo.speed.clamp(
       TempoSettings.minSpeed,
@@ -221,6 +222,10 @@ abstract final class DspFilters {
       equalizer: equalizer,
       reverb: backend == DspBackend.full ? reverb : ReverbSettings.off,
       impulse: impulse,
+      // `dynaudnorm` is not in the limited build — see the class comment, where
+      // asking for a missing filter costs the whole audio track — so this is a
+      // full-backend feature, and the settings row says so.
+      normalizeLoudness: normalizeLoudness && backend == DspBackend.full,
     );
 
     return DspChain(
@@ -322,8 +327,12 @@ abstract final class DspFilters {
     required EqualizerSettings equalizer,
     required ReverbSettings reverb,
     required ImpulseFile? impulse,
+    bool normalizeLoudness = false,
   }) {
-    final bands = equalizerStages(equalizer);
+    final bands = [
+      ...equalizerStages(equalizer),
+      if (normalizeLoudness) loudnessStage,
+    ];
     final reverbing = reverb.isActive && impulse != null;
     if (bands.isEmpty && !reverbing) return null;
     if (!reverbing) return bands.join(',');
@@ -370,6 +379,35 @@ abstract final class DspFilters {
   static String _escapeForFilter(String path) => path
       .replaceAll('\\', '/')
       .replaceAllMapped(RegExp(r"""[:',;\[\]]"""), (match) => '\\\\${match[0]}');
+
+  /// Evens out how loud tracks are against each other.
+  ///
+  /// `dynaudnorm` rather than `loudnorm`: both measure to EBU R128, but
+  /// `loudnorm` in the single pass available to a realtime player spends the
+  /// first few seconds of every track working out what it is looking at, which
+  /// is audible as the volume settling *after* the song starts.
+  ///
+  /// The settings are chosen to make it behave like a level match rather than
+  /// like a compressor, which is what its defaults do:
+  ///
+  ///  * `f=500` — half-second frames, so the gain follows the song rather than
+  ///    the bar.
+  ///  * `g=31` — the maximum smoothing window, about fifteen seconds either
+  ///    side. This is the setting that matters: a short window pumps every
+  ///    quiet passage up to meet the chorus, and a long one leaves the track's
+  ///    own dynamics alone and moves the whole thing instead.
+  ///  * `p=0.9` — target peak, leaving headroom so the limiter below it stays
+  ///    out of the way.
+  ///  * `m=8` — a gain change of up to eighteen decibels is allowed, which is
+  ///    the difference between a mastered-for-streaming single and a quiet
+  ///    upload from 2009.
+  ///  * `r=0.0` — RMS targeting off, so it works to the peak model and does not
+  ///    fight material with an unusual crest factor.
+  ///
+  /// A true ReplayGain scan — measuring each file once and storing one number —
+  /// would be better still, and is not something a realtime filter can do.
+  static const String loudnessStage =
+      'dynaudnorm=f=500:g=31:p=0.9:m=8:r=0.0:s=0';
 
   /// One peaking EQ biquad per active band.
   ///

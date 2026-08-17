@@ -103,6 +103,13 @@ class DeezerSource implements MetadataSource {
     final wantedTitle = Ids.matchKey(title);
     final wantedArtist = Ids.matchKey(artist);
 
+    // Nothing left to compare on. A title that reduces to nothing — a track
+    // named only in emoji or in a script the key cannot represent — would
+    // otherwise equal every candidate's key exactly and take the first result
+    // Deezer happened to return, which is how a track ends up wearing a
+    // stranger's album art. Better no cover than the wrong one.
+    if (wantedTitle.isEmpty) return null;
+
     Map<String, Object?>? best;
     var bestScore = 0;
 

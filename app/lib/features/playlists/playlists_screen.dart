@@ -23,7 +23,8 @@ class PlaylistsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final openId = ref.watch(openPlaylistProvider);
-    if (openId != null && ref.watch(playlistProvider(openId)) != null) {
+    if (openId != null &&
+        ref.watch(playlistProvider(openId)).playlist != null) {
       // Keyed by id so switching playlists starts with an empty selection
       // rather than one carried over from the last one.
       return PlaylistView(playlistId: openId, key: ValueKey(openId));

@@ -108,7 +108,9 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
   @override
   Widget build(BuildContext context) => SafeArea(
         child: SizedBox(
-          height: MediaQuery.sizeOf(context).height * 0.72,
+          // Wider and taller than a default sheet, because what is in it is a
+          // table with five columns and every one of them is worth reading.
+          height: MediaQuery.sizeOf(context).height * 0.84,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -171,17 +173,93 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
       );
     }
 
-    return ListView.separated(
-      itemCount: _results.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (context, index) => _CandidateRow(
-        ranked: _results[index],
-        // Nothing else is tappable once one is on its way: the sheet is about
-        // to close, and a second tap would queue a second recording over the
-        // first.
-        busy: _chosen != null,
-        chosen: _chosen == _results[index].candidate.ref,
-        onUse: () => _use(_results[index]),
+    // How long the track is *supposed* to be, so each row can say how far off
+    // it is. Zero for a Spotify export entry, which carries no length — then
+    // the column simply shows the candidate's own duration and nothing to
+    // compare it against.
+    final wanted = widget.track.duration;
+
+    return Column(
+      children: [
+        const _HeaderRow(),
+        const Divider(height: 1),
+        Expanded(
+          child: ListView.separated(
+            itemCount: _results.length,
+            separatorBuilder: (_, _) => const Divider(height: 1),
+            itemBuilder: (context, index) => _CandidateRow(
+              ranked: _results[index],
+              wantedDuration: wanted,
+              // Nothing else is tappable once one is on its way: the sheet is
+              // about to close, and a second tap would queue a second
+              // recording over the first.
+              busy: _chosen != null,
+              chosen: _chosen == _results[index].candidate.ref,
+              onUse: () => _use(_results[index]),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Column widths, shared by the header and every row so they line up.
+///
+/// The title is what is left over; everything else is fixed, because a column
+/// that changes width per row is not a column. The artist and the uploader are
+/// separate: on YouTube they are routinely different things — "Hoobastank" and
+/// "HoobastankVEVO", or an artist name and a fan channel — and which one you
+/// are looking at is most of what tells two candidates apart.
+abstract final class _Columns {
+  static const double mark = 28;
+  static const double artist = 150;
+  static const double source = 76;
+  static const double length = 92;
+  static const double uploader = 130;
+  static const double action = 44;
+
+  /// Below this the fixed columns leave nothing for the title, so the table
+  /// collapses to two stacked lines per row.
+  static const double minimumTableWidth = 620;
+}
+
+class _HeaderRow extends StatelessWidget {
+  const _HeaderRow();
+
+  @override
+  Widget build(BuildContext context) {
+    if (MediaQuery.sizeOf(context).width < _Columns.minimumTableWidth) {
+      return const SizedBox.shrink();
+    }
+
+    final style = TextStyle(
+      fontSize: 10.5,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 0.4,
+      color: context.colors.textTertiary,
+    );
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        XSpace.lg,
+        XSpace.xs,
+        XSpace.lg,
+        XSpace.xs,
+      ),
+      child: Row(
+        children: [
+          const SizedBox(width: _Columns.mark),
+          Expanded(child: Text('TITLE', style: style)),
+          SizedBox(width: _Columns.artist, child: Text('ARTIST', style: style)),
+          SizedBox(width: _Columns.source, child: Text('SOURCE', style: style)),
+          SizedBox(width: _Columns.length, child: Text('LENGTH', style: style)),
+          SizedBox(
+            width: _Columns.uploader,
+            child: Text('UPLOADED BY', style: style),
+          ),
+          const SizedBox(width: _Columns.action),
+        ],
       ),
     );
   }
@@ -190,63 +268,163 @@ class _SourcePickerSheetState extends ConsumerState<SourcePickerSheet> {
 class _CandidateRow extends StatelessWidget {
   const _CandidateRow({
     required this.ranked,
+    required this.wantedDuration,
     required this.busy,
     required this.chosen,
     required this.onUse,
   });
 
   final RankedCandidate ranked;
+  final Duration wantedDuration;
   final bool busy;
   final bool chosen;
   final VoidCallback onUse;
 
   @override
   Widget build(BuildContext context) {
-    final candidate = ranked.candidate;
-    final details = [
-      ranked.sourceName,
-      Fmt.duration(candidate.duration),
-      if (candidate.uploaderName != null) candidate.uploaderName!,
-    ].join(' · ');
+    final wide =
+        MediaQuery.sizeOf(context).width >= _Columns.minimumTableWidth;
 
-    return ListTile(
-      dense: true,
-      enabled: !busy,
+    return InkWell(
       onTap: busy ? null : onUse,
-      title: Text(
-        candidate.title,
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: XSpace.lg,
+          vertical: XSpace.sm,
+        ),
+        child: wide ? _table(context) : _stacked(context),
       ),
-      subtitle: Text(
-        '${candidate.artist} · $details',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      // The matcher's own opinion, kept visible rather than hidden behind the
-      // ordering. A "best guess" tag on the top row is what makes the list
-      // scannable when three uploads have near-identical names; when nothing
-      // carries it, that is itself the useful information — it says the
-      // refusal was not a bug, and the choice really is the user's.
-      leading: ranked.isConfident
-          ? Tooltip(
-              message: 'XPlay would have picked this one',
-              child: Icon(
-                Icons.star,
-                size: 17,
-                color: context.colors.success,
-              ),
-            )
-          : const SizedBox(width: 17),
-      trailing: chosen
-          ? const SizedBox(
-              width: 17,
-              height: 17,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
-          : const Icon(Icons.download, size: 17),
     );
   }
+
+  Widget _table(BuildContext context) => Row(
+        children: [
+          SizedBox(width: _Columns.mark, child: _mark(context)),
+          Expanded(child: _cell(context, ranked.candidate.title, primary: true)),
+          SizedBox(
+            width: _Columns.artist,
+            child: _cell(context, ranked.candidate.artist),
+          ),
+          SizedBox(
+            width: _Columns.source,
+            child: _cell(context, ranked.sourceName),
+          ),
+          SizedBox(width: _Columns.length, child: _length(context)),
+          SizedBox(
+            width: _Columns.uploader,
+            child: _cell(context, ranked.candidate.uploaderName ?? '—'),
+          ),
+          SizedBox(width: _Columns.action, child: _action(context)),
+        ],
+      );
+
+  /// The narrow fallback: the same fields, two lines, nothing dropped.
+  Widget _stacked(BuildContext context) => Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(width: _Columns.mark, child: _mark(context)),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _cell(context, ranked.candidate.title, primary: true),
+                Row(
+                  children: [
+                    Flexible(child: _cell(context, ranked.candidate.artist)),
+                    const SizedBox(width: XSpace.sm),
+                    _length(context),
+                  ],
+                ),
+                _cell(
+                  context,
+                  '${ranked.sourceName}'
+                  '${ranked.candidate.uploaderName == null ? '' : ' · ${ranked.candidate.uploaderName}'}',
+                ),
+              ],
+            ),
+          ),
+          SizedBox(width: _Columns.action, child: _action(context)),
+        ],
+      );
+
+  /// The matcher's own opinion, kept visible rather than hidden behind the
+  /// ordering. A "best guess" tag on the top row is what makes the list
+  /// scannable when three uploads have near-identical names; when nothing
+  /// carries it, that is itself the useful information — it says the refusal
+  /// was not a bug, and the choice really is the user's.
+  Widget _mark(BuildContext context) => ranked.isConfident
+      ? Tooltip(
+          message: 'XPlay would have picked this one',
+          child: Icon(Icons.star, size: 17, color: context.colors.success),
+        )
+      : const SizedBox(width: 17);
+
+  /// The candidate's length, and how far it is from the length we wanted.
+  ///
+  /// The single most useful number in the table and the one that was hardest
+  /// to use before: "3:47" tells you nothing on its own, and "+1:12" tells you
+  /// at a glance that this row is the extended edit.
+  Widget _length(BuildContext context) {
+    final candidate = ranked.candidate.duration;
+    final text = Fmt.duration(candidate);
+    if (wantedDuration <= Duration.zero || candidate <= Duration.zero) {
+      return _cell(context, text);
+    }
+
+    final delta = candidate - wantedDuration;
+    final off = delta.abs();
+    // Under three seconds is the same recording as far as anyone can tell, and
+    // decorating every row with "+0:01" would only add noise.
+    if (off < const Duration(seconds: 3)) return _cell(context, text);
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(child: _cell(context, text)),
+        const SizedBox(width: XSpace.xs),
+        Text(
+          '${delta.isNegative ? '−' : '+'}${Fmt.duration(off)}',
+          maxLines: 1,
+          style: TextStyle(
+            fontSize: 11,
+            color: off > const Duration(seconds: 30)
+                ? context.colors.error
+                : context.colors.textTertiary,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _action(BuildContext context) => chosen
+      ? const SizedBox(
+          width: 17,
+          height: 17,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        )
+      : Icon(
+          Icons.download,
+          size: 17,
+          color: busy ? context.colors.textTertiary : context.colors.accent,
+        );
+
+  Widget _cell(BuildContext context, String text, {bool primary = false}) =>
+      Padding(
+        padding: const EdgeInsets.only(right: XSpace.sm),
+        child: Text(
+          text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: primary ? 13 : 12,
+            fontWeight: primary ? FontWeight.w500 : FontWeight.w400,
+            color: primary
+                ? context.colors.textPrimary
+                : context.colors.textSecondary,
+          ),
+        ),
+      );
 }
 
 class _Hint extends StatelessWidget {
