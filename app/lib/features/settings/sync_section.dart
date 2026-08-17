@@ -109,8 +109,12 @@ class _SyncSectionState extends ConsumerState<SyncSection> {
               SyncPhase.connecting => 'Connecting',
               SyncPhase.pushing => 'Sending your changes',
               SyncPhase.pulling => 'Receiving changes',
-              SyncPhase.done =>
-                'Up to date · sent ${status.pushed}, received ${status.pulled}',
+              // The queued count only appears when there is one, because most
+              // syncs bring nothing that needs fetching and a permanent
+              // "downloading 0" reads as a fault.
+              SyncPhase.done => 'Up to date · sent ${status.pushed}, '
+                  'received ${status.pulled}${status.queued == 0 ? '' : ', '
+                      'downloading ${status.queued}'}',
               SyncPhase.failed => 'Last sync failed',
             },
             style: Theme.of(context).textTheme.bodySmall,

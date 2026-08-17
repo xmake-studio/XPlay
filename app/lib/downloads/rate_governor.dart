@@ -216,12 +216,22 @@ class RateGovernor {
   /// old response of doubling the spacing was exactly wrong: the queue crawled
   /// for the rest of the night over something a fresh id fixes in 300 ms, and
   /// every refusal made the next one likelier by keeping the dead id in use.
+  ///
+  /// `network.timeout` has been taken off for the same kind of reason, and it
+  /// did more damage than the entry above. A transfer that stalls is almost
+  /// never a statement about how often we ask: SoundCloud serves a track as
+  /// forty small segment requests, several tracks run at once, and a CDN that
+  /// drops one connection under that load produces a timeout that has nothing
+  /// to do with pace. Counting each one as pressure doubled the spacing every
+  /// time, so a run of stalls walked SoundCloud to the 45-second ceiling — and
+  /// [DownloadManager] then persisted that number, so every later launch began
+  /// by waiting three quarters of a minute before each request, holding a
+  /// download slot open throughout. The queue was crawling because it had
+  /// mistaken a dropped connection for a rebuke. Real rate limiting arrives as
+  /// a [RateLimitFailure] and still counts.
   static bool isPressure(XPlayFailure failure) =>
       failure is RateLimitFailure ||
-      const {
-        'source.extractor_broken',
-        'network.timeout',
-      }.contains(failure.code);
+      failure.code == 'source.extractor_broken';
 
   /// A duration within ±[_jitter] of [base], never negative.
   Duration _jittered(Duration base) {
@@ -258,12 +268,26 @@ class RateGovernor {
           entry.key: entry.value.inMilliseconds,
       };
 
+  /// The longest spacing worth carrying over from a previous session.
+  ///
+  /// A spacing near the ceiling is not a rate anybody measured — it is what
+  /// the ladder produces after a run of refusals, and until [isPressure] was
+  /// corrected a run of dropped connections produced exactly that. Restoring
+  /// it made a single bad evening permanent: every later launch started by
+  /// spacing that provider's requests three quarters of a minute apart.
+  ///
+  /// Within a session the ladder may still climb to [_maxSpacing] — a provider
+  /// that is genuinely refusing right now deserves it. What is not kept is the
+  /// memory of it, so each launch starts from something a working queue could
+  /// have produced and re-learns the rest if it has to.
+  static const Duration _restoreCeiling = Duration(seconds: 5);
+
   void restore(Map<String, Object?> json) {
     for (final entry in json.entries) {
       final millis = (entry.value as num?)?.toInt();
       if (millis == null) continue;
       final spacing = Duration(milliseconds: millis);
-      if (spacing < _minSpacing || spacing > _maxSpacing) continue;
+      if (spacing < _minSpacing || spacing > _restoreCeiling) continue;
       _spacing[entry.key] = spacing;
     }
   }

@@ -966,7 +966,7 @@ class ImportService {
   /// For the picker the download queue falls back to when it cannot choose by
   /// itself. Unfiltered on purpose: the whole reason it is being shown is that
   /// the automatic rules said no to everything.
-  Future<List<RankedCandidate>> findSourcesFor(
+  Future<SourceSearchResults> findSourcesFor(
     Track track, {
     int limit = 20,
   }) =>

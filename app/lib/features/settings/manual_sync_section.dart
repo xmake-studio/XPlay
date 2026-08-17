@@ -102,7 +102,8 @@ class _ManualSyncSectionState extends ConsumerState<ManualSyncSection> {
           'server is.\n\nNothing is replaced: songs and playlists you have '
           'here stay, songs the archive adds are added, and where both sides '
           'changed the same song the newer change wins. Audio files are not '
-          'in the archive — anything new arrives ready to download.',
+          'in the archive — anything that arrives without one here starts '
+          'downloading by itself.',
         ),
         actions: [
           TextButton(
@@ -155,7 +156,7 @@ class _ManualSyncSectionState extends ConsumerState<ManualSyncSection> {
           const SizedBox(height: XSpace.xs),
           Text(
             'Audio files stay where they are; a track that arrives without one '
-            'can be downloaded here as usual.',
+            'is queued for download as soon as it lands.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const SizedBox(height: XSpace.md),
@@ -210,6 +211,14 @@ class _ReportDialog extends StatelessWidget {
             _Line('Tracks updated', report.tracksUpdated),
             _Line('Playlists added', report.playlistsAdded),
             _Line('Playlists updated', report.playlistsUpdated),
+          ],
+          if (report.tracksQueued > 0) ...[
+            const SizedBox(height: XSpace.sm),
+            Text(
+              '${report.tracksQueued} of them had no audio here and are '
+              'downloading now.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           ],
           if (report.tracksRecognised > 0) ...[
             const SizedBox(height: XSpace.sm),

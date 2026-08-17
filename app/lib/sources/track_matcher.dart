@@ -179,10 +179,22 @@ class TrackMatcher {
   /// ones scored far below the threshold, and leaves the choosing to the user.
   /// Every source is asked whether or not it is resting: a person waiting on
   /// an answer is not the traffic a cooldown exists to hold back.
-  Future<List<RankedCandidate>> rank(Track track, {int limit = 20}) async {
+  Future<SourceSearchResults> rank(Track track, {int limit = 20}) async {
     final seen = <SourceRef>{};
     final ranked = <RankedCandidate>[];
     final approximate = track.source?.needsMatching ?? false;
+
+    // Sources that refused a query, by key so one source that refuses three of
+    // them is named once.
+    //
+    // A source that fails the *first* query fails the most specific one — the
+    // artist's own name — and the queries after it are deliberately looser. So
+    // the list quietly became "everything the fallback search found", with the
+    // upload the user was looking for missing and nothing on screen admitting
+    // it. Refusals are common enough here to be expected: a cold visitor id
+    // gets about one search into the session before YouTube asks it to prove
+    // it is not a bot.
+    final refused = <String, String>{};
 
     // Every query, always. The early exit in [findAudioFor] is there to stop
     // paying for searches that cannot change its mind; here a later query
@@ -193,6 +205,11 @@ class TrackMatcher {
       ]);
 
       for (final answer in answers) {
+        if (answer.failure != null) {
+          refused[answer.source.key] = answer.source.displayName;
+          continue;
+        }
+
         for (final candidate in answer.results) {
           if (!seen.add(candidate.ref)) continue;
           ranked.add(
@@ -236,7 +253,15 @@ class TrackMatcher {
       // not about whether it is the recording that was asked for.
       return (b.candidate.viewCount ?? 0).compareTo(a.candidate.viewCount ?? 0);
     });
-    return ranked.take(limit).toList();
+
+    return SourceSearchResults(
+      candidates: ranked.take(limit).toList(),
+      // One refused query is enough to name the source. Not because the list
+      // is empty — it usually is not — but because the queries are not
+      // interchangeable: the one most likely to fail is the first, and the
+      // first is the only one that carries the artist's name.
+      incompleteSources: refused.values.toList(),
+    );
   }
 
   /// Seconds between a candidate's length and the one we are looking for, or
@@ -560,6 +585,26 @@ class TrackMatcher {
     final hits = wantedWords.where(candidateWords.contains).length;
     return hits / wantedWords.length;
   }
+}
+
+/// Everything the sources offered, and which of them could not be asked.
+///
+/// The second half is not a detail: a candidate list is only as trustworthy as
+/// the searches behind it, and a list drawn from one of two sources looks
+/// exactly like a list drawn from both.
+class SourceSearchResults {
+  const SourceSearchResults({
+    required this.candidates,
+    this.incompleteSources = const [],
+  });
+
+  static const SourceSearchResults none = SourceSearchResults(candidates: []);
+
+  final List<RankedCandidate> candidates;
+
+  /// Display names of sources that refused at least one of the searches, so
+  /// the caller can say the list may be missing what they would have offered.
+  final List<String> incompleteSources;
 }
 
 /// One search result, with what the matcher made of it.

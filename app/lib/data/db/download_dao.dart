@@ -4,6 +4,9 @@ import 'package:xplay_core/xplay_core.dart';
 import '../../domain/download_job.dart';
 import 'app_database.dart';
 
+/// A queued row together with the provider its audio will come from.
+typedef PendingDownload = ({DownloadJob job, String? provider});
+
 /// Persistence for the download queue.
 class DownloadDao {
   DownloadDao(this._db);
@@ -177,18 +180,60 @@ class DownloadDao {
       ];
 
   /// The next jobs the runner should start, highest priority first.
-  List<DownloadJob> nextPending(int count) => [
+  ///
+  /// Each row carries the provider its track will be fetched from, because the
+  /// runner decides how many slots one provider may hold and cannot afford a
+  /// separate lookup per candidate. Null for a track that has been deleted
+  /// underneath the queue, which the runner drops when it starts it.
+  ///
+  /// [skipProviders] leaves out the providers that are already at their limit.
+  /// Filtering afterwards would not do: a queue can hold five hundred
+  /// SoundCloud rows ahead of the first YouTube one, and a runner that reads
+  /// the head of the queue and discards it never reaches the work it is free to
+  /// start. This is the difference between the two sources downloading side by
+  /// side and one of them starving behind the other.
+  List<PendingDownload> nextPending(
+    int count, {
+    Set<String> skipProviders = const {},
+  }) {
+    final skip = skipProviders.toList(growable: false);
+    final placeholders = List.filled(skip.length, '?').join(',');
+    final rows = _raw.select(
+      '''
+      SELECT d.*, t.source_provider AS provider
+      FROM downloads d
+      LEFT JOIN tracks t ON t.id = d.track_id
+      WHERE d.state = 'queued'
+      ${skip.isEmpty ? '' : '''
+        AND (t.source_provider IS NULL
+             OR t.source_provider NOT IN ($placeholders))'''}
+      ORDER BY d.priority DESC, d.created_at
+      LIMIT ?
+      ''',
+      [...skip, count],
+    );
+    return [
+      for (final row in rows)
+        (job: _fromRow(row), provider: row.stringOrNull('provider')),
+    ];
+  }
+
+  /// Which providers have queued work waiting right now.
+  ///
+  /// What tells the runner whether holding a slot back for somebody else costs
+  /// anything: with only one provider in the queue there is nobody to hold it
+  /// for, and the reservation would be a slot spent on nothing.
+  Set<String> pendingProviders() => {
         for (final row in _raw.select(
           '''
-          SELECT * FROM downloads
-          WHERE state = 'queued'
-          ORDER BY priority DESC, created_at
-          LIMIT ?
+          SELECT DISTINCT t.source_provider AS provider
+          FROM downloads d
+          JOIN tracks t ON t.id = d.track_id
+          WHERE d.state = 'queued' AND t.source_provider IS NOT NULL
           ''',
-          [count],
         ))
-          _fromRow(row),
-      ];
+          row.string('provider'),
+      };
 
   /// Puts every job in one of [from] back in the queue, in one statement.
   ///

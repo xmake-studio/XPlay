@@ -304,6 +304,14 @@ class _JobRow extends ConsumerWidget {
     final track = ref.watch(libraryProvider).track(job.trackId);
     final failure = job.failure;
 
+    // Tracks cut out of one long video all point at the same recording, so one
+    // of them fetches it and the rest attach to the file it produced. Without
+    // a word about it the queue reads as broken: the first row shows a
+    // two-hour video's worth of bytes against a four-minute song, the other
+    // nineteen sit there apparently doing nothing, and then all nineteen jump
+    // to done at once. Every part of that is correct and none of it is legible.
+    final isShared = track?.source?.isClip ?? false;
+
     return Padding(
       padding: const EdgeInsets.symmetric(
         horizontal: XSpace.lg,
@@ -358,8 +366,20 @@ class _JobRow extends ConsumerWidget {
             Text(
               job.bytesTotal > 0
                   ? '${Fmt.bytes(job.bytesDone)} of ${Fmt.bytes(job.bytesTotal)}'
+                      '${isShared ? ' — the whole video, shared by every '
+                          'track split out of it' : ''}'
                   : 'Starting',
               style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ] else if (isShared && job.state == DownloadState.queued) ...[
+            const SizedBox(height: 3),
+            Text(
+              'Waiting for the video it was split from — it is downloaded '
+              'once, then every track on it is ready together.',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: context.colors.textTertiary),
             ),
           ],
           if (failure != null) ...[

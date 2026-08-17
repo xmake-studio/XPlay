@@ -758,7 +758,7 @@ Tracklist:
         ),
       ];
 
-      final found = await env.imports.findSourcesFor(track);
+      final found = (await env.imports.findSourcesFor(track)).candidates;
 
       expect(found.length, 2, reason: 'the weak one is offered too');
       expect(found.first.candidate.ref.id, 'strong');
@@ -776,7 +776,7 @@ Tracklist:
       final track = env.addTrack(title: 'Song', artist: 'Artist');
       env.audio.searchResults = [video(id: 'v1', title: 'Song')];
 
-      expect((await env.imports.findSourcesFor(track)).length, 1);
+      expect((await env.imports.findSourcesFor(track)).candidates.length, 1);
     });
 
     test('the track nothing could be matched to still gets a list', () async {
@@ -801,13 +801,41 @@ Tracklist:
         () => env.imports.findSourcesFor(track),
         returnsNormally,
       );
-      final found = await env.imports.findSourcesFor(track);
+      final found = (await env.imports.findSourcesFor(track)).candidates;
       expect(found.single.candidate.ref.id, 'ost');
       expect(
         found.single.isConfident,
         isFalse,
         reason: 'nothing vouches for the artist, so it is shown unstarred',
       );
+    });
+
+    test('a source that refused a query is named, not quietly dropped',
+        () async {
+      // The real case: the first query is the specific one — the artist's own
+      // name — and it is the one a cold session gets refused. The later,
+      // looser queries answer fine, so the list fills with near misses and the
+      // upload that was actually being looked for is simply not in it.
+      final env = await newTestEnv();
+      final track = env.addTrack(title: 'Autumn Feels', artist: 'Frothurn');
+      env.audio.searchFailureQueue.add(
+        const RateLimitFailure(service: 'YouTube'),
+      );
+      env.audio.searchResults = [video(id: 'loose', title: 'Autumn Feels')];
+
+      final found = await env.imports.findSourcesFor(track);
+
+      expect(found.candidates, isNotEmpty, reason: 'later queries answered');
+      expect(found.incompleteSources, [env.sources.audio.displayName]);
+    });
+
+    test('a search nothing refused reports no gaps', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(title: 'Song', artist: 'Artist');
+      env.audio.searchResults = [video(id: 'v1', title: 'Song')];
+
+      expect((await env.imports.findSourcesFor(track)).incompleteSources,
+          isEmpty);
     });
   });
 }

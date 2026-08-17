@@ -69,41 +69,47 @@ class AppServices {
     required ImportService imports,
     required SyncService sync,
     MediaControlsBinder? mediaControls,
-  }) =>
-      AppServices._(
-        database: database,
+  }) {
+    // The same wiring `boot` does, because a screen test that imports an
+    // archive is testing exactly the path this callback completes.
+    final archive = LibraryArchive(
+      database: database,
+      // Built here rather than taken as arguments: the DAOs hold no state of
+      // their own, so a fresh pair reads and writes exactly the rows the rest
+      // of the test is looking at.
+      tracks: TrackDao(database),
+      playlists: PlaylistDao(database),
+      settings: settings,
+    )..onTracksArrived = downloadManager.queueMissing;
+    sync.onTracksArrived = downloadManager.queueMissing;
+
+    return AppServices._(
+      database: database,
+      storage: storage,
+      settings: settings,
+      library: library,
+      engine: engine,
+      player: player,
+      downloads: downloads,
+      mediaControls: mediaControls ??
+          MediaControlsBinder(
+            player: player,
+            library: library,
+            controls: const NoopMediaControls(),
+          ),
+      sources: sources,
+      downloadManager: downloadManager,
+      imports: imports,
+      sync: sync,
+      archive: archive,
+      relocator: LibraryRelocator(
         storage: storage,
         settings: settings,
-        library: library,
-        engine: engine,
         player: player,
-        downloads: downloads,
-        mediaControls: mediaControls ??
-            MediaControlsBinder(
-              player: player,
-              library: library,
-              controls: const NoopMediaControls(),
-            ),
-        sources: sources,
-        downloadManager: downloadManager,
-        imports: imports,
-        sync: sync,
-        // Built from the database rather than taken as an argument: the DAOs
-        // hold no state of their own, so a fresh pair reads and writes exactly
-        // the rows the rest of the test is looking at.
-        archive: LibraryArchive(
-          database: database,
-          tracks: TrackDao(database),
-          playlists: PlaylistDao(database),
-          settings: settings,
-        ),
-        relocator: LibraryRelocator(
-          storage: storage,
-          settings: settings,
-          player: player,
-          downloads: downloadManager,
-        ),
-      );
+        downloads: downloadManager,
+      ),
+    );
+  }
 
   final AppDatabase database;
   final MediaStore storage;
@@ -230,6 +236,13 @@ class AppServices {
       settings: settings,
     );
 
+    // Neither a pull nor an archive carries audio, so both hand the queue the
+    // songs they brought in. Without this the whole point of syncing a second
+    // device was undone by hand: the library filled up with rows that had no
+    // file and nothing was going to fetch one.
+    sync.onTracksArrived = downloadManager.queueMissing;
+    archive.onTracksArrived = downloadManager.queueMissing;
+
     // Startup housekeeping. None of it is allowed to prevent the app opening,
     // so failures are logged and swallowed.
     try {
@@ -242,6 +255,23 @@ class AppServices {
       // After tidy, so a row purged a moment ago has already given up its
       // file, and before the queue starts, so nothing is mid-write.
       await library.sweepOrphanedAudio();
+
+      // Everything in the library that has no audio and no queue row of its
+      // own gets one. Rows arrive silent by every route that is not a download
+      // — an archive merge, a sync pull, an import whose queue was cleared —
+      // and until now the only thing that ever noticed was the user. One real
+      // library shows what that came to: an archive merge brought in 1240
+      // tracks, queued none of them, and seventy-six were still sitting there
+      // unplayable several sessions later, with nothing in the queue to say so.
+      //
+      // [DownloadManager.queueMissing] is the careful half of this: a track
+      // that already has a row — failed, cancelled, anything — is left exactly
+      // as it is, so this can run on every launch without ever overruling a
+      // decision the user made or retrying a track no source has.
+      final missing = downloadManager.queueMissing(library.idsMissingAudio());
+      if (missing > 0) {
+        log.info(_tag, 'queued $missing track(s) with no audio yet');
+      }
 
       // Start the queue. Recovering the rows only put them back in a state the
       // runner is *allowed* to pick up — nothing asked it to, and the runner

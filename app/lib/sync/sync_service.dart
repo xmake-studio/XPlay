@@ -20,6 +20,7 @@ class SyncStatus {
     this.phase = SyncPhase.idle,
     this.pushed = 0,
     this.pulled = 0,
+    this.queued = 0,
     this.lastSyncedAt,
     this.failure,
   });
@@ -27,6 +28,10 @@ class SyncStatus {
   final SyncPhase phase;
   final int pushed;
   final int pulled;
+
+  /// Downloads the pull started, for songs that arrived without their audio.
+  final int queued;
+
   final DateTime? lastSyncedAt;
   final XPlayFailure? failure;
 
@@ -59,6 +64,19 @@ class SyncService extends ChangeNotifier {
   final PlaylistDao _playlists;
   final SettingsController _settings;
   final http.Client _client;
+
+  /// Told which tracks a pull brought in, so their audio can be fetched.
+  ///
+  /// A pull carries metadata only — that is what lets a library larger than the
+  /// server's disk sync through it — so a song added on another device arrives
+  /// here named and silent. Nothing downloaded it: the queue was only ever fed
+  /// by an import or by the user picking tracks, which meant syncing a phone
+  /// against a desktop produced a library of rows that would not play.
+  ///
+  /// A callback rather than a download queue held here, so this class keeps
+  /// knowing nothing but the protocol. Wired in [AppServices]; answers with how
+  /// many downloads it started.
+  int Function(List<String> trackIds)? onTracksArrived;
 
   static const String _tag = 'sync';
   static const Duration _timeout = Duration(seconds: 30);
@@ -170,6 +188,7 @@ class SyncService extends ChangeNotifier {
 
     var pushedTotal = 0;
     var pulledTotal = 0;
+    var queuedTotal = 0;
 
     try {
       var more = true;
@@ -179,6 +198,7 @@ class SyncService extends ChangeNotifier {
             phase: SyncPhase.pushing,
             pushed: pushedTotal,
             pulled: pulledTotal,
+            queued: queuedTotal,
           ),
         );
 
@@ -203,6 +223,7 @@ class SyncService extends ChangeNotifier {
             phase: SyncPhase.pulling,
             pushed: pushedTotal,
             pulled: pulledTotal,
+            queued: queuedTotal,
           ),
         );
 
@@ -214,9 +235,16 @@ class SyncService extends ChangeNotifier {
         pushedTotal += dirtyTracks.length + dirtyPlaylists.length;
 
         var applied = 0;
+        // Ids of the tracks this page actually changed here, for the download
+        // queue. Only the changed ones: the server echoes back rows this device
+        // pushed itself, and those are already exactly as this device wants
+        // them — including any the user has deliberately not downloaded.
+        final arrived = <String>[];
         _database.transaction(() {
           for (final track in pull.tracks) {
-            if (_tracks.applyRemote(track)) applied++;
+            if (!_tracks.applyRemote(track)) continue;
+            applied++;
+            if (!track.deleted) arrived.add(track.id);
           }
           for (final playlist in pull.playlists) {
             if (_playlists.applyRemote(playlist)) applied++;
@@ -228,6 +256,17 @@ class SyncService extends ChangeNotifier {
         pulledTotal += applied;
 
         _writeCursor(pull.cursor);
+
+        // Per page rather than once at the end, and outside the transaction:
+        // the first page of a first sync is hundreds of songs, and they can be
+        // downloading while the remaining pages are still arriving. Queuing
+        // writes rows and starts the runner, neither of which belongs inside an
+        // open transaction. Which of these are actually missing is the queue's
+        // decision, not this one's.
+        final notify = onTracksArrived;
+        if (notify != null && arrived.isNotEmpty) {
+          queuedTotal += notify(arrived);
+        }
 
         // Keep going while the server is paging, or while this device still
         // has changes the server has not seen.
@@ -241,10 +280,15 @@ class SyncService extends ChangeNotifier {
           phase: SyncPhase.done,
           pushed: pushedTotal,
           pulled: pulledTotal,
+          queued: queuedTotal,
           lastSyncedAt: _lastSyncedAt,
         ),
       );
-      log.info(_tag, 'sync complete: pushed $pushedTotal, pulled $pulledTotal');
+      log.info(
+        _tag,
+        'sync complete: pushed $pushedTotal, pulled $pulledTotal, '
+        'queued $queuedTotal for download',
+      );
     } on XPlayFailure catch (failure) {
       log.failure(_tag, failure);
       _setStatus(
@@ -252,6 +296,7 @@ class SyncService extends ChangeNotifier {
           phase: SyncPhase.failed,
           pushed: pushedTotal,
           pulled: pulledTotal,
+          queued: queuedTotal,
           lastSyncedAt: _lastSyncedAt,
           failure: failure,
         ),

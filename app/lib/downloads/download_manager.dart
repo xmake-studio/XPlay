@@ -149,6 +149,18 @@ class DownloadManager extends ChangeNotifier {
   int get _bulkRunning =>
       _lanes.values.where((lane) => lane == DownloadLane.bulk).length;
 
+  /// Which provider each running job took its slot as.
+  ///
+  /// Read from the queue when the job is started rather than from the track as
+  /// it stands, so that a job which re-matches to another source halfway
+  /// through keeps the slot it was given. Slots are about who is being asked
+  /// for how much at once; re-shuffling them mid-transfer would let a provider
+  /// quietly exceed its share.
+  final Map<String, String> _jobProviders = {};
+
+  int _runningFor(String provider) =>
+      _jobProviders.values.where((key) => key == provider).length;
+
   bool _pumping = false;
   bool _paused = false;
 
@@ -271,6 +283,57 @@ class DownloadManager extends ChangeNotifier {
     log.info(_tag, 'queued ${fresh.length} track(s)');
     notifyListeners();
     unawaited(pump());
+  }
+
+  /// Queues whichever of [trackIds] has no audio on this device yet.
+  ///
+  /// What "the library just gained songs whose files it does not have" turns
+  /// into. An archive import and a sync pull both carry metadata only — by
+  /// design, since audio is large and re-fetchable — so every row they bring in
+  /// arrives named but silent, and until this existed the thing that started
+  /// those downloads was the user, selecting them by hand. An import that ends
+  /// with a library full of unplayable rows is not an import anybody wanted.
+  ///
+  /// Unlike [enqueueAll] this leaves a track that already has a queue row
+  /// alone, whatever state that row is in — failed and cancelled included. A
+  /// sync runs again whenever the user syncs, and a row it touched again is a
+  /// row this would see again: re-queuing a download the user cancelled would
+  /// overrule them, and re-queuing one that failed because no source has the
+  /// song would retry it forever. Both already have their own buttons.
+  ///
+  /// Tracks with no source, or whose source is a file on the *other* device,
+  /// are skipped. There is nowhere to fetch those from, so a job for one can
+  /// only fail — see [_execute], which refuses them.
+  ///
+  /// Returns how many were queued.
+  int queueMissing(Iterable<String> trackIds, {AudioQuality? quality}) {
+    final wanted = <Track>[];
+
+    // Chunked because both lookups bind one SQL variable per id, and an
+    // archive written by a large library arrives with thousands of them.
+    for (final chunk in _chunked(trackIds.toSet())) {
+      final queued = _dao.byTracks(chunk);
+      for (final track in _library.tracksByIds(chunk)) {
+        if (track.deleted || track.isDownloaded) continue;
+        if (queued.containsKey(track.id)) continue;
+        final source = track.source;
+        if (source == null || source.isLocal) continue;
+        wanted.add(track);
+      }
+    }
+
+    if (wanted.isEmpty) return 0;
+    enqueueAll(wanted, quality: quality);
+    return wanted.length;
+  }
+
+  /// Splits [values] into batches SQLite will accept as bound parameters.
+  static List<List<String>> _chunked(Iterable<String> values, [int size = 400]) {
+    final all = values.toList(growable: false);
+    return [
+      for (var start = 0; start < all.length; start += size)
+        all.sublist(start, (start + size).clamp(0, all.length)),
+    ];
   }
 
   /// Undoes the matcher's choice of recording for [track].
@@ -620,6 +683,33 @@ class DownloadManager extends ChangeNotifier {
 
   int get _concurrencyLimit => _settings.value.maxConcurrentDownloads;
 
+  /// How many of the slots a single provider may hold.
+  ///
+  /// One is kept back for somebody else whenever somebody else has work. The
+  /// queue used to be provider-blind, and on a real run that meant this: a
+  /// stretch of SoundCloud-matched tracks took all three slots, each one sat
+  /// out four fifteen-second segment timeouts, and for sixteen minutes not a
+  /// single YouTube track — every one of which would have downloaded in
+  /// seconds — was started at all. A provider having a bad afternoon should
+  /// cost its own tracks, not the whole queue.
+  ///
+  /// [pending] is which providers have work waiting. With only one of them
+  /// there is nobody to hold a slot for, so the reservation is dropped rather
+  /// than leaving a slot idle in front of a queue that could use it.
+  ///
+  /// Measured against the bulk lane's share rather than the whole pool, since
+  /// that is the pool these jobs are actually drawn from. It matters at the
+  /// small end, which is where most people are: with three slots and pacing on
+  /// the bulk lane has two, and a cap counted off three would have let one
+  /// provider hold both of them — the starvation this is here to end, arrived
+  /// at by arithmetic.
+  int _providerLimit(Set<String> pending) {
+    final limit = _bulkConcurrencyLimit;
+    if (limit <= 1) return limit;
+    final distinct = {...pending, ..._jobProviders.values};
+    return distinct.length <= 1 ? limit : limit - 1;
+  }
+
   /// How many slots the bulk lane may occupy.
   ///
   /// One is held back whenever there is more than one, so a track the user
@@ -777,32 +867,36 @@ class DownloadManager extends ChangeNotifier {
         // for hundreds of rows on every pump.
         _pruneDeferrals();
 
-        // Ask for extra rows: the ones at the front may be waiting out a retry
-        // backoff, and skipping those must not hide the ones behind them.
-        final next = [
-          for (final job in _dao.nextPending(free + _deferred.length))
-            if (!_isDeferred(job)) job,
-        ].take(free).toList();
-        if (next.isEmpty) break;
+        // How many transfers one provider may have running at once.
+        final pendingProviders = _dao.pendingProviders();
+        final perProvider = _providerLimit(pendingProviders);
 
-        var started = 0;
-        for (final job in next) {
-          final lane = DownloadLane.forPriority(job.priority);
-          // The held-back slot. A bulk transfer now runs at something like
-          // playback speed, so it occupies its slot for a minute rather than
-          // for a second, and without this a track the user clicked mid-import
-          // would queue behind all of them.
-          if (lane == DownloadLane.bulk &&
-              _bulkRunning >= _bulkConcurrencyLimit) {
-            continue;
+        // The head of the queue, in the order the user's priorities put it.
+        var started = _startEach(_readPending(free), perProvider);
+
+        // Nothing at the head could start, and there are still slots. That is
+        // usually the provider cap doing its job — a run of five hundred
+        // SoundCloud rows in front of the first YouTube one — so the read is
+        // repeated without the providers that are full. Deliberately a second
+        // read rather than a filter on the first: what has to be reached is the
+        // work *behind* the part of the queue that cannot start, and a filter
+        // only ever thins out what was already read.
+        //
+        // It is also deliberately second, not first. Priority order is what
+        // starts a track the user just clicked ahead of an import, and skipping
+        // that track's provider on the way in would be exactly the wrong answer
+        // to somebody waiting on it.
+        if (started < free) {
+          final saturated = {
+            for (final provider in pendingProviders)
+              if (_runningFor(provider) >= perProvider) provider,
+          };
+          if (saturated.isNotEmpty) {
+            started += _startEach(
+              _readPending(free - started, saturated: saturated),
+              perProvider,
+            );
           }
-
-          // Mark it taken before awaiting, so the next loop iteration does not
-          // pick up the same job.
-          _lanes[job.id] = lane;
-          _dao.update(job.copyWith(state: DownloadState.resolving));
-          unawaited(_run(job));
-          started++;
         }
 
         // Nothing startable: the free slots are all reserved for a lane that
@@ -815,6 +909,63 @@ class DownloadManager extends ChangeNotifier {
     } finally {
       _pumping = false;
     }
+  }
+
+  /// Up to [want] startable rows, skipping the ones waiting out a deferral.
+  ///
+  /// Asks for extra: the rows at the front may be sitting out a retry backoff,
+  /// and skipping those must not hide the ones behind them.
+  List<PendingDownload> _readPending(
+    int want, {
+    Set<String> saturated = const {},
+  }) {
+    if (want <= 0) return const [];
+    return [
+      for (final pending in _dao.nextPending(
+        want + _deferred.length,
+        skipProviders: saturated,
+      ))
+        if (!_isDeferred(pending.job)) pending,
+    ].take(want).toList();
+  }
+
+  /// Starts whichever of [pending] there is room for. Returns how many.
+  int _startEach(List<PendingDownload> pending, int perProvider) {
+    var started = 0;
+    for (final entry in pending) {
+      final job = entry.job;
+      final lane = DownloadLane.forPriority(job.priority);
+
+      // The held-back slot. A bulk transfer now runs at something like
+      // playback speed, so it occupies its slot for a minute rather than for a
+      // second, and without this a track the user clicked mid-import would
+      // queue behind all of them.
+      if (lane == DownloadLane.bulk && _bulkRunning >= _bulkConcurrencyLimit) {
+        continue;
+      }
+
+      // The provider cap binds the bulk lane only. Somebody is watching an
+      // interactive job, and making them wait because an import happens to be
+      // busy with the same source is the cost this whole arrangement exists to
+      // avoid. Re-checked per job rather than taken from the read: two rows for
+      // one provider in the same batch would otherwise both pass a test only
+      // one of them can.
+      final provider = entry.provider;
+      if (lane == DownloadLane.bulk &&
+          provider != null &&
+          _runningFor(provider) >= perProvider) {
+        continue;
+      }
+
+      // Marked taken before anything is awaited, so the next pass does not pick
+      // up the same job.
+      _lanes[job.id] = lane;
+      if (provider != null) _jobProviders[job.id] = provider;
+      _dao.update(job.copyWith(state: DownloadState.resolving));
+      unawaited(_run(job));
+      started++;
+    }
+    return started;
   }
 
   Future<void> _run(DownloadJob job) async {
@@ -839,6 +990,7 @@ class DownloadManager extends ChangeNotifier {
       _running.remove(job.id);
       _progress.remove(job.id);
       _jobSourceKeys.remove(job.id);
+      _jobProviders.remove(job.id);
       _lanes.remove(job.id);
       notifyListeners();
       // Keep the queue moving.
@@ -1404,6 +1556,24 @@ class DownloadManager extends ChangeNotifier {
         }
       }
 
+      // Last resort: the cover of the playlist this track belongs to.
+      //
+      // Deliberately last, and only when everything specific has been tried.
+      // A track cut out of a compilation is not on any release, so no
+      // catalogue has a picture of it and it carries no thumbnail of its own —
+      // that is precisely the case where the video's thumbnail is not a
+      // substitute for the real cover but *is* the cover, and every one of
+      // those tracks was showing a grey placeholder note instead. Anything the
+      // track can find for itself still wins, so a song that does have a
+      // release is unaffected by this.
+      if (current.artworkPath == null) {
+        final path = await _savePlaylistArtwork(current);
+        if (path != null) {
+          current = current.copyWith(artworkPath: path);
+          changed = true;
+        }
+      }
+
       if (changed) _saveEnrichment(current);
     }
 
@@ -1623,6 +1793,39 @@ class DownloadManager extends ChangeNotifier {
       if (path != null) return path;
     }
     return null;
+  }
+
+  /// Gives [track] the cover of a playlist it is in, when it has none of its
+  /// own. See [LibraryRepository.artworkPlaylistFor] for which playlist.
+  ///
+  /// The playlist's cached file is preferred over its URL: that image was
+  /// fetched once at import and is sitting on this disk, and going back to the
+  /// network for it is a request spent to be handed the same bytes — a hundred
+  /// times over for a hundred-chapter mix.
+  Future<String?> _savePlaylistArtwork(Track track) async {
+    final playlist = _library.artworkPlaylistFor(track.id);
+    if (playlist == null) return null;
+
+    final cached = playlist.artworkPath;
+    if (cached != null) {
+      final bytes = await _library.storage.readBytes(cached);
+      if (bytes != null) {
+        try {
+          final relativePath = _library.storage.artworkPathFor(track);
+          await _library.storage.writeBytes(relativePath, bytes);
+          log.debug(
+            _tag,
+            '${track.title}: took its cover from "${playlist.name}"',
+          );
+          return relativePath;
+        } on Object catch (error) {
+          log.debug(_tag, 'playlist cover not copied: $error');
+        }
+      }
+    }
+
+    final url = playlist.artworkUrl;
+    return url == null ? null : _saveArtwork(track, url);
   }
 
   Future<String?> _saveArtwork(Track track, String url) async {

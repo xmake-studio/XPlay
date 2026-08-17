@@ -222,6 +222,31 @@ class LibraryRepository {
   /// Every ref [trackId] has ever been known by.
   List<SourceRef> sourcesFor(String trackId) => _tracks.sourcesFor(trackId);
 
+  /// A playlist [trackId] is in whose own cover could stand in for the track's.
+  ///
+  /// For songs the catalogues have never heard of, which is most of what comes
+  /// out of splitting a two-hour mix into its chapters. Those have no release
+  /// to look a cover up from, and the picture on the compilation they were cut
+  /// out of is a real one — it is the image under which they were published.
+  ///
+  /// A chapter playlist wins over any other, because there the connection is
+  /// exact rather than incidental: every track in it came off that one video.
+  /// Playlists with no cover of their own are skipped, Liked Songs among them.
+  Playlist? artworkPlaylistFor(String trackId) {
+    Playlist? fallback;
+    for (final id in _playlists.playlistIdsContaining(trackId)) {
+      final playlist = _playlists.byId(id);
+      if (playlist == null) continue;
+      if (playlist.artworkPath == null && playlist.artworkUrl == null) continue;
+      if (playlist.origin == PlaylistOrigin.chapters) return playlist;
+      fallback ??= playlist;
+    }
+    return fallback;
+  }
+
+  /// Ids of tracks that are in the library but have no audio on this device.
+  List<String> idsMissingAudio() => _tracks.idsMissingAudio();
+
   /// A downloaded track sharing [source]'s underlying recording, if any.
   Track? downloadedSharingSource(SourceRef source) =>
       _tracks.downloadedSharingSource(source);

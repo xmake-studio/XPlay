@@ -20,6 +20,7 @@ class ArchiveMergeReport {
     this.tracksSkipped = 0,
     this.playlistsAdded = 0,
     this.playlistsUpdated = 0,
+    this.tracksQueued = 0,
     this.exportedAt,
     this.deviceName,
   });
@@ -41,6 +42,10 @@ class ArchiveMergeReport {
   final int playlistsAdded;
   final int playlistsUpdated;
 
+  /// Songs the import sent to the download queue, because they arrived without
+  /// audio and nothing was already fetching them.
+  final int tracksQueued;
+
   /// When the archive was written, and by which device.
   final DateTime? exportedAt;
   final String? deviceName;
@@ -49,7 +54,10 @@ class ArchiveMergeReport {
       tracksAdded == 0 &&
       tracksUpdated == 0 &&
       playlistsAdded == 0 &&
-      playlistsUpdated == 0;
+      playlistsUpdated == 0 &&
+      // A re-import of an archive nothing here has changed since still counts
+      // as having done something if it got the missing audio moving.
+      tracksQueued == 0;
 }
 
 /// The library as a zip the user carries themselves.
@@ -87,6 +95,21 @@ class LibraryArchive {
   final TrackDao _tracks;
   final PlaylistDao _playlists;
   final SettingsController _settings;
+
+  /// Told which tracks the import brought in, so their audio can be fetched.
+  ///
+  /// A callback rather than a [DownloadManager] held here, for the reason the
+  /// player's is one: this class is the file half of sync and has no business
+  /// knowing what a download queue is, and it stays constructible in a test
+  /// that only cares about the merge. Wired in [AppServices].
+  ///
+  /// It is given every track the archive named, not only the new ones — an
+  /// archive re-imported after a failed first attempt should still start the
+  /// downloads. Deciding what is actually missing belongs to the queue, which
+  /// is the only thing that knows what it is already fetching; see
+  /// [DownloadManager.queueMissing]. It answers with how many it took on, which
+  /// is what the report tells the user.
+  int Function(List<String> trackIds)? onTracksArrived;
 
   static const String _tag = 'archive';
 
@@ -226,6 +249,10 @@ class LibraryArchive {
     // separately, and then the playlists have to be translated through it.
     final idMap = <String, String>{};
 
+    // Local ids of every song the archive named, tombstones aside: what the
+    // download queue is handed once the transaction has committed.
+    final arrived = <String>[];
+
     _database.transaction(() {
       // A local row may only be claimed by one archive row. Two songs in the
       // archive that resolve to the same track here — a duplicated import on
@@ -239,6 +266,8 @@ class LibraryArchive {
         final incoming = target.id == remote.id
             ? remote
             : Track.fromSyncJson({...remote.toSyncJson(), 'id': target.id});
+
+        if (!remote.deleted) arrived.add(target.id);
 
         // `pushBack`: unlike a pull, nothing on the server knows about this
         // change, so the merged row stays dirty and the next sync offers it.
@@ -293,6 +322,13 @@ class LibraryArchive {
       if (remoteTracks.isNotEmpty) _playlists.reconcileLiked();
     });
 
+    // After the transaction, not inside it: queuing writes rows of its own and
+    // starts the runner, and a transaction is no place to do either — a
+    // download that completed while this one was still open would be waiting
+    // on it. By here the rows the queue is about to read are committed.
+    final notify = onTracksArrived;
+    final queued = arrived.isEmpty || notify == null ? 0 : notify(arrived);
+
     final report = ArchiveMergeReport(
       tracksAdded: tracksAdded,
       tracksUpdated: tracksUpdated,
@@ -300,6 +336,7 @@ class LibraryArchive {
       tracksSkipped: skipped,
       playlistsAdded: playlistsAdded,
       playlistsUpdated: playlistsUpdated,
+      tracksQueued: queued,
       exportedAt: DateTime.tryParse(manifest['exportedAt'] as String? ?? ''),
       deviceName: manifest['deviceName'] as String?,
     );
@@ -308,7 +345,8 @@ class LibraryArchive {
       _tag,
       'merged $what: $tracksAdded new, $tracksUpdated updated, '
       '$recognised recognised, $skipped unreadable; '
-      'playlists $playlistsAdded new, $playlistsUpdated updated',
+      'playlists $playlistsAdded new, $playlistsUpdated updated; '
+      '$queued queued for download',
     );
     return report;
   }

@@ -51,6 +51,13 @@ class FakeAudioSource implements AudioSource {
   /// refusing to talk to us.
   XPlayFailure? searchFailure;
 
+  /// Failures thrown from [search] once each, in order, then no more.
+  ///
+  /// A search is asked several queries in a row, and a source refusing only
+  /// the first of them — the specific one, carrying the artist's name — is the
+  /// ordinary shape of a YouTube refusal rather than an exotic one.
+  final List<XPlayFailure> searchFailureQueue = [];
+
   /// Details returned by [details], keyed by base id.
   final Map<String, SourceTrack> detailsById = {};
 
@@ -80,6 +87,7 @@ class FakeAudioSource implements AudioSource {
   @override
   Future<List<SourceTrack>> search(String query, {int limit = 20}) async {
     searchCalls.add(query);
+    if (searchFailureQueue.isNotEmpty) throw searchFailureQueue.removeAt(0);
     final failure = searchFailure;
     if (failure != null) throw failure;
     return searchResults.take(limit).toList();

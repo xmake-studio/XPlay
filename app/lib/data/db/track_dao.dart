@@ -580,6 +580,28 @@ class TrackDao {
     return rows.first.integer('n');
   }
 
+  /// Ids of the tracks that have no audio on this device but could have.
+  ///
+  /// Ids rather than rows: this is handed to the download queue, which looks
+  /// the rows up itself in batches, and a library with a thousand silent
+  /// entries has no reason to hydrate a thousand tracks to be told their ids.
+  ///
+  /// Tombstones, local files and entries with no source at all are left out:
+  /// there is nowhere to fetch any of those from, so queuing one can only fail.
+  List<String> idsMissingAudio() => [
+        for (final row in _raw.select(
+          '''
+          SELECT id FROM tracks
+          WHERE deleted = 0
+            AND audio_path IS NULL
+            AND source_provider IS NOT NULL
+            AND source_provider <> 'local'
+          ORDER BY added_at DESC
+          ''',
+        ))
+          row.string('id'),
+      ];
+
   /// A downloaded track that shares [source]'s underlying recording.
   ///
   /// Used when importing chapters: the first chapter downloads the file, and

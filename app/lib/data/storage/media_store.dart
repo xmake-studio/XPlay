@@ -175,6 +175,22 @@ class MediaStore {
     }
   }
 
+  /// Reads a file the library already stores, or null if it is not there.
+  ///
+  /// Null rather than a throw because every caller is copying a picture from
+  /// one place in the library to another, and a cover that has gone missing is
+  /// a reason to fall back, never a reason to fail.
+  Future<List<int>?> readBytes(String relativePath) async {
+    final file = File(absolutePath(relativePath));
+    try {
+      if (!file.existsSync()) return null;
+      return await file.readAsBytes();
+    } on FileSystemException catch (error) {
+      log.warn(_tag, 'could not read $relativePath', error);
+      return null;
+    }
+  }
+
   Future<void> deleteRelative(String? relativePath) async {
     if (relativePath == null) return;
     final file = File(absolutePath(relativePath));

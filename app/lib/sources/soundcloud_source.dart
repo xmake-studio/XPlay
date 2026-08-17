@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -277,6 +278,28 @@ class SoundcloudSource implements TrackSource {
   /// small enough that three concurrent downloads do not look like a scrape.
   static const int _segmentWindow = 6;
 
+  /// How many segment requests this source may have open at once, over every
+  /// download it is serving.
+  ///
+  /// The window above is per track, and nothing used to bound the product. With
+  /// three transfers running that is eighteen simultaneous connections to
+  /// `sndcdn.com`, plus whatever the cover-art fetches were doing to the same
+  /// hosts — and past a point the connections simply stop being established.
+  /// A real overnight run shows what that looks like from inside: segment after
+  /// segment timing out at fifteen seconds, cover fetches failing with the
+  /// Windows semaphore timeout, and finally DNS itself failing for
+  /// `api-v2.soundcloud.com`. Fetched one track at a time, from the same
+  /// machine and the same address, none of it happened at all.
+  ///
+  /// So the window stays — it is what makes one transfer quick — and the total
+  /// is capped here instead. Six connections is what a single track already
+  /// used, and it was never the number that caused trouble.
+  static const int _maxOpenSegments = 6;
+
+  /// Permits for [_maxOpenSegments]. Shared across every download this source
+  /// is serving, which is the whole point of it.
+  final _ConnectionGate _gate = _ConnectionGate(_maxOpenSegments);
+
   /// How many times one segment may be asked for again.
   ///
   /// The number that matters most in this file. The CDN intermittently accepts
@@ -355,12 +378,17 @@ class SoundcloudSource implements TrackSource {
   }
 
   /// One segment, retried through the stalls the CDN hands out.
+  ///
+  /// The permit is taken before the timer starts, deliberately. Timing a
+  /// segment from the moment it was *queued* would count the wait for a
+  /// connection against the fifteen seconds meant for the transfer, and would
+  /// report a perfectly healthy CDN as a stalled one under load.
   Future<List<int>> _segment(Uri url) async {
     XPlayFailure? last;
 
     for (var attempt = 1; attempt <= _segmentAttempts; attempt++) {
       try {
-        return await _bytesOf(url).timeout(_segmentTimeout);
+        return await _gate.run(() => _bytesOf(url).timeout(_segmentTimeout));
       } on TimeoutException {
         last = NetworkFailure.timeout(
           what: 'a SoundCloud segment',
@@ -610,5 +638,35 @@ class SoundcloudSource implements TrackSource {
     _json.close();
     _ownHttp?.close();
     _ownHttp = null;
+  }
+}
+
+/// Lets at most [limit] operations run at once, queueing the rest.
+///
+/// A counting semaphore, and no more than that: waiters are released in the
+/// order they arrived, and a permit is always given back, including when the
+/// operation throws. See [SoundcloudSource._maxOpenSegments] for what it is
+/// bounding and why.
+class _ConnectionGate {
+  _ConnectionGate(this.limit);
+
+  final int limit;
+
+  int _open = 0;
+  final Queue<Completer<void>> _waiting = Queue<Completer<void>>();
+
+  Future<T> run<T>(Future<T> Function() operation) async {
+    if (_open >= limit) {
+      final turn = Completer<void>();
+      _waiting.add(turn);
+      await turn.future;
+    }
+    _open++;
+    try {
+      return await operation();
+    } finally {
+      _open--;
+      if (_waiting.isNotEmpty) _waiting.removeFirst().complete();
+    }
   }
 }

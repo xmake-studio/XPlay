@@ -120,7 +120,7 @@ class YoutubeSource implements AudioSource {
   Future<List<SourceTrack>> search(String query, {int limit = 20}) async {
     if (query.trim().isEmpty) return const [];
     return _guard('search YouTube', () async {
-      final found = await _innerTubeSearch(query, limit);
+      final found = await _searchTwiceIfNeeded(query, limit);
       if (found.isNotEmpty) return found;
 
       log.debug(_tag, 'InnerTube search returned nothing, trying /results');
@@ -131,6 +131,29 @@ class YoutubeSource implements AudioSource {
     });
   }
 
+  /// The search endpoint, and once more with a fresh visitor id if it refuses.
+  ///
+  /// The same medicine [_manifest] takes, for the same illness and on the same
+  /// evidence: a refusal is a fact about the id, not about the query. It
+  /// matters more here than it looks, because a search is not retried anywhere
+  /// above this. One refused search is one query's worth of results silently
+  /// missing from a list that still looks complete — and the query most likely
+  /// to be the one lost is the *first*, which is the only one that carries the
+  /// artist's name. That is how "Frothurn - Autumn Feels" came to be searched
+  /// for and answered with six uploads of a JVKE song: the specific search was
+  /// dropped and the loose fallback was not.
+  Future<List<SourceTrack>> _searchTwiceIfNeeded(String query, int limit) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await _innerTubeSearch(query, limit);
+      } catch (error, stackTrace) {
+        if (attempt >= 1) Error.throwWithStackTrace(error, stackTrace);
+        log.debug(_tag, 'search refused ($error), retrying with a fresh id');
+        await _refreshVisitorData();
+      }
+    }
+  }
+
   static const String _searchEndpoint =
       'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
 
@@ -138,7 +161,10 @@ class YoutubeSource implements AudioSource {
   ///
   /// Without it the reply is padded with channels, playlists and shelves, and
   /// a shelf's contents are the wrong thing to match a song against.
-  static const String _videosOnly = 'EgIQAQ%3D%3D';
+  ///
+  /// Base64, not percent-encoded base64: this travels in a JSON body, where
+  /// nothing decodes `%3D` back into the `=` the blob ends with.
+  static const String _videosOnly = 'EgIQAQ==';
 
   Future<List<SourceTrack>> _innerTubeSearch(String query, int limit) async {
     final identity = await _identity();
