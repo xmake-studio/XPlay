@@ -18,6 +18,7 @@ import 'data/storage/media_store.dart';
 import 'downloads/download_manager.dart';
 import 'imports/import_service.dart';
 import 'playback/audio_engine.dart';
+import 'playback/loudness_service.dart';
 import 'playback/media_controls.dart';
 import 'playback/media_controls_binder.dart';
 import 'playback/media_kit_engine.dart';
@@ -42,6 +43,7 @@ class AppServices {
     required this.player,
     required this.downloads,
     required this.mediaControls,
+    required this.loudness,
     required this.sources,
     required this.downloadManager,
     required this.imports,
@@ -97,6 +99,9 @@ class AppServices {
             library: library,
             controls: const NoopMediaControls(),
           ),
+      // Costs nothing until something asks it to scan: the decoder behind it
+      // is built on first use, and a test that never measures never makes one.
+      loudness: LoudnessService(library: library),
       sources: sources,
       downloadManager: downloadManager,
       imports: imports,
@@ -122,6 +127,9 @@ class AppServices {
   /// Bridge to the OS media controls: SMTC on Windows, the notification on
   /// Android.
   final MediaControlsBinder mediaControls;
+
+  /// Measures how loud each downloaded file is, for the loudness match.
+  final LoudnessService loudness;
 
   /// Every external provider XPlay can reach.
   final SourceRegistry sources;
@@ -218,6 +226,7 @@ class AppServices {
       controls: platformMediaControls,
     );
     await mediaControls.start();
+    final loudness = LoudnessService(library: library);
     final imports = ImportService(
       library: library,
       sources: sources,
@@ -299,6 +308,7 @@ class AppServices {
       player: player,
       downloads: downloads,
       mediaControls: mediaControls,
+      loudness: loudness,
       sources: sources,
       downloadManager: downloadManager,
       imports: imports,

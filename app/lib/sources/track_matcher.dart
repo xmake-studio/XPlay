@@ -230,13 +230,26 @@ class TrackMatcher {
       }
     }
 
-    // Score first, then the length we asked for. Two uploads of the same song
-    // routinely score identically — same title, same artist, both within the
-    // top duration band — and which of them came back first is an accident of
-    // whose search answered first. Ordering the tie by how far the length is
-    // off puts the ordinary single ahead of the extended edit that shares its
-    // name, which is the complaint this list exists to answer.
+    // The version that was asked for first, then score, then the length we
+    // asked for.
+    //
+    // Variant before score, which looks like a lot of weight to give one field
+    // and is the answer to the complaint this list exists for: searching for
+    // "билборды — Плачь" put a hardstyle remix at the top of it. Scoring
+    // cannot fix that on its own, because the two are separated by 35 points
+    // of variant and up to 90 of duration — so a remix that happens to be the
+    // length of the copy in the library outranks the original that is not,
+    // and once the wrong file has been downloaded the track's own length is
+    // the remix's, which makes the wrong answer self-reinforcing.
+    //
+    // The guard is [_isWantedVersion], which only says yes when the names
+    // agree as well: an unrelated song that is merely *also* an original does
+    // not get lifted over a remix of the right one.
     ranked.sort((a, b) {
+      final wantedA = _isWantedVersion(a.candidate, track);
+      final wantedB = _isWantedVersion(b.candidate, track);
+      if (wantedA != wantedB) return wantedA ? -1 : 1;
+
       final byScore = b.score.compareTo(a.score);
       if (byScore != 0) return byScore;
 
@@ -262,6 +275,39 @@ class TrackMatcher {
       // first is the only one that carries the artist's name.
       incompleteSources: refused.values.toList(),
     );
+  }
+
+  /// Whether [candidate] is plainly this song, in the version asked for.
+  ///
+  /// Both halves are needed and neither is enough. The variant alone would
+  /// float every unrelated original in the results above the remix of the
+  /// right song; the names alone are what a remix shares with its original,
+  /// which is the case being separated.
+  ///
+  /// "Plainly" is deliberately strict — an exact or containing title, and the
+  /// artist's name appearing somewhere in the candidate's title, artist or
+  /// channel. Anything looser and this stops being a statement about identity
+  /// and starts being a second, worse scoring function.
+  static bool _isWantedVersion(SourceTrack candidate, Track track) {
+    final wantedTitle = Ids.matchKey(track.title);
+    final candidateTitle = Ids.matchKey(candidate.title);
+    if (wantedTitle.isEmpty || candidateTitle.isEmpty) return false;
+    if (candidateTitle != wantedTitle &&
+        !candidateTitle.contains(wantedTitle)) {
+      return false;
+    }
+
+    // A title that says "remix" is asking for one, whatever the library's
+    // variant column holds — see the same reasoning in [scoreCandidate].
+    final saysVariant = !candidate.variant.isOriginal &&
+        wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm));
+    if (candidate.variant != track.variant && !saysVariant) return false;
+
+    final wantedArtist = Ids.matchKey(track.artist);
+    if (!_isCheckableArtist(wantedArtist)) return true;
+    final haystack = '$candidateTitle ${Ids.matchKey(candidate.artist)} '
+        '${Ids.matchKey(candidate.uploaderName ?? '')}';
+    return haystack.contains(wantedArtist);
   }
 
   /// Seconds between a candidate's length and the one we are looking for, or
@@ -401,33 +447,65 @@ class TrackMatcher {
     if (duration > Duration.zero && candidate.duration > Duration.zero) {
       final delta =
           (candidate.duration.inSeconds - duration.inSeconds).abs();
+      int durationScore;
       if (approximateDuration) {
         // Wide enough to survive a timecode that was typed by hand and a gap
         // between tracks, but still narrow enough to reject the two-hour mix
         // the track list came out of, which is the mistake that matters here.
         if (delta <= 8) {
-          score += 30;
+          durationScore = 30;
         } else if (delta <= 25) {
-          score += 18;
+          durationScore = 18;
         } else if (delta <= 60) {
-          score += 4;
+          durationScore = 4;
         } else if (delta > 150) {
-          score -= 60;
+          durationScore = -60;
         } else {
-          score -= 10;
+          durationScore = -10;
         }
       } else if (delta <= 2) {
-        score += 30;
+        durationScore = 30;
       } else if (delta <= 5) {
-        score += 22;
+        durationScore = 22;
       } else if (delta <= 12) {
-        score += 8;
+        durationScore = 8;
       } else if (delta > 60) {
         // Almost certainly a different recording, a mix, or a full album.
-        score -= 60;
+        durationScore = -60;
       } else {
-        score -= 15;
+        durationScore = -15;
       }
+
+      // Unless there is nothing left to doubt. When the title and the artist
+      // both match *exactly* and the lengths are within three minutes of each
+      // other, the candidate is this song — a single edit, a festival
+      // performance, an upload with an intro on it — and the full penalty is
+      // the scoring calling it a different recording on the strength of a
+      // stopwatch.
+      //
+      // This is the "Boney M. - Rasputin" case, and it is worth spelling out
+      // because it looked like two separate complaints. The library's copy is
+      // the 4:31 album cut; the canonical upload is the 5:52 Sopot
+      // performance, eighty-one seconds longer. Title 45 + artist 30 + variant
+      // 10 − 60 = 25, so the real recording was refused, drawn without a star,
+      // and ranked below any remix that happened to be the album cut's length.
+      // Floored it comes to 65, which is both accepted and first.
+      //
+      // The three-minute bound is what keeps this narrow. A full album, an
+      // hour-long loop and the two-hour mix a track list came out of are
+      // different *kinds of thing* rather than different edits, and they are
+      // exactly what the −60 is for — so they stay rejected however their
+      // title reads.
+      const unmistakable = -20;
+      final sameNames = wantedTitle.isNotEmpty &&
+          wantedArtist.isNotEmpty &&
+          candidateTitle == wantedTitle &&
+          candidateArtist == wantedArtist;
+      if (sameNames && delta <= 180 && durationScore < unmistakable) {
+        durationScore = unmistakable;
+      }
+
+      score += durationScore;
     }
 
     // --- variant -------------------------------------------------------

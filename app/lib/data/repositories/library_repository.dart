@@ -302,6 +302,19 @@ class LibraryRepository {
     log.info(_tag, 'removed download for $trackId');
   }
 
+  // ---------------------------------------------------------- loudness
+
+  /// Downloaded tracks whose file nobody has measured yet.
+  List<Track> tracksNeedingLoudnessScan({int limit = 100}) =>
+      _tracks.needingLoudnessScan(limit: limit);
+
+  /// How many downloaded tracks are still unmeasured.
+  int unmeasuredLoudnessCount() => _tracks.unmeasuredCount();
+
+  /// Stores what a scan measured. Local only — see [TrackDao.setLoudness].
+  void setLoudness(String trackId, {required double lufs, double? peak}) =>
+      _tracks.setLoudness(trackId, lufs: lufs, peak: peak);
+
   /// Deletes a track's audio only when nothing else still points at it.
   ///
   /// Tracks split from one long recording share a file; deleting one of them

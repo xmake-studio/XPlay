@@ -7,8 +7,10 @@ import '../../core/theme.dart';
 import '../../providers.dart';
 import '../../ui/navigation.dart';
 import '../../ui/playback_icons.dart';
+import '../../ui/widgets/artist_links.dart';
 import '../../ui/widgets/track_artwork.dart';
 import '../library/collection_screen.dart';
+import '../library/track_menu.dart';
 import 'effects_sheet.dart';
 import 'lyrics_view.dart';
 import 'variants_sheet.dart';
@@ -188,14 +190,24 @@ class _Credits extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final album = track.album;
 
+    // One link per name, not one link saying every name. A track with a guest
+    // on it has two destinations behind that line, and a single button can
+    // only ever have meant one of them — which is why it had to stop and ask.
+    final artists = ArtistLinks.namesOf(track);
+
     return Wrap(
       alignment: WrapAlignment.center,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        _CreditLink(
-          label: track.displayArtist,
-          onTap: () => openArtistOf(context, ref, track),
-        ),
+        for (var i = 0; i < artists.length; i++) ...[
+          if (i > 0)
+            Text(',', style: Theme.of(context).textTheme.bodyMedium),
+          _CreditLink(
+            label: artists[i],
+            onTap: () =>
+                openCollection(context, ArtistCollection(artists[i])),
+          ),
+        ],
         if (album != null && album.trim().isNotEmpty) ...[
           Text(' — ', style: Theme.of(context).textTheme.bodyMedium),
           _CreditLink(
@@ -413,56 +425,135 @@ class _ControlDeck extends ConsumerWidget {
 }
 
 /// The row under the transport: per-track actions and volume.
-class _SecondaryControls extends ConsumerWidget {
+class _SecondaryControls extends ConsumerStatefulWidget {
   const _SecondaryControls({required this.track});
 
   final Track track;
 
   @override
+  ConsumerState<_SecondaryControls> createState() => _SecondaryControlsState();
+}
+
+class _SecondaryControlsState extends ConsumerState<_SecondaryControls> {
+  /// Anchors the track menu, so it opens against the button rather than in the
+  /// middle of the window.
+  final GlobalKey _menuAnchor = GlobalKey();
+
+  /// Below this there is no room for a slider beside five buttons, and the
+  /// icon falls back to opening one.
+  static const double _sliderNeeds = 400;
+
+  @override
+  Widget build(BuildContext context) {
+    final track = widget.track;
+    final player = ref.watch(playerProvider);
+    // The deck's own width, not the window's: on a wide window this panel is
+    // the half of it that is not lyrics.
+    return LayoutBuilder(
+      builder: (context, constraints) => Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          IconButton(
+            iconSize: 20,
+            tooltip: track.favorite ? 'Unlike' : 'Like',
+            icon: Icon(
+              track.favorite ? Icons.favorite : Icons.favorite_border,
+              color: track.favorite
+                  ? context.colors.accent
+                  : context.colors.textTertiary,
+            ),
+            onPressed: () {
+              ref
+                  .read(libraryProvider)
+                  .setFavorite(track.id, favorite: !track.favorite);
+              invalidateLibraryFrom(ref);
+            },
+          ),
+          IconButton(
+            iconSize: 20,
+            tooltip: 'Other versions',
+            onPressed: () => showVariantsSheet(context, track),
+            icon: Icon(
+              Icons.auto_awesome_motion_outlined,
+              color: context.colors.textTertiary,
+            ),
+          ),
+          IconButton(
+            iconSize: 20,
+            tooltip: 'Effects',
+            onPressed: () => showEffectsSheet(context),
+            icon: Icon(
+              Icons.tune,
+              color: player.equalizer.isActive || player.tempo.isActive
+                  ? context.colors.accent
+                  : context.colors.textTertiary,
+            ),
+          ),
+          // The same menu the row in the library and the player bar both offer.
+          // The full player is the most deliberate view of a track there is, and
+          // until now it was the only one from which picking a source, editing
+          // the details or going to the album meant leaving it again.
+          IconButton(
+            key: _menuAnchor,
+            iconSize: 20,
+            tooltip: 'More',
+            icon: Icon(Icons.more_vert, color: context.colors.textTertiary),
+            onPressed: () =>
+                showTrackMenuFor(context, ref, track, anchor: _menuAnchor),
+          ),
+          // Flat where there is room for it. Behind a click it was two
+          // interactions from the screen whose whole job is controlling
+          // playback, and the popup it opened closed itself on the first stray
+          // pointer move.
+          if (constraints.maxWidth >= _sliderNeeds)
+            const _VolumeSlider()
+          else
+            const _VolumeControl(),
+        ],
+      ),
+    );
+  }
+}
+
+/// Volume laid out flat: the icon, the slider, the number.
+///
+/// Sized rather than expanded, because it sits in a [Wrap] beside four
+/// buttons — an unbounded child there has no width to be a fraction of.
+class _VolumeSlider extends ConsumerWidget {
+  const _VolumeSlider();
+
+  @override
   Widget build(BuildContext context, WidgetRef ref) {
     final player = ref.watch(playerProvider);
+    final curve = player.volumeCurve;
 
-    return Wrap(
-      alignment: WrapAlignment.center,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    return Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
-          iconSize: 20,
-          tooltip: track.favorite ? 'Unlike' : 'Like',
-          icon: Icon(
-            track.favorite ? Icons.favorite : Icons.favorite_border,
-            color: track.favorite
-                ? context.colors.accent
-                : context.colors.textTertiary,
-          ),
-          onPressed: () {
-            ref
-                .read(libraryProvider)
-                .setFavorite(track.id, favorite: !track.favorite);
-            invalidateLibraryFrom(ref);
-          },
+        Icon(
+          player.volume <= 0
+              ? Icons.volume_off
+              : player.volume < 0.5
+              ? Icons.volume_down
+              : Icons.volume_up,
+          size: 20,
+          color: context.colors.textTertiary,
         ),
-        IconButton(
-          iconSize: 20,
-          tooltip: 'Other versions',
-          onPressed: () => showVariantsSheet(context, track),
-          icon: Icon(
-            Icons.auto_awesome_motion_outlined,
-            color: context.colors.textTertiary,
+        SizedBox(
+          width: 120,
+          child: Tooltip(
+            message: '${curve.formatDecibels(player.volume)} '
+                '(${curve.percentFor(player.volume)}%)',
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 3,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+              ),
+              child: Slider(value: player.volume, onChanged: player.setVolume),
+            ),
           ),
         ),
-        IconButton(
-          iconSize: 20,
-          tooltip: 'Effects',
-          onPressed: () => showEffectsSheet(context),
-          icon: Icon(
-            Icons.tune,
-            color: player.equalizer.isActive || player.tempo.isActive
-                ? context.colors.accent
-                : context.colors.textTertiary,
-          ),
-        ),
-        const _VolumeControl(),
       ],
     );
   }

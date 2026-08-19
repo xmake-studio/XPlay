@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -106,6 +107,51 @@ void main() {
     test('refuses things that only look like an id', () {
       expect(YoutubeSource.videoIdOf('https://example.com'), isNull);
       expect(YoutubeSource.videoIdOf('short'), isNull);
+    });
+
+    /// A stream URL that serves its opening bytes and refuses everything past
+    /// them is YouTube saying this address has not proved itself, and no
+    /// number of fresh URLs changes it. One that refuses the opening bytes too
+    /// has simply expired, which a fresh URL does fix. Both arrive as HTTP
+    /// 403, so the probe is the only thing standing between "here is what is
+    /// wrong and what clears it" and three wasted round trips ending in
+    /// "update XPlay".
+    group('telling a capped stream URL apart from an expired one', () {
+      final url = Uri.parse('https://rr1.googlevideo.com/videoplayback?itag=251');
+
+      test('opening bytes served, so the URL is capped', () async {
+        late String asked;
+        final source = YoutubeSource(
+          httpClient: MockClient((request) async {
+            asked = request.headers['Range'] ?? '';
+            return http.Response('', 206);
+          }),
+        );
+        addTearDown(source.close);
+
+        expect(await source.servesOnlyPreface(url), isTrue);
+        // Small: the answer is the same at 64 KB as at a megabyte, and this
+        // runs once per track of a failing queue.
+        expect(asked, 'bytes=0-65535');
+      });
+
+      test('opening bytes refused, so the URL merely expired', () async {
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async => http.Response('', 403)),
+        );
+        addTearDown(source.close);
+
+        expect(await source.servesOnlyPreface(url), isFalse);
+      });
+
+      test('a probe that cannot be made blames nothing', () async {
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async => throw const SocketException('down')),
+        );
+        addTearDown(source.close);
+
+        expect(await source.servesOnlyPreface(url), isFalse);
+      });
     });
 
     group('telling a bot check apart from a real fault', () {

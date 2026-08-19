@@ -13,6 +13,7 @@ class SourceTrack {
     required this.title,
     required this.artist,
     required this.duration,
+    this.featuring = const [],
     this.album,
     this.artworkUrl,
     this.description,
@@ -25,6 +26,16 @@ class SourceTrack {
   final SourceRef ref;
   final String title;
   final String artist;
+
+  /// Everyone else credited: the names lifted out of a `feat.` fragment.
+  ///
+  /// Carried rather than dropped, because they are how a guest gets a page of
+  /// their own. Until this field existed the fragment was parsed correctly —
+  /// cut out of the title, so the title was clean — and then the names in it
+  /// were thrown away, and the library recorded one artist for a track that
+  /// plainly names two.
+  final List<String> featuring;
+
   final String? album;
   final Duration duration;
   final String? artworkUrl;
@@ -52,6 +63,7 @@ class SourceTrack {
       id: id,
       title: title,
       artist: artist,
+      additionalArtists: featuring,
       album: album,
       duration: duration,
       artworkUrl: artworkUrl,

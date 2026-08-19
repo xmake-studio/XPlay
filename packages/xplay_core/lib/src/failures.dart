@@ -170,6 +170,36 @@ final class SourceFailure extends XPlayFailure {
             'automatically. If it keeps happening, try again in a few minutes.',
       );
 
+  /// Every client that hands out a plain stream URL refused this network, and
+  /// the ones that answered handed out URLs that serve only their first
+  /// megabyte.
+  ///
+  /// Distinct from [SourceFailure.signInRequired], which is the same refusal
+  /// seen one video at a time and does clear on its own. This is the state
+  /// where it does not: the address itself is being asked to verify, so every
+  /// video refuses and retrying is pure cost. It is reported once, plainly,
+  /// with the two things that actually change the outcome — a signed-in
+  /// session, or a different route to YouTube.
+  ///
+  /// Not retryable, deliberately. Left retryable it re-queues every track in
+  /// the library against a wall that will not move for hours, and the pacing
+  /// governor reads the flood as rate limiting and slows the sources that
+  /// still work.
+  factory SourceFailure.verificationRequired({
+    required String title,
+    Object? cause,
+  }) =>
+      SourceFailure._(
+        code: 'source.verification_required',
+        message: 'YouTube is asking this network to verify itself before it '
+            'will serve "$title" in full.',
+        hint: 'YouTube does this to whole addresses, not to one track — it '
+            'will keep refusing until the address is trusted again. Adding a '
+            'fresh YouTube cookies file in Settings usually clears it; '
+            'otherwise reach YouTube through a different connection.',
+        cause: cause,
+      );
+
   /// The user asked to test a YouTube session before configuring one.
   factory SourceFailure.noSession() => SourceFailure._(
         code: 'source.no_session',

@@ -10,6 +10,7 @@ import 'data/storage/library_relocator.dart';
 import 'downloads/download_manager.dart';
 import 'imports/import_service.dart';
 import 'imports/spotify_account_service.dart';
+import 'playback/loudness_service.dart';
 import 'playback/player_controller.dart';
 import 'sources/source_registry.dart';
 import 'sync/library_archive.dart';
@@ -32,6 +33,10 @@ final libraryProvider = Provider<LibraryRepository>(
 
 final playerProvider = ChangeNotifierProvider<PlayerController>(
   (ref) => ref.watch(servicesProvider).player,
+);
+
+final loudnessProvider = Provider<LoudnessService>(
+  (ref) => ref.watch(servicesProvider).loudness,
 );
 
 final settingsControllerProvider = ChangeNotifierProvider<SettingsController>(

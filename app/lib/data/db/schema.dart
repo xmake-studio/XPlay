@@ -489,5 +489,28 @@ abstract final class Schema {
       'ALTER TABLE playlists ADD COLUMN last_played_at TEXT',
       'CREATE INDEX idx_playlists_played ON playlists (last_played_at DESC)',
     ],
+
+    // ---- v7: how loud each downloaded file actually is ----------------------
+    //
+    // ReplayGain, kept per file: the integrated loudness in LUFS and the
+    // highest sample, both measured once by decoding the file and then never
+    // again. See `Loudness` for what they are turned into, and
+    // `LoudnessScanner` for how they are read.
+    //
+    // Local, like everything else prefixed `audio_`: they describe the file on
+    // this disk, and another device downloads its own copy and measures that.
+    // Null means "not measured yet", which is every row the moment this runs
+    // and is what the scanner looks for.
+    [
+      'ALTER TABLE tracks ADD COLUMN audio_loudness_lufs REAL',
+      'ALTER TABLE tracks ADD COLUMN audio_peak REAL',
+      // The scanner's own query: downloaded, not yet measured. Partial, so it
+      // stays empty once the library has been through — which is the state it
+      // spends nearly all its life in.
+      '''
+      CREATE INDEX idx_tracks_unmeasured ON tracks (id)
+        WHERE audio_path IS NOT NULL AND audio_loudness_lufs IS NULL
+      ''',
+    ],
   ];
 }

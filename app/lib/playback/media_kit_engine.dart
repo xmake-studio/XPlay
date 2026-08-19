@@ -122,6 +122,10 @@ class MediaKitEngine implements AudioEngine {
       await _setProperty('vid', 'no');
       // Gapless-ish: keep the next file's demuxer warm.
       await _setProperty('prefetch-playlist', 'yes');
+      // The headroom the loudness match needs; see [maxAmplitude]. It is
+      // mpv's own default, written down so a future mpv changing its mind
+      // cannot quietly clip the boost.
+      await _setProperty('volume-max', '130');
     } else {
       log.warn(
         _tag,
@@ -301,10 +305,20 @@ class MediaKitEngine implements AudioEngine {
   /// amplitude [VolumeCurve] asked for is the amplitude that comes out.
   @visibleForTesting
   static double mpvVolumeFor(double amplitude) {
-    final clamped = amplitude.clamp(0.0, 1.0);
+    final clamped = amplitude.clamp(0.0, maxAmplitude);
     if (clamped <= 0) return 0;
     return math.pow(clamped, 1 / 3).toDouble() * 100;
   }
+
+  /// The loudest anything can be asked to play.
+  ///
+  /// Above 1.0 because the loudness match has to be able to bring a quiet
+  /// upload *up*, and there is nowhere to do that but the volume property.
+  /// The ceiling is mpv's own `--volume-max`, which defaults to 130 and is set
+  /// explicitly at startup so it cannot be a surprise: 130 on the cubed curve
+  /// is an amplitude of 2.197, or about +6.8 dB, which is more headroom than
+  /// [Loudness.safeGainDbFor] will ever ask for.
+  static const double maxAmplitude = 2.197;
 
   @override
   bool get supportsReverb => _backend == DspBackend.full;

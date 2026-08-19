@@ -1,5 +1,7 @@
 import 'dart:math';
 
+import 'package:xplay_core/xplay_core.dart';
+
 /// Identifier and filename helpers.
 ///
 /// XPlay generates ids on the client rather than the server so the app works
@@ -72,8 +74,7 @@ abstract final class Ids {
   /// was therefore matched, and given cover art, on duration alone. The same
   /// held for Greek, Japanese, Hebrew and anything else outside ASCII.
   ///
-  static String matchKey(String input) => input
-      .toLowerCase()
+  static String matchKey(String input) => fold(input)
       // Drop bracketed qualifiers: "(Official Video)", "[HD]", "(Remastered)".
       .replaceAll(RegExp(r'[\(\[][^\)\]]*[\)\]]'), ' ')
       // Apostrophes are deleted rather than turned into spaces, so "Don't"
@@ -84,13 +85,12 @@ abstract final class Ids {
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
 
-  /// Case-insensitive form of [input], for comparing text the user typed
-  /// against text a provider or the database holds.
+  /// Comparable form of [input], for holding text the user typed against text
+  /// a provider or the database holds.
   ///
-  /// SQLite's `lower()` and its `NOCASE` collation are both ASCII-only, so
-  /// neither can answer "does this row contain what was typed" for a library
-  /// with any non-English titles in it. This is registered as a SQL function so
-  /// the query can use Dart's Unicode-aware folding instead — see
-  /// `AppDatabase`.
-  static String fold(String input) => input.toLowerCase();
+  /// The rule itself lives in [TextSearch.fold], which the shared package owns
+  /// because the SQL search and the in-memory one both have to obey it. This
+  /// is the app's name for it, and is what `AppDatabase` registers as a SQL
+  /// function so a query can call it.
+  static String fold(String input) => TextSearch.fold(input);
 }

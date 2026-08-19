@@ -51,6 +51,7 @@ class TrackDao {
         audio_path, audio_codec, audio_bitrate, audio_size, audio_quality,
         audio_sample_rate, audio_channels, audio_downloaded_at,
         audio_clip_start_ms, audio_clip_end_ms,
+        audio_loudness_lufs, audio_peak,
         artwork_path, artwork_url,
         favorite, play_count, last_played_at,
         added_at, updated_at, deleted, dirty
@@ -60,6 +61,7 @@ class TrackDao {
         ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?,
+        ?, ?,
         ?, ?,
         ?, ?,
         ?, ?, ?,
@@ -88,6 +90,8 @@ class TrackDao {
         audio_downloaded_at = excluded.audio_downloaded_at,
         audio_clip_start_ms = excluded.audio_clip_start_ms,
         audio_clip_end_ms = excluded.audio_clip_end_ms,
+        audio_loudness_lufs = excluded.audio_loudness_lufs,
+        audio_peak = excluded.audio_peak,
         artwork_path = excluded.artwork_path,
         artwork_url = excluded.artwork_url,
         favorite = excluded.favorite,
@@ -121,6 +125,8 @@ class TrackDao {
         sqlTimeOrNull(track.audio?.downloadedAt),
         track.audio?.clipStart?.inMilliseconds,
         track.audio?.clipEnd?.inMilliseconds,
+        track.audio?.loudnessLufs,
+        track.audio?.peak,
         track.artworkPath,
         track.artworkUrl,
         track.favorite ? 1 : 0,
@@ -195,6 +201,63 @@ class TrackDao {
       [sqlTime(DateTime.now().toUtc()), trackId],
     );
   }
+
+  /// Records a measured loudness against a track's file.
+  ///
+  /// Deliberately does not touch `updated_at` or set `dirty`. The measurement
+  /// is a fact about the file on this disk, not about the song: marking the
+  /// row dirty would push it to the server and to every other device, which
+  /// would then be carrying a number describing an audio file they do not
+  /// have. It would also make a background scan of a ten-thousand track
+  /// library look, to the sync protocol, exactly like the user having edited
+  /// every track in it.
+  void setLoudness(String trackId, {required double lufs, double? peak}) {
+    _raw.execute(
+      'UPDATE tracks SET audio_loudness_lufs = ?, audio_peak = ? '
+      'WHERE id = ? AND audio_path IS NOT NULL',
+      [lufs, peak, trackId],
+    );
+  }
+
+  /// Forgets a track's measurement, for when its file is replaced.
+  void clearLoudness(String trackId) {
+    _raw.execute(
+      'UPDATE tracks SET audio_loudness_lufs = NULL, audio_peak = NULL '
+      'WHERE id = ?',
+      [trackId],
+    );
+  }
+
+  /// Downloaded tracks nobody has measured yet, oldest first.
+  ///
+  /// Oldest rather than newest, so a scan started on a large library works
+  /// through it in a stable order and a stopped scan resumes where it was
+  /// rather than starting again at whatever has just arrived.
+  List<Track> needingLoudnessScan({int limit = 100}) => _hydrate(
+        _raw.select(
+          '''
+          SELECT * FROM tracks
+          WHERE deleted = 0
+            AND audio_path IS NOT NULL
+            AND audio_loudness_lufs IS NULL
+          ORDER BY added_at
+          LIMIT ?
+          ''',
+          [limit],
+        ),
+      );
+
+  /// How many downloaded tracks are still unmeasured.
+  int unmeasuredCount() =>
+      (_raw.select(
+                '''
+                SELECT COUNT(*) AS n FROM tracks
+                WHERE deleted = 0
+                  AND audio_path IS NOT NULL
+                  AND audio_loudness_lufs IS NULL
+                ''',
+              ).first['n'] as int?) ??
+          0;
 
   /// Permanently removes tombstones older than [olderThan].
   int purgeTombstones({Duration olderThan = const Duration(days: 60)}) {
@@ -466,6 +529,11 @@ class TrackDao {
   /// the guest belongs on their page as much as one where they are the act.
   /// Ordered the way an artist page reads — by album, then track number, then
   /// title — rather than by whatever the library's own sort happens to be.
+  ///
+  /// Matched on the folded name rather than `COLLATE NOCASE`, which is
+  /// ASCII-only: without it "ЁЛКА", "Ёлка" and "Елка" are three artists with
+  /// three pages, and which one a track lands on is whatever its tagger typed.
+  /// See [AppDatabase.foldFunction].
   List<Track> byArtist(String artist) => _hydrate(
         _raw.select(
           '''
@@ -474,12 +542,12 @@ class TrackDao {
             AND EXISTS (
               SELECT 1 FROM track_tags tt
               WHERE tt.track_id = t.id AND tt.kind = ?
-                AND tt.value = ? COLLATE NOCASE
+                AND ${AppDatabase.foldFunction}(tt.value) = ?
             )
           ORDER BY t.album COLLATE NOCASE, t.track_number,
                    t.title COLLATE NOCASE
           ''',
-          [TagKind.artist, artist.trim()],
+          [TagKind.artist, Ids.fold(artist.trim())],
         ),
       );
 
@@ -493,16 +561,19 @@ class TrackDao {
           '''
           SELECT t.* FROM tracks t
           WHERE t.deleted = 0
-            AND t.album = ?1 COLLATE NOCASE
+            AND ${AppDatabase.foldFunction}(t.album) = ?1
             ${artist == null ? '' : '''
             AND EXISTS (
               SELECT 1 FROM track_tags tt
               WHERE tt.track_id = t.id AND tt.kind = 'artist'
-                AND tt.value = ?2 COLLATE NOCASE
+                AND ${AppDatabase.foldFunction}(tt.value) = ?2
             )'''}
           ORDER BY t.track_number, t.title COLLATE NOCASE
           ''',
-          [album.trim(), if (artist != null) artist.trim()],
+          [
+            Ids.fold(album.trim()),
+            if (artist != null) Ids.fold(artist.trim()),
+          ],
         ),
       );
 
@@ -840,6 +911,8 @@ class TrackDao {
               channels: row.integerOrNull('audio_channels') ?? 2,
               clipStart: _durationOrNull(row.integerOrNull('audio_clip_start_ms')),
               clipEnd: _durationOrNull(row.integerOrNull('audio_clip_end_ms')),
+              loudnessLufs: row.doubleOrNull('audio_loudness_lufs'),
+              peak: row.doubleOrNull('audio_peak'),
             ),
       artworkPath: row.stringOrNull('artwork_path'),
       artworkUrl: row.stringOrNull('artwork_url'),

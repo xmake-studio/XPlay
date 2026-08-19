@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:xplay_core/xplay_core.dart';
 
+import '../../core/formatting.dart';
 import '../../core/theme.dart';
+import '../../playback/loudness_service.dart';
 import '../../playback/player_controller.dart';
 import '../../providers.dart';
 
@@ -160,12 +164,15 @@ class EffectsSheet extends ConsumerWidget {
               subtitle: Text(
                 player.supportsLoudnessMatch
                     ? 'Brings quiet uploads up to meet the loud ones, without '
-                        'flattening the track itself.'
+                        'flattening the track itself. A measured track is '
+                        'moved by exactly the amount it is out by; the rest '
+                        'are evened out as they play.'
                     : 'This backend has no filter that can do it. See '
                         'Settings → Diagnostics.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ),
+            const _LoudnessScanRow(),
 
             const Divider(height: XSpace.xl),
 
@@ -436,4 +443,117 @@ class _ValueSlider extends StatelessWidget {
           ),
         ],
       );
+}
+
+/// The measuring half of the loudness match: how much of the library has a
+/// number yet, and the button that goes and gets the rest.
+///
+/// Separate from the switch above it because they are two different things.
+/// The switch says what to do with a measurement; this says whether there is
+/// one. Measuring means decoding every file, which is minutes of work on a
+/// large library and is not something to start behind somebody's back — so it
+/// is offered, with a count, and it can be stopped.
+class _LoudnessScanRow extends ConsumerStatefulWidget {
+  const _LoudnessScanRow();
+
+  @override
+  ConsumerState<_LoudnessScanRow> createState() => _LoudnessScanRowState();
+}
+
+class _LoudnessScanRowState extends ConsumerState<_LoudnessScanRow> {
+  /// Null until the backend has been asked whether it can measure at all.
+  bool? _supported;
+
+  /// How many are still unmeasured, read once per open rather than per frame:
+  /// it is a COUNT over the whole library.
+  int _pending = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    final service = ref.read(loudnessProvider);
+    _pending = service.pendingCount;
+    unawaited(
+      service.isSupported.then((supported) {
+        if (mounted) setState(() => _supported = supported);
+      }),
+    );
+  }
+
+  Future<void> _scan(LoudnessService service) async {
+    await service.scanAll();
+    if (mounted) setState(() => _pending = service.pendingCount);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Nothing at all where it cannot be done, rather than a disabled control:
+    // the switch above already explains that backend, and saying it twice is
+    // not saying it better.
+    if (_supported != true) return const SizedBox.shrink();
+
+    final service = ref.watch(loudnessProvider);
+
+    return ValueListenableBuilder<LoudnessProgress>(
+      valueListenable: service.progress,
+      builder: (context, progress, _) {
+        if (progress.running) {
+          return Padding(
+            padding: const EdgeInsets.only(top: XSpace.sm),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    value: progress.total > 0 ? progress.fraction : null,
+                  ),
+                ),
+                const SizedBox(width: XSpace.md),
+                Expanded(
+                  child: Text(
+                    'Measuring ${progress.done} of ${progress.total}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+                TextButton(
+                  onPressed: service.stop,
+                  child: const Text('Stop'),
+                ),
+              ],
+            ),
+          );
+        }
+
+        if (_pending == 0) {
+          return Padding(
+            padding: const EdgeInsets.only(top: XSpace.sm),
+            child: Text(
+              'Every downloaded track has been measured.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          );
+        }
+
+        return Padding(
+          padding: const EdgeInsets.only(top: XSpace.sm),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '${Fmt.count(_pending, 'track')} not measured yet.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              TextButton(
+                onPressed: () => unawaited(_scan(service)),
+                child: const Text('Measure now'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }

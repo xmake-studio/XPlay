@@ -247,6 +247,7 @@ class YoutubeSource implements AudioSource {
       ),
       title: parsed.title,
       artist: parsed.artist,
+      featuring: parsed.featuring,
       duration: _lengthOf(renderer),
       // `hqdefault`, not `maxresdefault`: a maxres frame does not exist for
       // every upload, and a 404 here is a track that silently has no cover.
@@ -430,6 +431,7 @@ class YoutubeSource implements AudioSource {
       ),
       title: parsed.title,
       artist: parsed.artist,
+      featuring: parsed.featuring,
       duration: Duration(seconds: seconds),
       // The player response carries a thumbnail list rather than the
       // extractor's ThumbnailSet; this is the same URL that set would build.
@@ -889,6 +891,22 @@ class YoutubeSource implements AudioSource {
       // both is a new one.
       if (response.statusCode == 403 || response.statusCode == 410) {
         await response.stream.drain<void>();
+
+        // ...and they are also what a capped URL looks like, which no number
+        // of fresh URLs fixes. Told apart before spending them: see
+        // [_servesOnlyPreface].
+        if (response.statusCode == 403 &&
+            position == 0 &&
+            refreshes == 0 &&
+            await _servesOnlyPreface(url)) {
+          throw SourceFailure.verificationRequired(
+            title: ref.baseId,
+            cause: 'the stream URL served only its first '
+                '${_prefaceProbeBytes ~/ 1024} KB and refused byte range '
+                '$position-$end',
+          );
+        }
+
         if (refreshes++ >= _maxUrlRefreshes) {
           throw SourceFailure.extractorBroken(
             source: 'YouTube',
@@ -957,6 +975,46 @@ class YoutubeSource implements AudioSource {
     }
   }
 
+  /// How much of the file the cap probe asks for.
+  ///
+  /// Small on purpose. The question is only whether the URL serves its opening
+  /// bytes, and the answer is the same at 64 KB as at a megabyte — while a
+  /// megabyte is a megabyte spent on every track of a failing queue.
+  static const int _prefaceProbeBytes = 64 * 1024;
+
+  /// Whether [url] serves its opening bytes but refused the window just asked
+  /// for — the signature of a stream URL that is capped rather than expired.
+  ///
+  /// The two arrive as the same HTTP 403 and want opposite responses. An
+  /// expired URL is fixed by a fresh one and is worth three tries. A capped
+  /// one is what YouTube hands out when it has decided this address has not
+  /// proved itself: it serves roughly the first megabyte and refuses every
+  /// byte past it, a fresh URL is capped identically, and a range-less GET is
+  /// refused outright. Three re-resolves against that is three round trips to
+  /// learn nothing, per track, across the whole queue — and it ends in
+  /// "XPlay could not read data from YouTube", which points the user at an app
+  /// update that will not help.
+  ///
+  /// A refused probe means the URL is simply dead, which is the ordinary case
+  /// and is left to the refresh path.
+  @visibleForTesting
+  Future<bool> servesOnlyPreface(Uri url) => _servesOnlyPreface(url);
+
+  Future<bool> _servesOnlyPreface(Uri url) async {
+    try {
+      final request = http.Request('GET', url)
+        ..headers['Range'] = 'bytes=0-${_prefaceProbeBytes - 1}'
+        ..headers['User-Agent'] = _headsetUserAgent;
+      final response =
+          await _http.send(request).timeout(const Duration(seconds: 20));
+      await response.stream.drain<void>();
+      return response.statusCode == 206;
+    } on Object catch (error) {
+      log.debug(_tag, 'cap probe failed: $error');
+      return false;
+    }
+  }
+
   /// Resolves a new URL for one itag of one video.
   Future<Uri> _freshUrl(SourceRef ref, int tag) => _guard(
         'refresh this download link',
@@ -1018,6 +1076,7 @@ class YoutubeSource implements AudioSource {
       ),
       title: parsed.title,
       artist: parsed.artist,
+      featuring: parsed.featuring,
       duration: video.duration ?? Duration.zero,
       artworkUrl: video.thumbnails.highResUrl,
       description: video.description,

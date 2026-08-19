@@ -195,6 +195,11 @@ extension RowReading on Row {
 
   int? integerOrNull(String column) => this[column] as int?;
 
+  /// A REAL column, which SQLite hands back as an `int` when the value it was
+  /// given happened to be whole — so a loudness of exactly −14 arrives typed
+  /// differently from one of −14.2, and a plain cast throws on the first.
+  double? doubleOrNull(String column) => (this[column] as num?)?.toDouble();
+
   /// SQLite has no boolean type; 0/1 integers are the convention.
   bool boolean(String column) => integer(column) != 0;
 

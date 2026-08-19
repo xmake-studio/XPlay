@@ -151,6 +151,8 @@ class LocalAudio {
     this.channels = 2,
     this.clipStart,
     this.clipEnd,
+    this.loudnessLufs,
+    this.peak,
   });
 
   final String relativePath;
@@ -161,6 +163,24 @@ class LocalAudio {
   final DateTime downloadedAt;
   final int sampleRate;
   final int channels;
+
+  /// Integrated loudness of this file in LUFS, measured once against EBU R128,
+  /// or null while nobody has measured it.
+  ///
+  /// On [LocalAudio] rather than on [Track] because it is a fact about *this
+  /// file* — a re-download at a different quality, or a different recording
+  /// picked from the source list, is a different measurement — and because
+  /// everything on this class is deliberately left out of the sync payload.
+  /// Another device has its own copy of the audio and measures it itself.
+  ///
+  /// See [Loudness] for what the number is turned into at playback.
+  final double? loudnessLufs;
+
+  /// Highest sample in the file as a linear amplitude, from the same pass.
+  ///
+  /// Kept because it is what says how much of a boost the file can take
+  /// without clipping; see [Loudness.safeGainDbFor].
+  final double? peak;
 
   /// Start of this track within [relativePath], for tracks split out of one
   /// long recording. Null means the file is the whole track.
@@ -191,6 +211,8 @@ class LocalAudio {
         'downloadedAt': downloadedAt.toUtc().toIso8601String(),
         'sampleRate': sampleRate,
         'channels': channels,
+        if (loudnessLufs != null) 'loudnessLufs': loudnessLufs,
+        if (peak != null) 'peak': peak,
         if (clipStart != null) 'clipStartMs': clipStart!.inMilliseconds,
         if (clipEnd != null) 'clipEndMs': clipEnd!.inMilliseconds,
       };
@@ -205,6 +227,8 @@ class LocalAudio {
             DateTime.parse(json['downloadedAt']! as String).toUtc(),
         sampleRate: (json['sampleRate'] as num?)?.toInt() ?? 48000,
         channels: (json['channels'] as num?)?.toInt() ?? 2,
+        loudnessLufs: (json['loudnessLufs'] as num?)?.toDouble(),
+        peak: (json['peak'] as num?)?.toDouble(),
         clipStart: json['clipStartMs'] == null
             ? null
             : Duration(milliseconds: (json['clipStartMs']! as num).toInt()),

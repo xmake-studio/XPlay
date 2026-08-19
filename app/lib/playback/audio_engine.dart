@@ -70,10 +70,13 @@ abstract interface class AudioEngine {
 
   Future<void> seek(Duration position);
 
-  /// Sets output level as a linear amplitude in 0..1.
+  /// Sets output level as a linear amplitude.
   ///
-  /// The caller is responsible for applying [VolumeCurve]; the engine takes a
-  /// plain amplitude so it stays free of presentation concerns.
+  /// The caller is responsible for applying [VolumeCurve] *and* the track's own
+  /// loudness match; the engine takes one plain amplitude so it stays free of
+  /// presentation concerns and so the two gains cannot be applied in different
+  /// places and drift. Above 1 is allowed — that is how a quiet track is
+  /// brought up — and the backend clamps to whatever headroom it has.
   Future<void> setAmplitude(double amplitude);
 
   /// Playback rate. Pitch is preserved according to

@@ -10,6 +10,7 @@ import '../../ui/widgets/playlist_artwork.dart';
 import '../../ui/widgets/selection_toolbar.dart';
 import '../../ui/widgets/track_row.dart';
 import '../library/bulk_actions.dart';
+import '../library/collection_screen.dart';
 import '../library/filter_bar.dart';
 import '../library/selection_menu.dart';
 import '../library/track_menu.dart';
@@ -402,6 +403,8 @@ class _TrackList extends ConsumerWidget {
         onTap: () =>
             player.playAll(tracks, startIndex: index, collectionId: playlistId),
         onArtworkTap: () => NowPlayingScreen.open(context),
+        onArtistTap: (artist) =>
+            openCollection(context, ArtistCollection(artist)),
         onMenu: (position) => _openMenu(context, ref, track, position),
         onContextMenu: (position) => _openMenu(context, ref, track, position),
       );

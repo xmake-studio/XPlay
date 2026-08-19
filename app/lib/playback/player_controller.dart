@@ -118,6 +118,10 @@ class PlayerController extends ChangeNotifier {
   /// Turns the loudness match on or off. Takes effect on the spot.
   Future<void> setNormalizeLoudness({required bool enabled}) async {
     _settings.update((current) => current.copyWith(normalizeLoudness: enabled));
+    // Both halves of the match: the measured gain on the track that is
+    // playing, and the realtime filter that stands in for it on the tracks
+    // nobody has measured.
+    await _applyAmplitude();
     await _applyDsp();
   }
 
@@ -137,9 +141,7 @@ class PlayerController extends ChangeNotifier {
   /// [AudioEngine.initialize].
   Future<void> restoreSettings() async {
     final settings = _settings.value;
-    await _engine.setAmplitude(
-      settings.volumeCurve.amplitudeFor(settings.volume),
-    );
+    await _applyAmplitude();
     await _engine.setDsp(
       equalizer: settings.equalizerOrFlat,
       tempo: settings.tempo,
@@ -384,8 +386,39 @@ class PlayerController extends ChangeNotifier {
   Future<void> setVolume(double slider) async {
     final clamped = slider.clamp(0.0, 1.0);
     _settings.update((current) => current.copyWith(volume: clamped));
-    await _engine.setAmplitude(_settings.value.volumeCurve.amplitudeFor(clamped));
+    await _applyAmplitude();
     notifyListeners();
+  }
+
+  /// The level the engine is actually given: the slider, times whatever the
+  /// track that is loaded needs to sit at everyone else's level.
+  ///
+  /// One place rather than at each of the four call sites, because the two
+  /// gains multiply and forgetting one of them somewhere is a volume that
+  /// jumps when an unrelated setting is touched.
+  double get _amplitude {
+    final settings = _settings.value;
+    return settings.volumeCurve.amplitudeFor(settings.volume) *
+        Loudness.amplitudeFor(loudnessGainDb);
+  }
+
+  Future<void> _applyAmplitude() => _engine.setAmplitude(_amplitude);
+
+  /// The loudness match for the track that is loaded, in decibels.
+  ///
+  /// Zero unless the match is on, the file has been measured, and the boost it
+  /// asks for fits under the file's own peak — see [Loudness]. Zero is also
+  /// what every track gets on a build that cannot measure anything, which is
+  /// why the realtime filter is still there behind the same switch.
+  double get loudnessGainDb {
+    if (!_settings.value.normalizeLoudness) return 0;
+    final audio = _currentTrack?.audio;
+    if (audio == null) return 0;
+    return Loudness.safeGainDbFor(
+          measuredLufs: audio.loudnessLufs,
+          peak: audio.peak,
+        ) ??
+        0;
   }
 
   /// Adjusts volume by a step, for keyboard and media-key control.
@@ -394,9 +427,7 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> setVolumeCurveRange(double decibels) async {
     _settings.update((current) => current.copyWith(volumeRangeDb: decibels));
-    await _engine.setAmplitude(
-      _settings.value.volumeCurve.amplitudeFor(_settings.value.volume),
-    );
+    await _applyAmplitude();
     notifyListeners();
   }
 
@@ -596,6 +627,11 @@ class PlayerController extends ChangeNotifier {
     _switching = true;
     try {
       await _engine.load(path, startAt: _clipStart, title: track.title);
+      // Between opening the file and starting it: [_amplitude] reads the
+      // current track, which is now this one, and nothing has come out of the
+      // speakers yet — so the first buffer is already at the right level
+      // rather than a moment of the previous track's correction.
+      await _applyAmplitude();
       // A newer load was asked for while this file was opening. It runs next
       // and will replace what the engine now holds; starting playback here
       // would put a moment of the wrong song out of the speakers first.

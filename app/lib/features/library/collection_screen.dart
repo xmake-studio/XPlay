@@ -9,6 +9,7 @@ import '../../ui/widgets/track_artwork.dart';
 import '../../ui/widgets/track_row.dart';
 import '../../ui/widgets/x_scrollbar.dart';
 import '../player/now_playing_screen.dart';
+import '../player/player_bar.dart';
 import '../playlists/add_to_playlist.dart';
 import 'track_menu.dart';
 
@@ -156,6 +157,14 @@ class CollectionScreen extends ConsumerWidget {
       appBar: AppBar(
         title: Text(collection.name, overflow: TextOverflow.ellipsis),
       ),
+      // The transport, because this page is pushed over the shell and covers
+      // the one down there. Losing it meant that opening an artist from the
+      // song you were listening to took away every control for it — pause
+      // included — until you navigated back out.
+      bottomNavigationBar: const Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [Divider(height: 1), PlayerBar()],
+      ),
       body: tracks.isEmpty
           ? Center(
               child: Padding(
@@ -187,6 +196,12 @@ class CollectionScreen extends ConsumerWidget {
                           isPlaying: player.isPlaying,
                           onTap: () => player.playAll(tracks, startIndex: index),
                           onArtworkTap: () => NowPlayingScreen.open(context),
+                          // A guest on this page's record has a page of their
+                          // own, and this is the shortest way to it.
+                          onArtistTap: (artist) => openCollection(
+                            context,
+                            ArtistCollection(artist),
+                          ),
                           onToggleFavorite: () {
                             ref.read(libraryProvider).setFavorite(
                                   track.id,

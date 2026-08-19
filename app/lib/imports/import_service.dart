@@ -425,6 +425,7 @@ class ImportService {
           : video.ref.clipAt(chapter.start),
       title: parsed.title,
       artist: parsed.artist,
+      featuring: parsed.featuring,
       // Only the in-place split really belongs to the video. A separately
       // sourced track is its own recording, and filing it under the mix's
       // title would put a made-up album on every one of them.
@@ -855,6 +856,7 @@ class ImportService {
       title: title?.trim().isNotEmpty ?? false ? title!.trim() : parsed.title,
       artist:
           artist?.trim().isNotEmpty ?? false ? artist!.trim() : parsed.artist,
+      additionalArtists: parsed.featuring,
       album: album,
       duration: duration,
       source: SourceRef.local,

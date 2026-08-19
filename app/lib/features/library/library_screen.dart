@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,7 +14,9 @@ import '../../ui/widgets/x_scrollbar.dart';
 import '../player/now_playing_screen.dart';
 import '../playlists/add_to_playlist.dart';
 import 'bulk_actions.dart';
+import 'collection_screen.dart';
 import 'filter_bar.dart';
+import 'library_menu.dart';
 import 'selection_menu.dart';
 import 'track_menu.dart';
 
@@ -173,6 +177,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                         onLongPress: () => _startSelecting(index, track.id),
                         onTap: () => player.playAll(tracks, startIndex: index),
                         onArtworkTap: () => NowPlayingScreen.open(context),
+                        onArtistTap: (artist) => openCollection(
+                          context,
+                          ArtistCollection(artist),
+                        ),
                         onToggleFavorite: () {
                           ref.read(libraryProvider).setFavorite(
                                 track.id,
@@ -341,6 +349,12 @@ class _Header extends ConsumerWidget {
             ),
           ],
           const SizedBox(width: XSpace.sm),
+          // The list's own menu. Everything in it is a job about the whole
+          // library — finding the covers that are missing, above all — and
+          // until it existed the only way to ask for one was to tick every row
+          // by hand.
+          _LibraryMenuButton(tracks: tracks, filtered: query.hasFilters,
+              onSelect: onSelect),
           PopupMenuButton<TrackSort>(
             tooltip: 'Sort',
             initialValue: query.sort,
@@ -361,6 +375,68 @@ class _Header extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// The `⋯` beside Sort, anchored so its menu opens beneath it.
+class _LibraryMenuButton extends ConsumerStatefulWidget {
+  const _LibraryMenuButton({
+    required this.tracks,
+    required this.filtered,
+    required this.onSelect,
+  });
+
+  final List<Track> tracks;
+  final bool filtered;
+  final VoidCallback onSelect;
+
+  @override
+  ConsumerState<_LibraryMenuButton> createState() => _LibraryMenuButtonState();
+}
+
+class _LibraryMenuButtonState extends ConsumerState<_LibraryMenuButton> {
+  final GlobalKey _anchor = GlobalKey();
+
+  /// How many tracks the loudness scan still has to do, or zero where it
+  /// cannot be done at all. Asked once, when the button is built, because the
+  /// answer is a COUNT over the library and an await on the audio backend.
+  int _unmeasured = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    final service = ref.read(loudnessProvider);
+    unawaited(
+      service.isSupported.then((supported) {
+        if (!supported || !mounted) return;
+        setState(() => _unmeasured = service.pendingCount);
+      }),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        key: _anchor,
+        // "Library options", not "More": a track row and the player bar both
+        // have a `⋯` called More, and a third one that means something else
+        // entirely would make the name ambiguous — to a reader of the screen
+        // and to a test looking for a button by what it says.
+        tooltip: 'Library options',
+        icon: const Icon(Icons.more_horiz),
+        onPressed: () {
+          final box = _anchor.currentContext?.findRenderObject() as RenderBox?;
+          showLibraryMenu(
+            context,
+            ref,
+            widget.tracks,
+            filtered: widget.filtered,
+            unmeasured: _unmeasured,
+            onSelect: widget.onSelect,
+            position: box == null
+                ? Offset.zero
+                : box.localToGlobal(box.size.bottomLeft(Offset.zero)),
+          );
+        },
+      );
 }
 
 class _EmptyState extends ConsumerWidget {

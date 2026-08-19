@@ -3,6 +3,7 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/formatting.dart';
 import '../../core/theme.dart';
+import 'artist_links.dart';
 import 'context_menu.dart';
 import 'playing_bars.dart';
 import 'track_artwork.dart';
@@ -28,6 +29,7 @@ class TrackRow extends StatelessWidget {
     this.onToggleSelected,
     this.onContextMenu,
     this.onArtworkTap,
+    this.onArtistTap,
     super.key,
   });
 
@@ -54,6 +56,13 @@ class TrackRow extends StatelessWidget {
   /// playing row there is nothing to start, and the cover is the same handle
   /// that opens the full player from the player bar.
   final VoidCallback? onArtworkTap;
+
+  /// Tapping one of the names on the credit line.
+  ///
+  /// Given the name that was clicked rather than the track, because a track
+  /// with a guest on it has more than one artist and the row is the only place
+  /// that knows which of them the pointer was over.
+  final void Function(String artist)? onArtistTap;
 
   /// Replaces the duration column, for screens that need something else there.
   final Widget? trailing;
@@ -141,10 +150,12 @@ class TrackRow extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 1),
-                      Text(
-                        track.displayArtist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                      ArtistLinks(
+                        track: track,
+                        // Not while selecting: there every part of the row
+                        // ticks it, and a link that navigated away instead
+                        // would lose the selection being built.
+                        onTap: selectable ? null : onArtistTap,
                         style: TextStyle(
                           fontSize: 11.5,
                           color: context.colors.textTertiary,

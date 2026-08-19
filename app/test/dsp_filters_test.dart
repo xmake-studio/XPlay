@@ -426,7 +426,15 @@ void main() {
 
     test('clamps out-of-range amplitude', () {
       expect(MediaKitEngine.mpvVolumeFor(-1), 0);
-      expect(MediaKitEngine.mpvVolumeFor(2), closeTo(100, 1e-9));
+      // Not at 1.0 any more: the loudness match has to be able to bring a
+      // quiet track *up*, and mpv's volume is the only place that can happen
+      // on a build with no filters. The ceiling is mpv's own `volume-max`.
+      expect(MediaKitEngine.mpvVolumeFor(1), closeTo(100, 1e-9));
+      expect(MediaKitEngine.mpvVolumeFor(9), closeTo(130, 1e-3));
+      expect(
+        MediaKitEngine.mpvVolumeFor(MediaKitEngine.maxAmplitude),
+        closeTo(130, 1e-3),
+      );
     });
 
     test('a mid-slider setting is audible', () {

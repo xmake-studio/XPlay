@@ -1,5 +1,6 @@
 import 'package:meta/meta.dart';
 
+import 'text_search.dart';
 import 'track.dart';
 
 /// Ordering options for library views.
@@ -98,13 +99,16 @@ class LibraryQuery {
     }
     if (variants.isNotEmpty && !variants.contains(track.variant)) return false;
 
-    final needle = text.trim().toLowerCase();
+    // Folded, not merely lowercased, and on both sides — see [TextSearch.fold].
+    // This is the same comparison the SQL builder makes, which is what keeps a
+    // filtered playlist and the library from disagreeing about a word.
+    final needle = TextSearch.fold(text.trim());
     if (needle.isEmpty) return true;
-    return track.title.toLowerCase().contains(needle) ||
-        track.artist.toLowerCase().contains(needle) ||
-        (track.album?.toLowerCase().contains(needle) ?? false) ||
+    return TextSearch.fold(track.title).contains(needle) ||
+        TextSearch.fold(track.artist).contains(needle) ||
+        TextSearch.fold(track.album ?? '').contains(needle) ||
         track.additionalArtists
-            .any((a) => a.toLowerCase().contains(needle));
+            .any((a) => TextSearch.fold(a).contains(needle));
   }
 
   /// Filters and sorts [tracks].

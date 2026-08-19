@@ -523,6 +523,7 @@ class SoundcloudSource implements TrackSource {
       ),
       title: parsed.title,
       artist: artist,
+      featuring: parsed.featuring,
       duration: duration,
       // `t500x500` is the same image at a usable size; the default is 100px.
       artworkUrl: (json['artwork_url'] as String?)
