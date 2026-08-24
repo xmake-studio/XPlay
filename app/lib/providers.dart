@@ -8,6 +8,7 @@ import 'data/settings/app_settings.dart';
 import 'data/settings/settings_controller.dart';
 import 'data/storage/library_relocator.dart';
 import 'downloads/download_manager.dart';
+import 'imports/browser_bridge.dart';
 import 'imports/import_service.dart';
 import 'imports/spotify_account_service.dart';
 import 'playback/loudness_service.dart';
@@ -87,11 +88,15 @@ void invalidateLibraryFrom(WidgetRef ref) =>
 /// during a transfer, but the value only *changes* when a track gains a file
 /// or gains cover art, a genre or lyrics. Dependents therefore re-query when
 /// something moved and not otherwise.
-final libraryChangedProvider = Provider<(int, int, int)>(
+/// The browser bridge counts as a third: it commits a finished file from below
+/// the widget layer exactly as the queue does, and a track handed over by the
+/// extension has to appear in the library without the user reloading anything.
+final libraryChangedProvider = Provider<(int, int, int, int)>(
   (ref) => (
     ref.watch(libraryRevisionProvider),
     ref.watch(downloadManagerProvider).completions,
     ref.watch(downloadManagerProvider).enrichments,
+    ref.watch(browserBridgeProvider).arrivals,
   ),
 );
 
@@ -130,7 +135,7 @@ class OpenPlaylist {
   const OpenPlaylist({required this.playlist, required this.stamp});
 
   final Playlist? playlist;
-  final (int, int, int) stamp;
+  final (int, int, int, int) stamp;
 
   @override
   bool operator ==(Object other) =>
@@ -264,6 +269,11 @@ final importServiceProvider = Provider<ImportService>(
   (ref) => ref.watch(servicesProvider).imports,
 );
 
+/// The loopback endpoint the browser extension talks to.
+final browserBridgeProvider = ChangeNotifierProvider<BrowserBridge>(
+  (ref) => ref.watch(servicesProvider).bridge,
+);
+
 /// The connected Spotify account, which is the only route to Liked Songs in
 /// the order they were liked.
 ///
@@ -322,7 +332,7 @@ class NowPlaying {
   final Track? track;
 
   /// [libraryChangedProvider] as it stood when [track] was read.
-  final (int, int, int) stamp;
+  final (int, int, int, int) stamp;
 
   @override
   bool operator ==(Object other) =>

@@ -13,6 +13,7 @@ import '../../data/storage/library_relocator.dart';
 import '../../data/storage/media_store.dart';
 import '../../providers.dart';
 import '../../ui/widgets/x_scrollbar.dart';
+import 'browser_extension_section.dart';
 import 'manual_sync_section.dart';
 import 'sync_section.dart';
 import 'youtube_section.dart';
@@ -129,6 +130,10 @@ class SettingsScreen extends ConsumerWidget {
         // ---- YouTube ------------------------------------------------------
         const _SectionTitle('YouTube'),
         const _Card(child: YoutubeSection()),
+
+        // ---- Browser extension --------------------------------------------
+        const _SectionTitle('Browser extension'),
+        const _Card(child: BrowserExtensionSection()),
 
         // ---- Playback -----------------------------------------------------
         const _SectionTitle('Playback'),

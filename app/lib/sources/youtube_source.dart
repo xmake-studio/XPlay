@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
@@ -9,9 +10,12 @@ import 'package:xplay_core/xplay_core.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 
 import '../core/app_log.dart';
+import 'proxy_client.dart';
 import 'source_models.dart';
 import 'title_parser.dart';
 import 'track_source.dart';
+import 'youtube_hls.dart';
+import 'youtube_sabr.dart';
 import 'youtube_session.dart';
 
 /// YouTube, via a pure-Dart extractor.
@@ -37,15 +41,40 @@ import 'youtube_session.dart';
 ///    had been transferred. [_manifest] passes `requireWatchPage: false`, and
 ///    the InnerTube player endpoint answers happily without it.
 ///
-///  * The player endpoint still hands stream URLs to the phone and tablet
-///    clients, but those URLs now serve roughly the first megabyte and answer
-///    403 to every byte range past it, unless the request carries a
-///    proof-of-origin token this app has no way to mint. That is a nasty shape
-///    of bug: a test that reads a short prefix passes, and every real download
-///    of the same video dies a second later. The headset client
-///    (`ANDROID_VR`) is the one whose URLs still serve a whole file, and it
-///    only answers at all when the player request carries a visitor id — which
-///    is why [_visitorId] exists.
+///  * The player endpoint still hands out stream URLs, but from an address
+///    YouTube has decided about, those URLs serve 1,048,576 bytes and answer
+///    403 to everything past it. That is a nasty shape of bug: a test that
+///    reads a short prefix passes, and every real download of the same video
+///    dies a second later. The headset client (`ANDROID_VR`) is the one that
+///    answers at all, and it only does so when the player request carries a
+///    visitor id — which is why [_visitorId] exists.
+///
+///  * The version that client claims goes stale, and does not fail as a
+///    version problem. A retired build is answered with `LOGIN_REQUIRED` —
+///    "sign in to confirm you're not a bot" — for every video, which is
+///    exactly what a blocked address looks like. See [_headsetVersion]; it is
+///    the first thing to check when everything stops at once.
+///
+/// ## The budget, and the way around it
+///
+/// The megabyte above is not a limit on how much one request may ask for, nor
+/// is it spent per URL or per visitor id: walking the file in smaller windows,
+/// re-resolving a fresh URL for every window, and minting a new identity
+/// alongside each one were all measured, and all three stop at the same byte.
+/// It is a budget of delivered bytes per video, per address, and nothing a
+/// client can do resets it.
+///
+/// What is not under it is HLS. The same audio, cut into a few dozen segments
+/// of a few hundred kilobytes, transfers whole and at full speed from the same
+/// refused address — so when the probe at resolve time finds the budget in
+/// force, [resolveStreams] returns the playlist renditions instead and
+/// [download] reads them a segment at a time. See `youtube_hls.dart`.
+///
+/// Not every video is offered HLS, and for one that is not there may be no
+/// route left at all from a refused address; yt-dlp cannot fetch those from
+/// here either. That case ends in [SourceFailure.verificationRequired], which
+/// names the address rather than blaming the extractor, because the two want
+/// completely different things from the user.
 ///
 /// ## Signing in
 ///
@@ -63,9 +92,21 @@ import 'youtube_session.dart';
 /// session that turns out not to serve whole files must not cost the user the
 /// path that already worked.
 class YoutubeSource implements AudioSource {
-  YoutubeSource({http.Client? httpClient, YoutubeSessionStore? sessions})
-      : _injectedHttp = httpClient,
-        _sessions = sessions;
+  YoutubeSource({
+    http.Client? httpClient,
+    YoutubeSessionStore? sessions,
+    ProxyConfig? proxy,
+    SabrSessionStore? sabrSessions,
+  })  : _injectedHttp = httpClient,
+        _sessions = sessions,
+        _proxy = proxy,
+        _sabrSessions = sabrSessions;
+
+  /// Playback sessions handed over by a browser, or null on an install that
+  /// has never been given one. See [SabrSessionStore]: this is what turns a
+  /// refused address back into a working one for every video rather than the
+  /// few that offer a playlist.
+  final SabrSessionStore? _sabrSessions;
 
   static const String _tag = 'youtube';
 
@@ -86,15 +127,31 @@ class YoutubeSource implements AudioSource {
   /// whoever passed it in owns it.
   final http.Client? _injectedHttp;
 
+  /// Where YouTube's traffic goes out, or null for the ordinary connection.
+  ///
+  /// See [ProxyConfig] for why an exit address is the one thing that reopens a
+  /// refused network. Applied to *both* clients below rather than only to the
+  /// one that reads bytes: a manifest resolved from the blocked address hands
+  /// back URLs that are already refusals, so resolving and reading have to
+  /// leave from the same place or the detour buys nothing.
+  final ProxyConfig? _proxy;
+
   http.Client? _ownHttp;
 
   /// Used for the visitor-id lookup and for reading stream bytes. Kept apart
   /// from the extractor's own client because these requests are ours.
-  http.Client get _http => _injectedHttp ?? (_ownHttp ??= http.Client());
+  http.Client get _http =>
+      _injectedHttp ?? (_ownHttp ??= proxiedClient(_proxy));
 
   yt.YoutubeExplode? _client;
 
-  yt.YoutubeExplode get _yt => _client ??= yt.YoutubeExplode();
+  http.Client? _extractorHttp;
+
+  yt.YoutubeExplode get _yt => _client ??= yt.YoutubeExplode(
+        httpClient: yt.YoutubeHttpClient(
+          _extractorHttp = proxiedClient(_proxy),
+        ),
+      );
 
   @override
   String get key => 'youtube';
@@ -457,7 +514,7 @@ class YoutubeSource implements AudioSource {
   Future<List<StreamCandidate>> resolveStreams(SourceRef ref) =>
       _guard('find audio for this video', () async {
         final audio = await _audioStreams(ref);
-        return [
+        final direct = [
           for (final stream in audio)
             StreamCandidate(
               url: stream.url.toString(),
@@ -474,7 +531,302 @@ class YoutubeSource implements AudioSource {
               providerTag: stream.tag.toString(),
             ),
         ];
+
+        // Answered here rather than when the transfer hits the wall, because
+        // the candidate is what decides the file's extension and what the
+        // library records as the track's codec and bitrate. Swapping the
+        // bytes underneath a chosen candidate would file AAC in a `.webm` and
+        // claim it was Opus.
+        if (await _underBudget(direct)) return direct;
+
+        // The playlist first, and ahead of hunting for a progressive format
+        // that still works, because it is the only route measured to deliver a
+        // whole file every time from an address in this state. The hunt below
+        // is a guess by comparison: the budget's exact shape resisted every
+        // cheap probe tried against it, so a format that answers one request
+        // is not a promise about the next thirty.
+        final viaPlaylist = await _hlsCandidates(ref);
+        if (viaPlaylist.isNotEmpty) {
+          log.info(
+            _tag,
+            'progressive streams capped; '
+            'using ${viaPlaylist.length} HLS audio rendition(s)',
+          );
+          return viaPlaylist;
+        }
+
+        final servable = await _servableDirect(direct);
+        if (servable.isNotEmpty) {
+          log.info(
+            _tag,
+            'no HLS audio; ${servable.length} progressive format(s) may still '
+            'serve whole files',
+          );
+          return servable;
+        }
+
+        // Nothing on offer works. The full list is still the honest answer,
+        // and the transfer reports the budget in its own words.
+        log.debug(_tag, 'every stream capped and no HLS audio offered');
+        return direct;
       });
+
+  // ------------------------------------------------------ the 1 MB ceiling
+
+  /// How much of a video's audio a refused address is allowed.
+  ///
+  /// One mebibyte, and the shape of the limit is worth being precise about
+  /// because three plausible readings of it are all wrong:
+  ///
+  ///  * It is not a limit on how large a single range may be. Walking the file
+  ///    in 512 KB, 128 KB or 64 KB windows stops at exactly the same byte as
+  ///    walking it in one — 1,048,576 — just after more requests.
+  ///  * It is not spent per URL. Re-resolving a fresh URL for every window,
+  ///    which is the obvious workaround, was refused on the second window.
+  ///  * It is not spent per identity. Minting a new visitor id alongside every
+  ///    fresh URL was refused on the second window too.
+  ///
+  /// What it actually is: a budget of delivered bytes per video, per address,
+  /// which nothing available to a client resets. That is why the answer is a
+  /// different protocol rather than a cleverer request.
+  static const int _capBytes = 1024 * 1024;
+
+  /// Whether the stream this app would actually take is free of the budget.
+  ///
+  /// Asked per video rather than once per process, because the budget is
+  /// applied per video and genuinely differs between two videos fetched from
+  /// the same address in the same second — measured on 2026-08-20, one song
+  /// served its whole 3.3 MB while another was cut off at a megabyte. An
+  /// answer cached across videos would send half of them down the wrong path.
+  ///
+  /// The canary is the best Opus stream, not the largest one, and the
+  /// difference is the whole trick. Sorting by size puts a multichannel stream
+  /// first, and multichannel is exactly what tends to escape the budget:
+  /// probing it comes back healthy, the video is declared fine, and the picker
+  /// then chooses the Opus stream that is still refused. Asking about the
+  /// stream we mean to take is the only question whose answer is worth
+  /// anything.
+  ///
+  /// Costs one request per resolve, and on a healthy connection that request
+  /// is cancelled the moment its status arrives.
+  Future<bool> _underBudget(List<StreamCandidate> direct) async {
+    // A stream that ends before the ceiling can never meet it, so a video made
+    // only of those needs no probing at all.
+    final large = direct.where((c) => c.sizeBytes > _capBytes).toList();
+    if (large.isEmpty) return true;
+
+    large.sort((a, b) => b.bitrateKbps.compareTo(a.bitrateKbps));
+    final canary = large.firstWhere(
+      (c) => c.codec == AudioCodec.opus,
+      orElse: () => large.first,
+    );
+
+    // A probe that could not reach YouTube says nothing about the budget, and
+    // guessing "capped" would send a healthy connection down the AAC path for
+    // no reason.
+    return await _probeOverBudget(canary) != true;
+  }
+
+  /// The progressive formats that might still serve a whole file.
+  ///
+  /// A last resort, reached only when the video offers no playlist audio. The
+  /// budget does not fall on every format evenly — on one video the Opus and
+  /// stereo AAC streams were all refused past a megabyte while the
+  /// multichannel ones were not — so there is sometimes a format left that
+  /// works, and returning the whole refused list instead would guarantee
+  /// failure.
+  ///
+  /// "Might" is doing real work in that sentence. The probe below asks each
+  /// format one question, and a format that answers it is not thereby promised
+  /// to survive thirty more requests; the budget's exact shape defeated every
+  /// cheap probe tried against it. This narrows the field rather than settling
+  /// it, which is why it sits behind the playlist path rather than in front.
+  Future<List<StreamCandidate>> _servableDirect(
+    List<StreamCandidate> direct,
+  ) async {
+    final servable = <StreamCandidate>[
+      // Anything under the ceiling is fine by definition and costs no probe.
+      ...direct.where((c) => c.sizeBytes <= _capBytes),
+    ];
+    final large = direct.where((c) => c.sizeBytes > _capBytes).toList()
+      ..sort((a, b) => b.bitrateKbps.compareTo(a.bitrateKbps));
+
+    for (final candidate in large) {
+      if (await _probeOverBudget(candidate) == false) servable.add(candidate);
+    }
+    return servable;
+  }
+
+  /// How much a probe asks for: a quarter megabyte more than the budget.
+  ///
+  /// The size is the entire point. A request that fits inside the budget is
+  /// answered normally whether or not a budget exists, so it cannot tell the
+  /// two apart; one that overruns it is refused outright, before a byte moves.
+  static const int _probeBytes = _capBytes + 256 * 1024;
+
+  /// Whether [candidate] is under the budget, by asking for more than the
+  /// budget allows and reading only the answer.
+  ///
+  /// Two more obvious probes were tried first and both lie:
+  ///
+  ///  * A small read from just past the ceiling comes back 206 on a fresh URL
+  ///    even for a capped video, because almost none of the budget is spent
+  ///    yet. It reports every capped video as healthy.
+  ///  * A small read of the file's *tail* comes back 403 for every format of
+  ///    some videos, including the formats that then download in full. It
+  ///    reports every format as capped and throws away the working ones.
+  ///
+  /// Asking for more than the budget allows is the only probe that matched
+  /// what the transfer goes on to do, on every video tried: on one, it refused
+  /// itags 139, 140, 249 and 251 and allowed 256, 258, 328 and 380 — which is
+  /// exactly the split the full downloads showed.
+  ///
+  /// The response body is never read. The status is decided by the request, so
+  /// cancelling as soon as it arrives leaves a healthy stream costing a socket
+  /// and whatever was already in flight rather than the megabyte and a quarter
+  /// that was asked for.
+  ///
+  /// Returns null for any other answer: a timeout, a dropped socket or a 5xx
+  /// is a fact about the network, not about the budget.
+  Future<bool?> _probeOverBudget(StreamCandidate candidate) async {
+    final end = math.min(_probeBytes, candidate.sizeBytes) - 1;
+    try {
+      final request = http.Request('GET', Uri.parse(candidate.url))
+        ..headers['Range'] = 'bytes=0-$end'
+        ..headers['User-Agent'] = _headsetUserAgent;
+      final response =
+          await _http.send(request).timeout(const Duration(seconds: 20));
+      // Cancelled rather than drained: see above.
+      await response.stream.listen(null).cancel();
+      if (response.statusCode == 206 || response.statusCode == 200) return false;
+      if (response.statusCode == 403) return true;
+      return null;
+    } on Object catch (error) {
+      log.debug(_tag, 'budget probe failed: $error');
+      return null;
+    }
+  }
+
+  // ------------------------------------------------------------------- HLS
+
+  /// Marks a candidate as one of the playlist renditions.
+  ///
+  /// [download] has only the candidate to go on, and the two paths read their
+  /// URLs in completely different ways — one is a byte range against a media
+  /// file, the other a playlist of several dozen segments. The prefix is what
+  /// tells them apart.
+  static const String _hlsTagPrefix = 'hls:';
+
+  /// The playlist renditions for [ref], for a test that wants this path
+  /// specifically rather than whichever one the probe chooses today.
+  ///
+  /// Which route [resolveStreams] takes depends on a budget YouTube applies
+  /// per video and changes its mind about, so a test that simply resolves and
+  /// hopes to exercise the playlist path is a test that passes or fails on the
+  /// weather.
+  @visibleForTesting
+  Future<List<StreamCandidate>> playlistCandidates(SourceRef ref) =>
+      _guard('find audio for this video', () => _hlsCandidates(ref));
+
+  /// The audio-only renditions for [ref], as downloadable candidates.
+  ///
+  /// Empty when this video offers no HLS audio, which is the answer for a few
+  /// uploads and always the answer for a live stream.
+  Future<List<StreamCandidate>> _hlsCandidates(SourceRef ref) async {
+    final master = await _hlsMaster(ref.baseId);
+    if (master == null) return const [];
+
+    final renditions = parseAudioRenditions(master);
+    final out = <StreamCandidate>[];
+    for (final rendition in renditions) {
+      final bytes = rendition.sizeBytes;
+      final kbps = rendition.bitrateKbps;
+      // Without a declared length the download screen would be guessing, and
+      // the transfer would have nothing to verify itself against.
+      if (bytes == null || kbps == null) continue;
+      out.add(
+        StreamCandidate(
+          url: rendition.playlistUrl,
+          // Both renditions YouTube offers here are AAC: itag 233 is HE-AAC
+          // around 48 kbps, itag 234 is AAC-LC around 128.
+          codec: AudioCodec.aac,
+          bitrateKbps: kbps,
+          sizeBytes: bytes,
+          // Segments are a raw ADTS elementary stream once their ID3 tags come
+          // off, so the concatenation really is a `.aac` file.
+          container: 'aac',
+          // Measured off the frame headers YouTube writes: AAC-LC at 44.1 kHz,
+          // stereo, rather than the 48 kHz its Opus is always at.
+          sampleRate: 44100,
+          // The playlist URL carries the exact audio length in its `sgoap`
+          // segment, and stripping the ID3 tags lands on it precisely.
+          isSizeExact: true,
+          providerTag: '$_hlsTagPrefix${rendition.itag}',
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// The HLS master playlist for [videoId], or null if none is offered.
+  ///
+  /// Asked of the phone client specifically. The headset client this file
+  /// otherwise prefers does not return `hlsManifestUrl` at all, and the TV
+  /// client is refused outright on a network in this state — the phone client
+  /// is the one that still hands over a playlist, and it does so even while
+  /// the progressive URLs in the same response are capped.
+  Future<String?> _hlsMaster(String videoId) async {
+    final response = await _http
+        .post(
+          Uri.parse(_playerEndpoint),
+          headers: const {
+            'Content-Type': 'application/json',
+            'User-Agent': _phoneUserAgent,
+          },
+          body: jsonEncode({
+            'context': {'client': _phoneContext},
+            'videoId': videoId,
+            'contentCheckOk': true,
+            'racyCheckOk': true,
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+
+    if (response.statusCode != 200) {
+      log.debug(_tag, 'phone client answered ${response.statusCode} for HLS');
+      return null;
+    }
+
+    final root = jsonDecode(response.body) as Map<String, Object?>;
+    final streaming = root['streamingData'] as Map<String, Object?>?;
+    final url = streaming?['hlsManifestUrl'] as String?;
+    if (url == null) return null;
+
+    final master = await _http
+        .get(Uri.parse(url), headers: const {'User-Agent': _phoneUserAgent})
+        .timeout(const Duration(seconds: 20));
+    if (master.statusCode != 200) {
+      log.debug(_tag, 'master playlist answered ${master.statusCode}');
+      return null;
+    }
+    return master.body;
+  }
+
+  /// The iPhone YouTube app, which is what the playlist path asks as.
+  static const String _phoneUserAgent =
+      'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+
+  static const Map<String, Object?> _phoneContext = {
+    'clientName': 'IOS',
+    'clientVersion': '20.11.6',
+    'deviceMake': 'Apple',
+    'deviceModel': 'iPhone16,2',
+    'osName': 'iPhone',
+    'osVersion': '18.3.2.22D82',
+    'hl': 'en',
+    'timeZone': 'UTC',
+    'utcOffsetMinutes': 0,
+  };
 
   Future<List<yt.AudioOnlyStreamInfo>> _audioStreams(SourceRef ref) async {
     // baseId, not id: a chapter's id carries a `#start` suffix that only
@@ -526,6 +878,10 @@ class YoutubeSource implements AudioSource {
       final clients = <yt.YoutubeApiClient>[
         if (_signedIn) _sessionClient(),
         await _headsetClient(),
+        // The second pin, for the week the first one is retired. See
+        // [_headsetFallbackVersion]: a stale version is refused as a bot
+        // check, so without this the whole feature waits on a code change.
+        await _headsetClient(version: _headsetFallbackVersion),
         if (attempt > 1) ...[
           yt.YoutubeApiClient.androidSdkless,
           yt.YoutubeApiClient.ios,
@@ -550,11 +906,44 @@ class YoutubeSource implements AudioSource {
 
   // ------------------------------------------------------------- api clients
 
+  /// The Oculus app version the headset client claims to be.
+  ///
+  /// Pinned, and it goes stale — which is worth knowing because of how the
+  /// staleness presents. YouTube retires a client version rather than
+  /// deprecating it, and a retired one is not refused politely: the player
+  /// endpoint answers `LOGIN_REQUIRED` with "sign in to confirm you're not a
+  /// bot", for every video, from an address that has downloaded nothing. That
+  /// is indistinguishable from a blocked network, and it sends whoever is
+  /// looking into it straight past the one line that actually needs changing.
+  ///
+  /// Measured on 2026-08-20, from one address within the same minute:
+  /// 1.62.27 and 1.63.29 were refused for every video tried, while 1.65.10 and
+  /// 1.68.32 answered with a full stream list for the same videos. Nothing
+  /// about the request differed but this string.
+  ///
+  /// So: if resolving starts failing everywhere at once while search and the
+  /// website still work, check this before anything else. Bumping it is the
+  /// usual fix, and [_headsetFallbackVersion] exists so that one stale pin
+  /// costs a retry rather than the feature.
+  static const String _headsetVersion = '1.65.10';
+
+  /// A second version to try when [_headsetVersion] is refused.
+  ///
+  /// Two pins that were minted months apart are unlikely to be retired in the
+  /// same week, so this turns "downloads stopped overnight" into "downloads
+  /// are one round trip slower until someone updates the constant".
+  static const String _headsetFallbackVersion = '1.68.32';
+
   /// Oculus build string. YouTube matches on it, so it travels with the
-  /// player request and is not a decoration.
-  static const String _headsetUserAgent =
-      'com.google.android.apps.youtube.vr.oculus/1.62.27 '
+  /// player request and is not a decoration. Built from the version above so
+  /// the two cannot drift apart — a header advertising one build while the
+  /// context claims another is its own kind of refusal.
+  static String _headsetUserAgentFor(String version) =>
+      'com.google.android.apps.youtube.vr.oculus/$version '
       '(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+
+  static final String _headsetUserAgent =
+      _headsetUserAgentFor(_headsetVersion);
 
   static const String _playerEndpoint =
       'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
@@ -565,23 +954,31 @@ class YoutubeSource implements AudioSource {
   /// streams are always asked for as the same client. Asking as two different
   /// clients is how the app ended up able to download a video it claimed did
   /// not exist.
-  static Map<String, Object?> _headsetContext(String? visitorId) => {
+  static Map<String, Object?> _headsetContext(
+    String? visitorId, {
+    String version = _headsetVersion,
+  }) =>
+      {
         'clientName': 'ANDROID_VR',
-        'clientVersion': '1.62.27',
+        'clientVersion': version,
         'deviceMake': 'Oculus',
         'deviceModel': 'Quest 3',
         'osName': 'Android',
         'osVersion': '12L',
         'androidSdkVersion': 32,
-        'userAgent': _headsetUserAgent,
+        'userAgent': _headsetUserAgentFor(version),
         'visitorData': ?visitorId,
         'hl': 'en',
         'timeZone': 'UTC',
         'utcOffsetMinutes': 0,
       };
 
-  static Map<String, String> _headsetHeaders(String? visitorId) => {
-        'User-Agent': _headsetUserAgent,
+  static Map<String, String> _headsetHeaders(
+    String? visitorId, {
+    String version = _headsetVersion,
+  }) =>
+      {
+        'User-Agent': _headsetUserAgentFor(version),
         'X-Goog-Visitor-Id': ?visitorId,
       };
 
@@ -683,16 +1080,18 @@ class YoutubeSource implements AudioSource {
   }
 
   /// The InnerTube client whose stream URLs still serve whole files.
-  Future<yt.YoutubeApiClient> _headsetClient() async {
+  Future<yt.YoutubeApiClient> _headsetClient({
+    String version = _headsetVersion,
+  }) async {
     final visitorId = await _visitorData();
     return yt.YoutubeApiClient(
       {
-        'context': {'client': _headsetContext(visitorId)},
+        'context': {'client': _headsetContext(visitorId, version: version)},
         'contentCheckOk': true,
         'racyCheckOk': true,
       },
       _playerEndpoint,
-      headers: _headsetHeaders(visitorId),
+      headers: _headsetHeaders(visitorId, version: version),
     );
   }
 
@@ -761,7 +1160,7 @@ class YoutubeSource implements AudioSource {
       final response = await _http
           .get(
             Uri.parse('https://www.youtube.com/sw.js_data'),
-            headers: const {
+            headers: {
               'User-Agent': _headsetUserAgent,
               'Content-Type': 'application/json',
             },
@@ -822,13 +1221,48 @@ class YoutubeSource implements AudioSource {
   /// Concurrency belongs one level up, across tracks, where the queue already
   /// puts it: six tracks at once, each walking its own file in order, moved
   /// 62 MB in 14 seconds without a single refusal.
-  static const int _windowBytes = 8 * 1024 * 1024;
+  /// ## Why it came down from eight megabytes
+  ///
+  /// Eight was chosen against a ten-megabyte ceiling that is no longer the
+  /// binding one. Some streams now refuse an oversized range outright, before
+  /// a byte moves, and refuse it at byte zero: measured on 2026-08-20, one
+  /// format answered a 1 MB range with 206 and the identical request at 2 MB
+  /// and 4 MB with 403. An eight-megabyte first window therefore turned a
+  /// stream that would have transferred into one that failed immediately, and
+  /// failed in the shape that reads as "this address is blocked".
+  ///
+  /// A megabyte is also what YouTube's own player asks for, costs nine round
+  /// trips on a ten-minute Opus file rather than two, and is nowhere near the
+  /// bottleneck: the playlist path moves a megabyte a second in segments of
+  /// about a tenth that size.
+  static const int _windowBytes = 1024 * 1024;
 
   /// How many times a refused window may be answered with a fresh URL.
   static const int _maxUrlRefreshes = 3;
 
   @override
   Stream<List<int>> download(SourceRef ref, StreamCandidate stream) async* {
+    // A playlist rendition is read as segments rather than as byte ranges;
+    // see [_hlsTagPrefix].
+    if (stream.providerTag?.startsWith(_hlsTagPrefix) ?? false) {
+      yield* _readPlaylist(ref, stream);
+      return;
+    }
+
+    // A browser-supplied session, when there is one, is preferred over the
+    // ranged reader for the same stream. It delivers the identical itag —
+    // same codec, same container, same byte count — so nothing the library
+    // records about the track changes; the only difference is that it is not
+    // stopped at a megabyte.
+    final itag = int.tryParse(stream.providerTag ?? '');
+    if (itag != null) {
+      final playback = await _sabrSessions?.obtain(ref.baseId);
+      if (playback != null) {
+        yield* _readSabr(ref, stream, playback, itag);
+        return;
+      }
+    }
+
     final info = await _guard(
       'prepare this download',
       () async {
@@ -892,8 +1326,8 @@ class YoutubeSource implements AudioSource {
       if (response.statusCode == 403 || response.statusCode == 410) {
         await response.stream.drain<void>();
 
-        // ...and they are also what a capped URL looks like, which no number
-        // of fresh URLs fixes. Told apart before spending them: see
+        // ...and they are also what the budget looks like, which no number of
+        // fresh URLs fixes. Told apart before spending them: see
         // [_servesOnlyPreface].
         if (response.statusCode == 403 &&
             position == 0 &&
@@ -908,6 +1342,20 @@ class YoutubeSource implements AudioSource {
         }
 
         if (refreshes++ >= _maxUrlRefreshes) {
+          // Stopping at the budget is not the extractor being broken, and
+          // saying so sends the user to look for an app update that will not
+          // help. A transfer that got exactly this far and no further is the
+          // address being asked to prove itself — the same refusal the probe
+          // at resolve time looks for, arriving later because this video had
+          // no playlist to fall back to.
+          if (position <= _capBytes) {
+            throw SourceFailure.verificationRequired(
+              title: ref.baseId,
+              cause: 'YouTube served $position bytes of $total and then '
+                  'refused byte range $position-$end, across $refreshes fresh '
+                  'URLs',
+            );
+          }
           throw SourceFailure.extractorBroken(
             source: 'YouTube',
             cause: 'refused byte range $position-$end after '
@@ -1028,6 +1476,265 @@ class YoutubeSource implements AudioSource {
         },
       );
 
+  // --------------------------------------------------- reading through SABR
+
+  /// How many answers a transfer may take before giving up.
+  ///
+  /// One answer carries roughly half a megabyte, so a seventy-minute upload
+  /// takes a little over two hundred. Twice that leaves room for the repeats a
+  /// stalled walk costs without letting a broken session spin forever.
+  static const int _maxSabrRequests = 600;
+
+  /// How many answers in a row may add nothing before the walk is abandoned.
+  static const int _maxSabrStalls = 8;
+
+  /// Reads [stream] through the playback session, whole.
+  ///
+  /// The walk is driven by the timeline the segments carry rather than by
+  /// scaling bytes against the runtime. That distinction is the difference
+  /// between this working and stopping at nine percent: audio is not a
+  /// constant number of bytes per second, so a byte-derived estimate drifts
+  /// until every answer arrives ending exactly where the last one did.
+  Stream<List<int>> _readSabr(
+    SourceRef ref,
+    StreamCandidate stream,
+    SabrSession session,
+    int itag,
+  ) async* {
+    final total = stream.sizeBytes;
+    final assembler = SabrAssembler();
+
+    Future<SabrResponse> ask(SabrFormat format, int atMs) async {
+      final response = await _http
+          .post(
+            Uri.parse(session.playbackUrl),
+            headers: const {'Content-Type': 'application/x-protobuf'},
+            body: buildSabrRequest(
+              session: session,
+              format: format,
+              atMs: atMs,
+            ),
+          )
+          .timeout(const Duration(seconds: 60));
+      return readSabrResponse(response.bodyBytes, itag: itag);
+    }
+
+    // The opening answer names the format properly and carries the
+    // initialisation segment. That segment is sent once per session, so
+    // dropping this answer and asking again yields every byte except the
+    // first, which reassembles into nothing at all.
+    final opening = await _guard(
+      'start this download',
+      () => ask(SabrFormat(itag: itag, lastModified: 0), 0),
+    );
+
+    final format = opening.format;
+    if (format == null || opening.error != null) {
+      _sabrSessions?.forget(ref.baseId);
+      throw SourceFailure.verificationRequired(
+        title: ref.baseId,
+        cause: 'the browser session for this video is no longer accepted'
+            '${opening.error == null ? '' : ' (${opening.error})'}',
+      );
+    }
+
+    final durationMs = opening.durationMs ?? 0;
+    var segmentMs = opening.segmentMs ?? 16000;
+    var servedUntilMs = opening.servedUntilMs ?? 0;
+
+    for (final chunk in opening.chunks) {
+      for (final ready in assembler.add(chunk)) {
+        yield ready;
+      }
+    }
+
+    var requests = 0;
+    var stalls = 0;
+
+    while (assembler.contiguous < total && requests < _maxSabrRequests) {
+      final seek = stalls == 0
+          ? servedUntilMs
+          : sabrSeekFor(
+              have: assembler.contiguous,
+              totalBytes: total,
+              durationMs: durationMs,
+              segmentMs: segmentMs,
+              attempt: stalls,
+            );
+
+      final answer = await _guard('read this download', () => ask(format, seek));
+      requests++;
+      if (answer.segmentMs != null) segmentMs = answer.segmentMs!;
+      if (answer.servedUntilMs != null &&
+          answer.servedUntilMs! > servedUntilMs) {
+        servedUntilMs = answer.servedUntilMs!;
+      }
+
+      final before = assembler.contiguous;
+      for (final chunk in answer.chunks) {
+        for (final ready in assembler.add(chunk)) {
+          yield ready;
+        }
+      }
+
+      if (assembler.contiguous == before) {
+        if (++stalls > _maxSabrStalls) {
+          throw NetworkFailure.timeout(
+            what: 'The download',
+            cause: 'YouTube stopped sending data at ${assembler.contiguous} '
+                'of $total bytes',
+          );
+        }
+      } else {
+        stalls = 0;
+      }
+    }
+
+    if (assembler.contiguous < total) {
+      throw NetworkFailure.timeout(
+        what: 'The download',
+        cause: 'gave up after $requests requests with '
+            '${assembler.contiguous} of $total bytes',
+      );
+    }
+  }
+
+  // ----------------------------------------------------- reading a playlist
+
+  /// Reads an HLS audio rendition: fetch the media playlist, then walk its
+  /// segments in order, stripping each one's ID3 tag as it goes.
+  ///
+  /// No byte ranges anywhere. A segment is a few hundred kilobytes and is
+  /// fetched whole, which is the entire reason this path works from an address
+  /// the ranged one is refused from — see `youtube_hls.dart`.
+  ///
+  /// Sequential, for the reason [_windowBytes] gives at length about the other
+  /// path: parallel requests against one video's media have repeatedly cost
+  /// the visitor id, and a sequential walk of segments already ran at better
+  /// than a megabyte a second.
+  Stream<List<int>> _readPlaylist(SourceRef ref, StreamCandidate stream) async* {
+    final segments = await _guard(
+      'read this audio playlist',
+      () async {
+        var playlist = await _fetchPlaylist(stream.url);
+        // Playlist URLs expire. When this one has, the whole master is worth
+        // re-resolving: the segment URLs inside it have expired with it, so
+        // retrying the same playlist would only fail again more slowly.
+        playlist ??= await _refreshedPlaylist(ref, stream);
+        if (playlist == null) {
+          throw SourceFailure.extractorBroken(
+            source: 'YouTube',
+            cause: 'the audio playlist for ${ref.baseId} could not be read',
+          );
+        }
+        final found = parseSegments(playlist);
+        if (found.isEmpty) {
+          throw SourceFailure.noAudioStream(title: ref.baseId);
+        }
+        return found;
+      },
+    );
+
+    var checkedShape = false;
+
+    for (var index = 0; index < segments.length; index++) {
+      final bytes = await _guard(
+        'read this audio playlist',
+        () => _fetchSegment(segments[index], index, segments.length),
+      );
+
+      final audio = stripId3(bytes);
+      if (audio.isEmpty) continue;
+
+      // Checked once, on the first segment that carries anything. The
+      // concatenate-and-done approach is only correct because these segments
+      // are a raw AAC elementary stream; if YouTube ever serves a transport
+      // stream here instead, appending it to a `.aac` would produce a file
+      // that looks downloaded and plays as noise. Better to say so.
+      if (!checkedShape) {
+        checkedShape = true;
+        if (!looksLikeAdts(audio)) {
+          throw SourceFailure.extractorBroken(
+            source: 'YouTube',
+            cause: looksLikeTransportStream(audio)
+                ? 'the audio playlist served MPEG-TS segments, which this '
+                    'build cannot turn into a file without demuxing them'
+                : 'the audio playlist served segments that are not ADTS AAC',
+          );
+        }
+      }
+
+      yield audio;
+    }
+  }
+
+  /// Fetches a media playlist, or null when it has expired.
+  Future<String?> _fetchPlaylist(String url) async {
+    try {
+      final response = await _http
+          .get(Uri.parse(url), headers: const {'User-Agent': _phoneUserAgent})
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode == 200) return response.body;
+      log.debug(_tag, 'media playlist answered ${response.statusCode}');
+      return null;
+    } on Object catch (error) {
+      log.debug(_tag, 'media playlist fetch failed: $error');
+      return null;
+    }
+  }
+
+  /// Resolves the master again and returns the playlist for the same itag.
+  Future<String?> _refreshedPlaylist(
+    SourceRef ref,
+    StreamCandidate stream,
+  ) async {
+    final itag = stream.providerTag?.substring(_hlsTagPrefix.length);
+    final master = await _hlsMaster(ref.baseId);
+    if (master == null) return null;
+
+    final renditions = parseAudioRenditions(master);
+    if (renditions.isEmpty) return null;
+    final match = renditions.firstWhere(
+      (rendition) => rendition.itag == itag,
+      orElse: () => renditions.first,
+    );
+    return _fetchPlaylist(match.playlistUrl);
+  }
+
+  /// One segment, with a couple of retries.
+  ///
+  /// Retried rather than failed on, because a download here is several dozen
+  /// requests rather than a handful, and one dropped socket two thirds of the
+  /// way through a song should not cost the whole transfer.
+  Future<Uint8List> _fetchSegment(String url, int index, int total) async {
+    Object? lastError;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final response = await _http
+            .get(Uri.parse(url), headers: const {'User-Agent': _phoneUserAgent})
+            .timeout(const Duration(seconds: 45));
+        if (response.statusCode == 200 || response.statusCode == 206) {
+          return response.bodyBytes;
+        }
+        if (response.statusCode == 429) {
+          throw const RateLimitFailure(service: 'YouTube');
+        }
+        lastError = HttpException(
+          'segment ${index + 1} of $total answered ${response.statusCode}',
+          uri: Uri.parse(url),
+        );
+      } on RateLimitFailure {
+        rethrow;
+      } on Object catch (error) {
+        lastError = error;
+      }
+    }
+    throw NetworkFailure.timeout(
+      what: 'The download',
+      cause: lastError ?? 'segment ${index + 1} of $total could not be read',
+    );
+  }
+
   // -------------------------------------------------------------- playlists
 
   @override
@@ -1041,6 +1748,20 @@ class YoutubeSource implements AudioSource {
     }
 
     return _guard('read this YouTube playlist', () async {
+      // The browse endpoint first, for the reason the header gives about
+      // search: the extractor's playlist reader walks the ordinary web pages,
+      // and those are the wall. It does not fail loudly when it hits it — it
+      // yields no videos — and an empty list is indistinguishable from a
+      // playlist that really is private, which is how every public playlist
+      // came to be reported as "That YouTube playlist is private."
+      final viaApi = await _innerTubePlaylist(playlistId, url);
+      if (viaApi != null) {
+        log.info(_tag,
+            'playlist "${viaApi.title}": ${viaApi.tracks.length} videos');
+        return viaApi;
+      }
+
+      log.debug(_tag, 'browse returned nothing, trying the extractor');
       final playlist = await _yt.playlists.get(playlistId);
       final tracks = <SourceTrack>[];
       await for (final video in _yt.playlists.getVideos(playlistId)) {
@@ -1062,6 +1783,151 @@ class YoutubeSource implements AudioSource {
         origin: PlaylistOrigin.youtube,
       );
     });
+  }
+
+  static const String _browseEndpoint =
+      'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false';
+
+  /// How many pages of a playlist to read.
+  ///
+  /// The headset client answers twenty videos a page, so this is a
+  /// twenty-thousand-track ceiling — high enough that no real playlist reaches
+  /// it, and low enough that a malformed continuation cannot spin forever.
+  ///
+  /// Worth stating because the first value chosen here was a hundred, on the
+  /// assumption of hundred-video pages, and it quietly truncated every large
+  /// playlist at exactly two thousand tracks.
+  static const int _maxPlaylistPages = 1000;
+
+  /// Reads a playlist through the browse endpoint, or null if it says nothing.
+  ///
+  /// Null rather than an exception on an empty answer: the caller still has the
+  /// extractor to try, and a playlist that is genuinely private should be
+  /// reported by whichever path last looked at it rather than by this one
+  /// guessing.
+  Future<SourceCollection?> _innerTubePlaylist(
+    String playlistId,
+    String url,
+  ) async {
+    final tracks = <SourceTrack>[];
+    final seen = <String>{};
+    String? title;
+    String? author;
+    String? continuation;
+
+    for (var page = 0; page < _maxPlaylistPages; page++) {
+      final identity = await _identity();
+      final response = await _http
+          .post(
+            Uri.parse(_browseEndpoint),
+            headers: {
+              'Content-Type': 'application/json',
+              ...identity.headers,
+            },
+            body: jsonEncode({
+              'context': {'client': identity.client},
+              // The first page is asked for by id; every page after it is asked
+              // for by the token the last one ended with.
+              if (continuation == null) 'browseId': 'VL$playlistId',
+              'continuation': ?continuation,
+            }),
+          )
+          .timeout(const Duration(seconds: 20));
+
+      if (response.statusCode == 429) {
+        throw const RateLimitFailure(service: 'YouTube');
+      }
+      if (response.statusCode != 200) {
+        throw HttpException(
+          'browse endpoint answered ${response.statusCode}',
+          uri: Uri.parse(_browseEndpoint),
+        );
+      }
+
+      final root = jsonDecode(response.body);
+      title ??= _playlistTitle(root);
+
+      final before = tracks.length;
+      String? nextToken;
+      _walk(root, (node) {
+        final renderer = node['playlistVideoRenderer'];
+        if (renderer is Map<String, Object?>) {
+          final track = _fromPlaylistRenderer(renderer);
+          if (track != null && seen.add(track.ref.id)) {
+            tracks.add(track);
+            author ??= track.uploaderName;
+          }
+        }
+
+        // Two shapes, because the clients disagree: the phone and web clients
+        // use `continuationCommand`, the headset client the older
+        // `nextContinuationData`. Whichever turns up is the same token.
+        final command = node['continuationCommand'];
+        if (command is Map && command['token'] is String) {
+          nextToken ??= command['token'] as String;
+        }
+        final legacy = node['nextContinuationData'];
+        if (legacy is Map && legacy['continuation'] is String) {
+          nextToken ??= legacy['continuation'] as String;
+        }
+      });
+
+      // A page that added nothing has either run out or is repeating itself;
+      // either way, following it again cannot help.
+      if (tracks.length == before) break;
+      if (nextToken == null) break;
+      continuation = nextToken;
+    }
+
+    if (tracks.isEmpty) return null;
+
+    return SourceCollection(
+      title: title ?? 'YouTube playlist',
+      author: author,
+      sourceUrl: url,
+      tracks: tracks,
+      origin: PlaylistOrigin.youtube,
+    );
+  }
+
+  /// The playlist's name, out of whichever header the client sent.
+  static String? _playlistTitle(Object? root) {
+    String? found;
+    _walk(root, (node) {
+      if (found != null) return;
+      final header = node['playlistHeaderRenderer'] ?? node['playlistMetadataRenderer'];
+      if (header is Map<String, Object?>) {
+        final text = _text(header['title']);
+        if (text.isNotEmpty) found = text;
+      }
+    });
+    return found;
+  }
+
+  SourceTrack? _fromPlaylistRenderer(Map<String, Object?> renderer) {
+    final videoId = renderer['videoId'];
+    if (videoId is! String || videoId.length != 11) return null;
+
+    final rawTitle = _text(renderer['title']);
+    if (rawTitle.isEmpty) return null;
+
+    final author = _text(renderer['shortBylineText']);
+    final parsed = TitleParser.parse(rawTitle, uploader: author);
+
+    return SourceTrack(
+      ref: SourceRef(
+        provider: key,
+        id: videoId,
+        url: 'https://www.youtube.com/watch?v=$videoId',
+      ),
+      title: parsed.title,
+      artist: parsed.artist,
+      featuring: parsed.featuring,
+      duration: _lengthOf(renderer),
+      artworkUrl: 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg',
+      variant: parsed.variant,
+      uploaderName: author.isEmpty ? null : author,
+    );
   }
 
   // ------------------------------------------------------------- conversion
@@ -1251,6 +2117,8 @@ class YoutubeSource implements AudioSource {
   void close() {
     _client?.close();
     _client = null;
+    _extractorHttp?.close();
+    _extractorHttp = null;
     _ownHttp?.close();
     _ownHttp = null;
     _visitorId = null;

@@ -23,6 +23,49 @@ the description are split into separate tracks that all point into the same
 file with their own start and end offsets. No ffmpeg, no bundled encoder, no
 thirty copies of the same two hours of audio.
 
+**When the connection is refused, take the other road.** YouTube decides about
+an address rather than about an app. Once a network is on the wrong side of
+that decision, its ordinary stream URLs serve exactly 1,048,576 bytes and
+refuse the rest — a budget spent per video, per address, which smaller windows,
+fresh URLs and fresh visitor ids were all measured against and none of them
+reset. A proof-of-origin token does not lift it either.
+
+What does lift it is asking through a different protocol. The same audio is
+also published as an HLS playlist: a few dozen segments of a few hundred
+kilobytes, each its own URL, and those transfer whole and at full speed from
+the same refused address. So when the app finds the budget in force it fetches
+the playlist renditions instead and concatenates their segments, which are raw
+AAC once their ID3 tags come off — no demuxing, no ffmpeg, still nothing
+transcoded. The file lands as `.aac` rather than `.webm`, and the library
+records it honestly as AAC.
+
+Not every video is offered HLS, and for the rest there is one route left that
+works for all of them. YouTube's own web player is not under the budget,
+because its requests carry a proof of origin minted by attestation code that
+only a real browser runs. That proof cannot be forged, borrowed by another
+client, or minted out of process — all three were tried and measured.
+
+So the app carries a browser engine and lets YouTube attest it. Nothing is
+shown and nothing is downloaded through it: it loads one page, plays a few
+muted seconds so the player mints a session, and hands the session over. Every
+byte of every track is then fetched by the app itself, in its own process. A
+seventy-minute upload comes down in about thirty seconds this way, from the
+same connection that refuses byte 1,048,577 of it by every other route.
+
+That happens automatically, the first time a download needs it. There is
+nothing to install, no extension, and nothing to keep open. See
+`sources/youtube_attestation.dart` for what the engine does and
+`sources/youtube_sabr.dart` for the protocol the app then speaks, both of which
+document what was measured rather than assumed.
+
+There is still a plain detour for anyone who would rather the app never opened
+a browser engine at all: *Settings → YouTube* sends only YouTube's traffic
+through a proxy, which moves the address the decision was made about. And the
+extension in `extension/` remains for saving the video you happen to be
+watching. Either way the track lands as an ordinary library entry with its
+YouTube link recorded, so the next device to sync downloads it the ordinary
+way.
+
 **Audio never leaves your devices.** The sync server holds the track list,
 track details and source links — not the music. That is what lets a library far
 larger than a small VPS's disk sync happily through one.
@@ -61,6 +104,8 @@ XPlay/
 │                         what stops their idea of a "track" drifting apart.
 ├─ app/                   Flutter app for Windows and Android.
 ├─ server/                Sync server. Compiles to one native binary.
+├─ extension/             Chrome extension. Puts a Save to XPlay button on
+│                         YouTube for the videos this connection is refused.
 └─ tool/                  Setup scripts.
 ```
 
@@ -113,6 +158,18 @@ inside the app:
 ```bash
 winget install --id Rustlang.Rustup -e
 ```
+
+And the NuGet command line, which the built-in browser engine's plugin uses to
+fetch the WebView2 headers at build time. Without it the Windows build stops
+with `NUGET-NOTFOUND` and a wall of MSBuild noise that does not name the actual
+problem:
+
+```bash
+winget install --id Microsoft.NuGet -e
+```
+
+The engine itself needs nothing installed at run time: WebView2 ships with
+Windows 11, and on Android the system WebView is already there.
 
 ### Run it
 

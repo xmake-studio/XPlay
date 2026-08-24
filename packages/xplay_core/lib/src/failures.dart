@@ -177,9 +177,16 @@ final class SourceFailure extends XPlayFailure {
   /// Distinct from [SourceFailure.signInRequired], which is the same refusal
   /// seen one video at a time and does clear on its own. This is the state
   /// where it does not: the address itself is being asked to verify, so every
-  /// video refuses and retrying is pure cost. It is reported once, plainly,
-  /// with the two things that actually change the outcome — a signed-in
-  /// session, or a different route to YouTube.
+  /// video refuses and retrying is pure cost.
+  ///
+  /// The hint names a proxy and nothing else because that is what was left
+  /// standing after the alternatives were measured. A signed-in session does
+  /// not lift it, and neither does a proof-of-origin token: minting one
+  /// succeeds from a refused address and the stream URLs stay refused with it
+  /// attached. Every client that hands out a whole-file URL answers the bot
+  /// check, the one that still answers serves a megabyte and stops, and the
+  /// web player is left on a streaming protocol with no file behind it. The
+  /// exit address is the variable.
   ///
   /// Not retryable, deliberately. Left retryable it re-queues every track in
   /// the library against a wall that will not move for hours, and the pacing
@@ -193,10 +200,11 @@ final class SourceFailure extends XPlayFailure {
         code: 'source.verification_required',
         message: 'YouTube is asking this network to verify itself before it '
             'will serve "$title" in full.',
-        hint: 'YouTube does this to whole addresses, not to one track — it '
-            'will keep refusing until the address is trusted again. Adding a '
-            'fresh YouTube cookies file in Settings usually clears it; '
-            'otherwise reach YouTube through a different connection.',
+        hint: 'YouTube does this to whole addresses, not to one track, so '
+            'every download from this connection will keep failing. Signing '
+            'in does not clear it. Set an HTTP proxy under Settings > YouTube '
+            "> Connection to send just YouTube's traffic out somewhere "
+            'else.',
         cause: cause,
       );
 

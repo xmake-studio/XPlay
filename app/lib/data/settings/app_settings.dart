@@ -108,6 +108,10 @@ class AppSettings {
     this.spotifyClientSecret,
     this.spotifyRefreshToken,
     this.youtubeCookiesPath,
+    this.youtubeProxy,
+    this.browserBridgeEnabled = true,
+    this.browserBridgePort = 47713,
+    this.browserBridgeToken,
     this.bulkPace = BulkPace.unlimited,
     this.learnedSpacing = const {},
     this.railWidth = 216,
@@ -176,6 +180,43 @@ class AppSettings {
   /// rather than a re-import, and the credentials never sit in the settings
   /// row waiting to be synced somewhere they should not go.
   final String? youtubeCookiesPath;
+
+  /// An HTTP proxy to reach YouTube through, or null to use the ordinary
+  /// connection.
+  ///
+  /// Only YouTube's traffic moves. The refusal this exists for is a decision
+  /// about the exit address rather than about the app, so sending playback,
+  /// sync and the other sources the same way would pay a detour for nothing
+  /// and put more of the user's activity through a third party than the
+  /// problem calls for.
+  ///
+  /// Stored as typed rather than parsed, so a mistyped entry is still on the
+  /// screen to be corrected. See [ProxyConfig.parse] for what is accepted.
+  final String? youtubeProxy;
+
+  /// Whether the loopback endpoint the browser extension hands audio to is
+  /// listening.
+  ///
+  /// On by default, because an open port on loopback that answers nothing
+  /// without the token is a smaller cost than a feature nobody discovers. It
+  /// is a switch rather than a constant so a user who does not use the
+  /// extension can close the socket entirely.
+  final bool browserBridgeEnabled;
+
+  /// Port the bridge listens on. Must match what the extension is pointed at.
+  ///
+  /// The default is high, fixed and unremarkable: fixed so the extension has
+  /// something to try first, high so it collides with nothing that matters,
+  /// changeable because something else may already have it.
+  final int browserBridgePort;
+
+  /// Shared secret the extension sends with every bridge request.
+  ///
+  /// Generated on first use and shown in settings for the user to paste in
+  /// once. Null means the bridge has never been paired, and it then refuses
+  /// everything: a port that accepts uploads from anything on the machine is
+  /// not a feature.
+  final String? browserBridgeToken;
 
   final BulkPace bulkPace;
 
@@ -253,6 +294,10 @@ class AppSettings {
     Object? spotifyClientSecret = _unset,
     Object? spotifyRefreshToken = _unset,
     Object? youtubeCookiesPath = _unset,
+    Object? youtubeProxy = _unset,
+    bool? browserBridgeEnabled,
+    int? browserBridgePort,
+    Object? browserBridgeToken = _unset,
     BulkPace? bulkPace,
     Map<String, int>? learnedSpacing,
     double? railWidth,
@@ -297,6 +342,14 @@ class AppSettings {
         youtubeCookiesPath: youtubeCookiesPath == _unset
             ? this.youtubeCookiesPath
             : youtubeCookiesPath as String?,
+        youtubeProxy: youtubeProxy == _unset
+            ? this.youtubeProxy
+            : youtubeProxy as String?,
+        browserBridgeEnabled: browserBridgeEnabled ?? this.browserBridgeEnabled,
+        browserBridgePort: browserBridgePort ?? this.browserBridgePort,
+        browserBridgeToken: browserBridgeToken == _unset
+            ? this.browserBridgeToken
+            : browserBridgeToken as String?,
         bulkPace: bulkPace ?? this.bulkPace,
         learnedSpacing: learnedSpacing ?? this.learnedSpacing,
         railWidth: railWidth ?? this.railWidth,
@@ -331,6 +384,11 @@ class AppSettings {
           'spotifyRefreshToken': spotifyRefreshToken,
         if (youtubeCookiesPath != null)
           'youtubeCookiesPath': youtubeCookiesPath,
+        if (youtubeProxy != null) 'youtubeProxy': youtubeProxy,
+        'browserBridgeEnabled': browserBridgeEnabled,
+        'browserBridgePort': browserBridgePort,
+        if (browserBridgeToken != null)
+          'browserBridgeToken': browserBridgeToken,
         'bulkPace': bulkPace.name,
         if (learnedSpacing.isNotEmpty) 'learnedSpacing': learnedSpacing,
         'railWidth': railWidth,
@@ -376,6 +434,12 @@ class AppSettings {
         spotifyClientSecret: json['spotifyClientSecret'] as String?,
         spotifyRefreshToken: json['spotifyRefreshToken'] as String?,
         youtubeCookiesPath: json['youtubeCookiesPath'] as String?,
+        youtubeProxy: json['youtubeProxy'] as String?,
+        browserBridgeEnabled: json['browserBridgeEnabled'] as bool? ?? true,
+        browserBridgePort:
+            (json['browserBridgePort'] as num?)?.toInt().clamp(1024, 65535) ??
+                47713,
+        browserBridgeToken: json['browserBridgeToken'] as String?,
         bulkPace: BulkPace.fromName(json['bulkPace'] as String?),
         learnedSpacing: switch (json['learnedSpacing']) {
           final Map<Object?, Object?> map => {

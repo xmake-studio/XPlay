@@ -1,0 +1,55 @@
+/* Built to sit in YouTube's own toolbar without pretending to be part of it.
+   The shape and height match the buttons beside it so the row does not jump;
+   the colour is XPlay's, so it is obvious which button belongs to which
+   program. Follows the page's light and dark themes through YouTube's own
+   `--yt-spec-*` variables, with plain values behind them for YouTube Music,
+   which does not define all of them. */
+
+.xplay-save-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  margin-left: 8px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 18px;
+  font-family: "Roboto", "Arial", sans-serif;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 36px;
+  white-space: nowrap;
+  cursor: pointer;
+  color: var(--yt-spec-text-primary, #f1f1f1);
+  background: var(--yt-spec-badge-chip-background, rgba(255, 255, 255, 0.1));
+  transition: background 0.1s;
+}
+
+.xplay-save-button:hover:not(:disabled) {
+  background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.2));
+}
+
+.xplay-save-button:disabled {
+  cursor: default;
+}
+
+.xplay-save-button svg {
+  flex: 0 0 auto;
+}
+
+/* Amber is XPlay's accent, and the one state worth colouring: the button is
+   doing something and the user should not click it again. */
+.xplay-save-button[data-state="working"] {
+  color: #1f1f1f;
+  background: #ffaa1d;
+}
+
+.xplay-save-button[data-state="done"] {
+  color: #0d3b22;
+  background: #5bd08a;
+}
+
+.xplay-save-button[data-state="error"] {
+  color: #fff;
+  background: #c5372c;
+}

@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Save to XPlay</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --ink: #1a1a1a;
+        --dim: #5c5c5c;
+        --line: #d8d8d8;
+        --paper: #ffffff;
+        --accent: #9a6200;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #ececec;
+          --dim: #a2a2a2;
+          --line: #333333;
+          --paper: #161616;
+          --accent: #ffaa1d;
+        }
+      }
+      body {
+        margin: 0;
+        padding: 32px;
+        max-width: 640px;
+        font: 14px/1.55 "Segoe UI", Roboto, sans-serif;
+        color: var(--ink);
+        background: var(--paper);
+      }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 20px;
+      }
+      p {
+        color: var(--dim);
+        margin: 0 0 18px;
+      }
+      label {
+        display: block;
+        margin: 16px 0 4px;
+        font-weight: 600;
+      }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        font: inherit;
+        color: var(--ink);
+        background: transparent;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+      }
+      input#token {
+        font-family: ui-monospace, Consolas, monospace;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        margin-top: 20px;
+      }
+      button {
+        padding: 8px 16px;
+        font: inherit;
+        font-weight: 600;
+        color: #1f1f1f;
+        background: var(--accent);
+        border: none;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      button.secondary {
+        color: var(--ink);
+        background: transparent;
+        border: 1px solid var(--line);
+      }
+      #status {
+        margin-top: 14px;
+        min-height: 20px;
+      }
+      #status.good {
+        color: #2e7d32;
+      }
+      #status.bad {
+        color: #c5372c;
+      }
+      ol {
+        color: var(--dim);
+        padding-left: 20px;
+      }
+      hr {
+        margin: 28px 0 20px;
+        border: none;
+        border-top: 1px solid var(--line);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Save to XPlay</h1>
+    <p>
+      Where the app is listening, and the token it will accept. Both are on the
+      <em>Browser extension</em> card in XPlay's settings.
+    </p>
+
+    <label for="port">Port</label>
+    <input id="port" type="number" min="1024" max="65535" value="47713" />
+
+    <label for="token">Pairing token</label>
+    <input id="token" type="text" spellcheck="false" placeholder="Paste it here" />
+
+    <div class="row">
+      <button id="save">Save</button>
+      <button id="test" class="secondary">Test connection</button>
+    </div>
+    <div id="status"></div>
+
+    <hr />
+    <ol>
+      <li>Open XPlay and go to Settings → Browser extension.</li>
+      <li>Copy the token there and paste it above.</li>
+      <li>Reload any YouTube tab you already had open.</li>
+      <li>A <strong>Save to XPlay</strong> button appears next to Like.</li>
+    </ol>
+
+    <script src="options.js"></script>
+  </body>
+</html>

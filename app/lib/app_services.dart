@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:xplay_core/xplay_core.dart';
 
 import 'core/app_log.dart';
+import 'core/ids.dart';
 import 'data/db/app_database.dart';
 import 'data/db/download_dao.dart';
 import 'data/db/lyrics_dao.dart';
@@ -16,6 +17,7 @@ import 'data/settings/settings_controller.dart';
 import 'data/storage/library_relocator.dart';
 import 'data/storage/media_store.dart';
 import 'downloads/download_manager.dart';
+import 'imports/browser_bridge.dart';
 import 'imports/import_service.dart';
 import 'playback/audio_engine.dart';
 import 'playback/loudness_service.dart';
@@ -47,6 +49,7 @@ class AppServices {
     required this.sources,
     required this.downloadManager,
     required this.imports,
+    required this.bridge,
     required this.sync,
     required this.archive,
     required this.relocator,
@@ -71,6 +74,7 @@ class AppServices {
     required ImportService imports,
     required SyncService sync,
     MediaControlsBinder? mediaControls,
+    BrowserBridge? bridge,
   }) {
     // The same wiring `boot` does, because a screen test that imports an
     // archive is testing exactly the path this callback completes.
@@ -105,6 +109,15 @@ class AppServices {
       sources: sources,
       downloadManager: downloadManager,
       imports: imports,
+      // Not started: a test that never asks for the bridge must not open a
+      // socket, and one that does starts it itself.
+      bridge: bridge ??
+          BrowserBridge(
+            library: library,
+            downloads: downloadManager,
+            settings: settings,
+            playbackSessions: sources.playbackSessions,
+          ),
       sync: sync,
       archive: archive,
       relocator: LibraryRelocator(
@@ -136,6 +149,9 @@ class AppServices {
 
   final DownloadManager downloadManager;
   final ImportService imports;
+
+  /// Loopback endpoint the browser extension hands finished audio to.
+  final BrowserBridge bridge;
 
   /// Talks to the self-hosted server. Metadata only; audio never leaves the
   /// device.
@@ -232,6 +248,24 @@ class AppServices {
       sources: sources,
       downloads: downloadManager,
     );
+    // A token is minted once and then kept: the extension holds a copy, and
+    // regenerating it on every launch would unpair the browser every time the
+    // app restarted.
+    if (settings.value.browserBridgeToken == null) {
+      settings
+        ..update((current) => current.copyWith(browserBridgeToken: Ids.token(32)))
+        ..flush();
+    }
+    final bridge = BrowserBridge(
+      library: library,
+      downloads: downloadManager,
+      settings: settings,
+      playbackSessions: sources.playbackSessions,
+    );
+    // Deliberately not awaited into the critical path beyond the bind itself:
+    // it never throws, and a port already taken must not delay the first frame.
+    await bridge.sync();
+
     final sync = SyncService(
       database: database,
       tracks: tracks,
@@ -312,6 +346,7 @@ class AppServices {
       sources: sources,
       downloadManager: downloadManager,
       imports: imports,
+      bridge: bridge,
       sync: sync,
       archive: archive,
       relocator: LibraryRelocator(
@@ -330,6 +365,7 @@ class AppServices {
     relocator.dispose();
     await mediaControls.stop();
     sync.dispose();
+    bridge.dispose();
     imports.close();
     downloadManager.dispose();
     sources.close();

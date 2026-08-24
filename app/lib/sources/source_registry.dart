@@ -3,9 +3,12 @@ import 'package:xplay_core/xplay_core.dart';
 import '../data/settings/app_settings.dart';
 import 'deezer_source.dart';
 import 'lrclib_source.dart';
+import 'proxy_client.dart';
 import 'soundcloud_source.dart';
 import 'spotify_source.dart';
 import 'track_source.dart';
+import 'youtube_attestation.dart';
+import 'youtube_sabr.dart';
 import 'youtube_session.dart';
 import 'youtube_source.dart';
 
@@ -43,9 +46,22 @@ class SourceRegistry {
   /// useful about a file that did not work.
   factory SourceRegistry({required AppSettings settings}) {
     final sessions = YoutubeSessionStore(settings.youtubeCookiesPath);
+    final proxy = ProxyConfig.parse(settings.youtubeProxy);
+
+    // The browser engine that makes downloads work at all from an address
+    // YouTube has decided about. Built here but not started: it costs nothing
+    // until a download needs a session, and then it costs one page load.
+    final attestation =
+        attestationSupported ? YoutubeAttestation() : null;
+    final playback = SabrSessionStore(mint: attestation?.sessionFor);
 
     return SourceRegistry.of(
-      audio: YoutubeSource(sessions: sessions),
+      audio: YoutubeSource(
+        sessions: sessions,
+        proxy: proxy,
+        sabrSessions: playback,
+      ),
+      playbackSessions: playback,
       fallbacks: [SoundcloudSource()],
       spotify: SpotifySource(
         clientId: settings.spotifyClientId,
@@ -69,7 +85,17 @@ class SourceRegistry {
     required this.metadata,
     this.fallbacks = const [],
     YoutubeSessionStore? youtubeSessions,
-  }) : youtubeSessions = youtubeSessions ?? YoutubeSessionStore();
+    SabrSessionStore? playbackSessions,
+  })  : youtubeSessions = youtubeSessions ?? YoutubeSessionStore(),
+        playbackSessions = playbackSessions ?? SabrSessionStore();
+
+  /// Playback sessions handed over by the browser extension.
+  ///
+  /// Held here rather than inside the YouTube adapter because two parts of the
+  /// app share it and neither owns the other: the adapter reads it when a
+  /// download starts, and the browser bridge writes it when a tab hands one
+  /// over. See [SabrSessionStore].
+  final SabrSessionStore playbackSessions;
 
   /// The signed-in YouTube session in use, and what became of the file it was
   /// read from.

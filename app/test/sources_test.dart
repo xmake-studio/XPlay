@@ -8,6 +8,7 @@ import 'package:xplay/data/settings/app_settings.dart';
 import 'package:xplay/sources/deezer_source.dart';
 import 'package:xplay/sources/http_json.dart';
 import 'package:xplay/sources/lrclib_source.dart';
+import 'package:xplay/sources/proxy_client.dart';
 import 'package:xplay/sources/source_registry.dart';
 import 'package:xplay/sources/spotify_source.dart';
 import 'package:xplay/sources/youtube_source.dart';
@@ -107,6 +108,96 @@ void main() {
     test('refuses things that only look like an id', () {
       expect(YoutubeSource.videoIdOf('https://example.com'), isNull);
       expect(YoutubeSource.videoIdOf('short'), isNull);
+    });
+
+    /// Typed by hand off whatever a VPN client's settings screen showed, so
+    /// the shapes people actually paste all have to mean the same thing — and
+    /// something unusable has to read as unusable rather than being silently
+    /// ignored, which is the difference between "my proxy is wrong" and "this
+    /// feature does nothing".
+    group('reading a proxy the user typed', () {
+      test('accepts the shapes a proxy is quoted in', () {
+        for (final input in ['127.0.0.1:8080', 'http://127.0.0.1:8080', '  127.0.0.1:8080  ']) {
+          final parsed = ProxyConfig.parse(input);
+          expect(parsed, isNotNull, reason: input);
+          expect(parsed!.host, '127.0.0.1', reason: input);
+          expect(parsed.port, 8080, reason: input);
+          expect(parsed.hasCredentials, isFalse, reason: input);
+        }
+      });
+
+      test('carries credentials when they are given', () {
+        final parsed = ProxyConfig.parse('http://me:s3cret@proxy.example:3128');
+        expect(parsed!.host, 'proxy.example');
+        expect(parsed.port, 3128);
+        expect(parsed.username, 'me');
+        expect(parsed.password, 's3cret');
+        // The password must not turn up on the settings screen.
+        expect(parsed.describe(), 'me@proxy.example:3128');
+        expect(parsed.describe(), isNot(contains('s3cret')));
+      });
+
+      test('nothing typed is not a proxy', () {
+        expect(ProxyConfig.parse(null), isNull);
+        expect(ProxyConfig.parse(''), isNull);
+        expect(ProxyConfig.parse('   '), isNull);
+      });
+
+      test('a host with no port is refused rather than guessed at', () {
+        // Guessing 80 here would send every request somewhere the user never
+        // named and report success.
+        expect(ProxyConfig.parse('proxy.example'), isNull);
+        expect(ProxyConfig.parse('http://proxy.example'), isNull);
+      });
+
+      // The point of the setting is that requests physically leave by a
+      // different door. Parsing proves nothing about that, so this stands up a
+      // proxy and checks the request actually arrives at it.
+      test('a configured proxy is what the request goes through', () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        final seen = <String>[];
+        server.listen((request) async {
+          // A proxied plain-HTTP request arrives with the whole URL on the
+          // request line rather than just its path.
+          seen.add(request.requestedUri.toString());
+          request.response
+            ..statusCode = 200
+            ..write('ok');
+          await request.response.close();
+        });
+
+        final client = proxiedClient(
+          ProxyConfig(host: server.address.address, port: server.port),
+        );
+        addTearDown(client.close);
+
+        final response =
+            await client.get(Uri.parse('http://example.com/watch?v=abc'));
+
+        expect(response.statusCode, 200);
+        expect(seen.single, 'http://example.com/watch?v=abc');
+      });
+
+      test('no proxy leaves the client on the ordinary path', () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        var hits = 0;
+        server.listen((request) async {
+          hits++;
+          request.response.statusCode = 200;
+          await request.response.close();
+        });
+
+        final client = proxiedClient(null);
+        addTearDown(client.close);
+        await client.get(Uri.parse('http://${server.address.address}:${server.port}/'));
+
+        // Reached directly, so the one hit is the request itself and nothing
+        // was routed anywhere.
+        expect(hits, 1);
+      });
     });
 
     /// A stream URL that serves its opening bytes and refuses everything past

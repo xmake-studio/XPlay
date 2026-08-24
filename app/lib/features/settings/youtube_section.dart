@@ -6,6 +6,7 @@ import 'package:xplay_core/xplay_core.dart';
 import '../../core/theme.dart';
 import '../../data/settings/app_settings.dart';
 import '../../providers.dart';
+import '../../sources/proxy_client.dart';
 import '../../sources/youtube_session.dart';
 import '../../sources/youtube_source.dart';
 
@@ -27,6 +28,31 @@ class _YoutubeSectionState extends ConsumerState<YoutubeSection> {
   bool _busy = false;
   XPlayFailure? _failure;
   String? _verified;
+
+  late final TextEditingController _proxy = TextEditingController(
+    text: ref.read(settingsProvider).youtubeProxy ?? '',
+  );
+
+  @override
+  void dispose() {
+    _proxy.dispose();
+    super.dispose();
+  }
+
+  /// Saves the typed proxy and rebuilds the sources around it.
+  ///
+  /// Flushed rather than debounced, for the same reason the cookies path is:
+  /// this is the setting that decides whether downloads work at all, and a
+  /// save lost to a crash would look like the proxy itself failing.
+  void _applyProxy() {
+    final text = _proxy.text.trim();
+    ref.read(settingsControllerProvider)
+      ..update(
+        (current) => current.copyWith(youtubeProxy: text.isEmpty ? null : text),
+      )
+      ..flush();
+    setState(() {});
+  }
 
   Future<void> _choose() async {
     final picked = await FilePicker.platform.pickFiles(
@@ -181,6 +207,78 @@ class _YoutubeSectionState extends ConsumerState<YoutubeSection> {
         ],
         const SizedBox(height: XSpace.md),
         const _ExportInstructions(),
+        const Divider(height: XSpace.xl),
+
+        // ---- proxy --------------------------------------------------------
+        Text('Connection', style: Theme.of(context).textTheme.labelLarge),
+        const SizedBox(height: 2),
+        Text(
+          'YouTube decides about an address, not about an app. When it decides '
+          'a network has not proved itself, every route into the audio closes '
+          'at once — signing in does not reopen them, and neither does any '
+          'setting above. If downloads fail here but the same library works '
+          'from another connection, that is what has happened, and sending '
+          "just YouTube's traffic somewhere else is what fixes it.",
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        const SizedBox(height: XSpace.md),
+        TextField(
+          controller: _proxy,
+          decoration: const InputDecoration(
+            isDense: true,
+            labelText: 'HTTP proxy for YouTube',
+            hintText: '127.0.0.1:8080',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (_) => _applyProxy(),
+          onEditingComplete: _applyProxy,
+        ),
+        const SizedBox(height: 6),
+        _ProxyStatus(raw: settings.youtubeProxy),
+      ],
+    );
+  }
+}
+
+/// Says whether the typed proxy was understood, and what it resolved to.
+///
+/// Worth its own line because the field accepts several shapes and silently
+/// ignores one it cannot read. Without this, a typo looks exactly like a proxy
+/// that is not helping.
+class _ProxyStatus extends StatelessWidget {
+  const _ProxyStatus({required this.raw});
+
+  final String? raw;
+
+  @override
+  Widget build(BuildContext context) {
+    final typed = raw?.trim() ?? '';
+    if (typed.isEmpty) {
+      return Text(
+        'Not set — YouTube is reached directly.',
+        style: TextStyle(fontSize: 12, color: context.colors.textTertiary),
+      );
+    }
+
+    final parsed = ProxyConfig.parse(typed);
+    final ok = parsed != null;
+    return Row(
+      children: [
+        Icon(
+          ok ? Icons.check_circle_outline : Icons.error_outline,
+          size: 15,
+          color: ok ? context.colors.success : context.colors.error,
+        ),
+        const SizedBox(width: 5),
+        Flexible(
+          child: Text(
+            ok
+                ? 'YouTube traffic goes through ${parsed.describe()}.'
+                : 'Not understood — use host:port, or '
+                    'http://user:pass@host:port.',
+            style: TextStyle(fontSize: 12, color: context.colors.textTertiary),
+          ),
+        ),
       ],
     );
   }
