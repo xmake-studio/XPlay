@@ -57,6 +57,17 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# The browser engine's plugin still includes <experimental/coroutine>, which
+# MSVC 14.51 (Visual Studio 2026) answers with a hard error rather than the
+# deprecation warning older toolchains gave. The headers are still there and
+# still work; only the gate is new, and the compiler names the define that
+# opens it. Applied here rather than in the plugin's own CMakeLists because
+# that file lives in the pub cache and `flutter pub get` would undo it.
+if(TARGET flutter_inappwebview_windows_plugin)
+  target_compile_definitions(flutter_inappwebview_windows_plugin
+    PRIVATE _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+endif()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can

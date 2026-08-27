@@ -341,6 +341,14 @@ class SabrSessionStore {
   /// with none, which leaves [obtain] behaving exactly like [forVideo].
   final Future<SabrSession?> Function(String videoId)? _mint;
 
+  /// Whether a session can be made for a video that has none.
+  ///
+  /// Read by the resolver rather than only by [obtain], because which streams
+  /// are worth offering depends on it: a build that can mint reaches the
+  /// adaptive formats whole, and one that cannot is held to whatever the
+  /// ordinary connection will still serve.
+  bool get canMint => _mint != null;
+
   /// The session for [videoId], making one if it can.
   ///
   /// This is what the download path calls. Everything that makes a session

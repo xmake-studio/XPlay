@@ -171,6 +171,14 @@ winget install --id Microsoft.NuGet -e
 The engine itself needs nothing installed at run time: WebView2 ships with
 Windows 11, and on Android the system WebView is already there.
 
+A build that stops before it reaches the app, in either of these two ways, has
+left the engine out rather than failed outright — and an app without the engine
+still runs, still imports, and fails every download that needs attestation. So
+if downloads stop working, check that `flutter_inappwebview_windows_plugin.dll`
+is sitting next to `xplay.exe` before looking anywhere else. Visual Studio 2026
+also compiles that plugin's `<experimental/coroutine>` include as a hard error;
+`windows/CMakeLists.txt` defines the flag that reopens it.
+
 ### Run it
 
 The quickest path is the packaging script, which builds and then copies the

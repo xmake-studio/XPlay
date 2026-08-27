@@ -555,14 +555,31 @@ class YoutubeSource implements AudioSource {
           return viaPlaylist;
         }
 
-        final servable = await _servableDirect(direct);
-        if (servable.isNotEmpty) {
-          log.info(
-            _tag,
-            'no HLS audio; ${servable.length} progressive format(s) may still '
-            'serve whole files',
-          );
-          return servable;
+        // Only worth hunting when there is nothing better. A build that can
+        // mint a playback session reaches the adaptive formats whole however
+        // small the budget is, and narrowing here would actively take that
+        // away: the hunt keeps the *small* streams, which are the progressive
+        // ones, and a session serves none of those. A video whose only kept
+        // candidate is itag 139 therefore ends up with no working route at
+        // all — capped on the ranged reader, unserved by the session — while
+        // the itag 251 that would have arrived whole was dropped during
+        // resolve. Two of the four videos this was reported for behaved
+        // exactly that way, and the two that worked did so only because the
+        // hunt happened to come back empty.
+        //
+        // The premise has also aged: the hunt keeps anything under [_capBytes]
+        // on the grounds that it cannot meet the ceiling, and the ceiling
+        // being enforced now cuts a 667 KB stream at 64 KB.
+        if (!(_sabrSessions?.canMint ?? false)) {
+          final servable = await _servableDirect(direct);
+          if (servable.isNotEmpty) {
+            log.info(
+              _tag,
+              'no HLS audio; ${servable.length} progressive format(s) may '
+              'still serve whole files',
+            );
+            return servable;
+          }
         }
 
         // Nothing on offer works. The full list is still the honest answer,
@@ -1254,12 +1271,62 @@ class YoutubeSource implements AudioSource {
     // same codec, same container, same byte count — so nothing the library
     // records about the track changes; the only difference is that it is not
     // stopped at a megabyte.
+    //
+    // Preferred, but not the only route. The session comes from the web
+    // player, which negotiates the adaptive formats; a video that offers only
+    // a progressive one has nothing there to fetch. Those are also the videos
+    // small enough for the ranged reader to finish, which is why the fallback
+    // below is a working route rather than a second way to fail: `resolve`
+    // only keeps a progressive candidate once it has measured that the whole
+    // file still transfers.
     final itag = int.tryParse(stream.providerTag ?? '');
     if (itag != null) {
-      final playback = await _sabrSessions?.obtain(ref.baseId);
+      final sessions = _sabrSessions;
+      final playback = await sessions?.obtain(ref.baseId);
+
+      // A build that can mint but did not, this time. The engine is starting
+      // cold, or the page did not settle inside the poll. What matters is that
+      // the ranged reader below is not a substitute: `resolve` stopped pruning
+      // to the streams it still serves precisely because a session was
+      // available, so the candidate in hand is an adaptive one the budget will
+      // cut off. Spending the attempt on it turns a slow start into a
+      // permanent "verification required" on a video that downloads perfectly
+      // a few seconds later. Reported as a timeout instead, which the queue
+      // retries — by which time the engine is warm.
+      if (playback == null && (sessions?.canMint ?? false)) {
+        throw NetworkFailure.timeout(
+          what: 'The browser session',
+          cause: 'no playback session for ${ref.baseId} yet; '
+              'the engine was still starting',
+        );
+      }
+
       if (playback != null) {
-        yield* _readSabr(ref, stream, playback, itag);
-        return;
+        // Read with `await for` rather than `yield*`. The two look
+        // interchangeable and are not: `yield*` hands an error from the inner
+        // stream straight to whoever is listening, without passing it through
+        // the try below, so the fallback never runs and the caller sees a
+        // private sentinel instead of a download.
+        var served = true;
+        var emitted = 0;
+        try {
+          await for (final chunk in _readSabr(ref, stream, playback, itag)) {
+            emitted += chunk.length;
+            yield chunk;
+          }
+        } on _SabrFormatNotServed {
+          // Thrown while reading the opening answer, before any chunk, so the
+          // ranged reader below can start from nothing. Re-raised if that ever
+          // stops being true rather than silently restarting a part-read file.
+          if (emitted > 0) rethrow;
+          served = false;
+          log.debug(
+            _tag,
+            'the session for ${ref.baseId} does not serve itag $itag; '
+            'reading it directly instead',
+          );
+        }
+        if (served) return;
       }
     }
 
@@ -1480,10 +1547,19 @@ class YoutubeSource implements AudioSource {
 
   /// How many answers a transfer may take before giving up.
   ///
-  /// One answer carries roughly half a megabyte, so a seventy-minute upload
-  /// takes a little over two hundred. Twice that leaves room for the repeats a
-  /// stalled walk costs without letting a broken session spin forever.
-  static const int _maxSabrRequests = 600;
+  /// One answer carries a few hundred kilobytes, so how many a transfer needs
+  /// is a property of the file rather than a number that suits every file. A
+  /// flat six hundred covered a seventy-minute upload three times over and
+  /// still stopped a four-hour one at 194 of its 257 MB, reporting a timeout
+  /// for a walk that was working perfectly and merely unfinished.
+  ///
+  /// Budgeted per byte instead: one answer per 128 KB is roughly two and a
+  /// half times the observed rate, and the fixed two hundred on top absorb the
+  /// repeats a stalled walk costs. A session that genuinely stops sending is
+  /// caught by [_maxSabrStalls] long before this, which is what keeps a
+  /// generous ceiling from turning into a long hang.
+  static int _sabrRequestBudget(int totalBytes) =>
+      200 + (totalBytes / (128 * 1024)).ceil();
 
   /// How many answers in a row may add nothing before the walk is abandoned.
   static const int _maxSabrStalls = 8;
@@ -1529,6 +1605,18 @@ class YoutubeSource implements AudioSource {
     );
 
     final format = opening.format;
+
+    // Nothing at all came back for this itag, and the server did not say why.
+    // That is not a refusal: it is a session that plays a different set of
+    // formats than the one being asked for. The web player negotiates the
+    // adaptive streams — 251 and 140 — so a video whose only candidate is a
+    // progressive format has nothing here to fetch, and no amount of re-minting
+    // changes that. The session stays; the caller reads the stream the ordinary
+    // way instead, which is the route that works for exactly these videos.
+    if (format == null && opening.error == null) {
+      throw const _SabrFormatNotServed();
+    }
+
     if (format == null || opening.error != null) {
       _sabrSessions?.forget(ref.baseId);
       throw SourceFailure.verificationRequired(
@@ -1551,7 +1639,8 @@ class YoutubeSource implements AudioSource {
     var requests = 0;
     var stalls = 0;
 
-    while (assembler.contiguous < total && requests < _maxSabrRequests) {
+    final budget = _sabrRequestBudget(total);
+    while (assembler.contiguous < total && requests < budget) {
       final seek = stalls == 0
           ? servedUntilMs
           : sabrSeekFor(
@@ -2123,4 +2212,16 @@ class YoutubeSource implements AudioSource {
     _ownHttp = null;
     _visitorId = null;
   }
+}
+
+/// Raised when a browser-minted session answers without the format that was
+/// asked for, and without saying why.
+///
+/// Not a [SourceFailure]: nothing has gone wrong and nothing needs reporting to
+/// the user. It means only that this session plays other formats than this
+/// stream, which [YoutubeSource.download] answers by reading the stream the
+/// ordinary way. Thrown before the first byte is yielded, so falling back is
+/// safe — no caller has seen anything yet.
+class _SabrFormatNotServed implements Exception {
+  const _SabrFormatNotServed();
 }

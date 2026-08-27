@@ -29,6 +29,19 @@ if (-not $SkipBuild) {
     $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
     if (Test-Path $cargoBin) { $env:PATH = "$cargoBin;$env:PATH" }
 
+    # The browser engine's plugin shells out to nuget for the WebView2 headers.
+    # winget puts it on the user PATH, but a shell opened before that install
+    # still has the old one, and the failure that causes names MSBuild rather
+    # than the tool that is actually missing.
+    $nugetLinks = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'
+    if ((-not (Get-Command nuget -ErrorAction SilentlyContinue)) -and
+        (Test-Path (Join-Path $nugetLinks 'nuget.exe'))) {
+        $env:PATH = "$nugetLinks;$env:PATH"
+    }
+    if (-not (Get-Command nuget -ErrorAction SilentlyContinue)) {
+        throw 'nuget is missing. Install it with: winget install --id Microsoft.NuGet -e'
+    }
+
     Write-Host '==> Building Windows release' -ForegroundColor Cyan
     Push-Location $appDir
     try {
