@@ -20,8 +20,13 @@ class FakeScanner implements LoudnessScanner {
   Future<bool> get isSupported async => true;
 
   @override
-  Future<LoudnessMeasurement?> measure(String path) async {
+  Future<LoudnessMeasurement?> measure(
+    String path, {
+    Duration? start,
+    Duration? end,
+  }) async {
     _state.started.add(path);
+    _state.spans.add((path, start, end));
     _state.inFlight++;
     _state.peakInFlight =
         _state.peakInFlight < _state.inFlight ? _state.inFlight : _state.peakInFlight;
@@ -43,6 +48,10 @@ class FakeScanner implements LoudnessScanner {
 /// all of them at once.
 class ScanState {
   final List<String> started = <String>[];
+
+  /// What each measure was asked for, so a test can see the clip bounds.
+  final List<(String, Duration?, Duration?)> spans =
+      <(String, Duration?, Duration?)>[];
   final Set<String> fails = <String>{};
   int inFlight = 0;
   int peakInFlight = 0;
@@ -158,5 +167,51 @@ void main() {
 
     await service.dispose();
     expect(state.disposed, 3);
+  });
+
+  test('a track cut out of a longer recording is measured over its own span',
+      () async {
+    final env = await newTestEnv();
+    addTearDown(env.dispose);
+
+    // Three chapters of one upload: same file on disk, different spans. The
+    // whole file used to be decoded once per chapter, which was both three
+    // times the work and one loudness where there should be three.
+    const shared = 'audio/L/long-set.opus';
+    for (var i = 0; i < 3; i++) {
+      env.addTrack(
+        id: 'chapter-$i',
+        title: 'Chapter $i',
+        downloaded: true,
+        relativePath: shared,
+        clipStart: Duration(minutes: i * 4),
+        clipEnd: Duration(minutes: i * 4 + 3),
+      );
+    }
+    // And one ordinary track, which must still be measured end to end.
+    env.addTrack(id: 'whole', title: 'Whole', downloaded: true);
+
+    final state = ScanState();
+    final service = LoudnessService(
+      library: env.library,
+      newScanner: () => FakeScanner(state),
+      concurrency: 2,
+    );
+    await service.scanAll();
+
+    final clips = state.spans.where((s) => s.$1.endsWith('long-set.opus'));
+    expect(clips, hasLength(3));
+    expect(
+      clips.map((s) => (s.$2, s.$3)),
+      containsAll(<(Duration, Duration)>[
+        (Duration.zero, const Duration(minutes: 3)),
+        (const Duration(minutes: 4), const Duration(minutes: 7)),
+        (const Duration(minutes: 8), const Duration(minutes: 11)),
+      ]),
+    );
+
+    final whole = state.spans.firstWhere((s) => !s.$1.endsWith('long-set.opus'));
+    expect(whole.$2, isNull);
+    expect(whole.$3, isNull);
   });
 }

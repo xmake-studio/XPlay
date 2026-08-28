@@ -186,7 +186,16 @@ class LoudnessService {
       return false;
     }
 
-    final measured = await scanner.measure(path);
+    // Only the track's own span, for one cut out of a longer recording: its
+    // loudness is its own, not the whole upload's, and the chapters of a
+    // ninety-minute set then cost one decode between them rather than one
+    // each.
+    final audio = track.audio;
+    final measured = await scanner.measure(
+      path,
+      start: audio?.clipStart,
+      end: audio?.clipEnd,
+    );
     if (measured == null) {
       _library.setLoudness(track.id, lufs: Loudness.implausiblyQuietLufs);
       return false;

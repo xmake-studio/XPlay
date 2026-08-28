@@ -136,11 +136,28 @@ class LoudnessScanner {
 
   /// Measures the file at [path], or returns null if it cannot be measured.
   ///
+  /// [start] and [end] bound what is measured, for a track cut out of a longer
+  /// recording. They are not an optimisation but the correct answer: a
+  /// ninety-minute mix has one loudness and the songs inside it have their
+  /// own, and measuring the whole file would give every chapter of it the same
+  /// number. That they also turn N full decodes of one long file into one
+  /// decode shared between its N chapters is the same fact seen from the other
+  /// side — a library of album rips was spending almost all of its scan
+  /// re-reading a handful of very long files.
+  ///
+  /// Handed to mpv with the file rather than seeked to afterwards, for the
+  /// reason [MediaKitEngine] opens clips the same way: a seek issued before
+  /// the demuxer has finished loading is discarded.
+  ///
   /// Never throws. A file that will not decode, a build without the meter and
   /// a scan that times out are all the same answer to the caller — there is no
   /// number for this file — and none of them is worth interrupting anybody
   /// over.
-  Future<LoudnessMeasurement?> measure(String path) async {
+  Future<LoudnessMeasurement?> measure(
+    String path, {
+    Duration? start,
+    Duration? end,
+  }) async {
     if (!await isSupported) return null;
 
     try {
@@ -157,7 +174,13 @@ class LoudnessScanner {
       });
 
       try {
-        await player.open(Media(path));
+        await player.open(
+          Media(
+            path,
+            start: start != null && start > Duration.zero ? start : null,
+            end: end,
+          ),
+        );
         await finished.future.timeout(
           _timeout,
           onTimeout: () => log.warn(_tag, 'timed out measuring $path'),
