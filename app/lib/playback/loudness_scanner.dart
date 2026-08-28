@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:media_kit/media_kit.dart';
-import 'package:xplay_core/xplay_core.dart';
 
 import '../core/app_log.dart';
 
@@ -12,7 +11,10 @@ class LoudnessMeasurement {
   /// Integrated loudness over the whole file, in LUFS.
   final double lufs;
 
-  /// Highest sample as a linear amplitude, when the filter reported one.
+  /// Highest peak as a linear amplitude, when the filter reported one.
+  ///
+  /// Can exceed 1: this is the true peak, so it counts the overshoot between
+  /// samples that a converter has to reproduce.
   final double? peak;
 
   @override
@@ -80,9 +82,15 @@ class LoudnessScanner {
       // fight the real player for an exclusive output, and cannot be paced to
       // realtime by one.
       await platform.setProperty('ao', 'null');
-      // Without this mpv still plays at the speed of the music even with no
-      // output attached, and a library would take as long to measure as it
-      // takes to listen to.
+      // The null output still *pretends* to be a sound card: it hands frames
+      // back at the speed a real device would take them, so without this a
+      // library takes exactly as long to measure as it takes to listen to.
+      // This is the property that makes the scan a scan — measured, a
+      // three-minute track goes from over 90 seconds to under one.
+      await platform.setProperty('ao-null-untimed', 'yes');
+      // `untimed` is the video half of the same idea. Nothing here decodes
+      // video, but it costs nothing and covers a file whose audio arrives in
+      // a container mpv insists on treating as timed.
       await platform.setProperty('untimed', 'yes');
       await platform.setProperty('vid', 'no');
     }
@@ -118,9 +126,10 @@ class LoudnessScanner {
   /// `format=floatp` in front for the same reason the DSP chain has one: a
   /// packed sample format makes libavfilter try to insert its own conversion,
   /// and on a build without `aresample` the graph then fails to configure at
-  /// all. `peak=true` asks for the sample peak, which is what says how much of
-  /// a boost the file can take without clipping; `framelog=quiet` keeps
-  /// ffmpeg's per-frame report out of the log.
+  /// all. `peak=true` asks for the *true* peak — the inter-sample one, which
+  /// is what says how much of a boost the file can take without clipping. It
+  /// arrives under `true_peak`, and only there: this mode leaves `sample_peak`
+  /// empty. `framelog=quiet` keeps ffmpeg's per-frame report out of the log.
   static const String _filter =
       'format=format=floatp,@$_label:lavfi=[ebur128=metadata=1:peak=true'
       ':framelog=quiet]';
@@ -157,18 +166,23 @@ class LoudnessScanner {
         // Read before stopping: `stop` tears the filter chain down, and with
         // it the metadata that is the entire point of the exercise.
         final lufs = await _metadata(native, 'lavfi.r128.I');
-        final peakDbfs = await _metadata(native, 'lavfi.r128.sample_peak');
+        // `peak=true` fills in `true_peak` and leaves `sample_peak` empty; the
+        // fallback is for a build whose ebur128 only offers the latter.
+        final peak = await _metadata(native, 'lavfi.r128.true_peak') ??
+            await _metadata(native, 'lavfi.r128.sample_peak');
         if (lufs == null) {
           log.warn(_tag, 'no loudness reported for $path');
           return null;
         }
         return LoudnessMeasurement(
           lufs: lufs,
-          // The filter reports the peak in dBFS; everything above wants a
-          // plain amplitude. 0 dBFS is 1.0, −6 is about a half.
-          peak: peakDbfs == null || peakDbfs.isNaN
-              ? null
-              : _amplitudeFromDbfs(peakDbfs),
+          // Already a plain amplitude, which is what everything above wants.
+          // The filter's own *log* prints dBFS, but the metadata it publishes
+          // is linear — checked against a synthesised half-scale tone, which
+          // reports exactly 0.500. Above 1 is ordinary and meaningful: a true
+          // peak counts the overshoot between samples, and a loud master
+          // routinely lands around 1.2.
+          peak: peak == null || peak.isNaN || peak <= 0 ? null : peak,
         );
       } finally {
         await completions.cancel();
@@ -190,9 +204,6 @@ class LoudnessScanner {
       return null;
     }
   }
-
-  static double _amplitudeFromDbfs(double dbfs) =>
-      dbfs >= 0 ? 1 : Loudness.amplitudeFor(dbfs).clamp(0.0, 1.0);
 
   Future<void> dispose() async {
     final player = _player;
