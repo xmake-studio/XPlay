@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:xplay_core/xplay_core.dart';
@@ -31,7 +32,7 @@ class LoudnessProgress {
   double get fraction => total <= 0 ? 0 : (done / total).clamp(0.0, 1.0);
 }
 
-/// Measures the library, one file at a time, in the background.
+/// Measures the library in the background, several files at a time.
 ///
 /// Deliberately not automatic on startup. Measuring means decoding, and
 /// decoding ten thousand files is minutes of every core the machine has — that
@@ -42,18 +43,41 @@ class LoudnessProgress {
 class LoudnessService {
   LoudnessService({
     required LibraryRepository library,
-    LoudnessScanner? scanner,
+    LoudnessScanner Function()? newScanner,
+    int? concurrency,
   })  : _library = library,
-        _scanner = scanner ?? LoudnessScanner();
+        _newScanner = newScanner ?? LoudnessScanner.new,
+        _concurrency = concurrency ?? _defaultConcurrency;
 
   static const String _tag = 'loudness';
 
-  /// A batch small enough that the list is re-read as tracks arrive, rather
-  /// than a snapshot of ten thousand rows held for an hour.
-  static const int _batch = 50;
+  /// How many files one worker is handed per trip to the database.
+  ///
+  /// Small enough that the list is re-read as tracks arrive rather than a
+  /// snapshot of ten thousand rows held for an hour; large enough that the
+  /// barrier at the end of a batch is not spent with most of the workers idle
+  /// waiting on one long straggler.
+  static const int _batchPerWorker = 24;
+
+  /// How many files are measured at once by default.
+  ///
+  /// Decoding is the entire cost and it parallelises nearly linearly, because
+  /// each worker is its own libmpv with its own threads: measured on twenty
+  /// logical processors, forty files took 32s on one worker, 9.5s on four and
+  /// 5.4s on eight. Half the machine, capped at eight — the other half is what
+  /// plays the music, and past eight the returns fall off (sixteen bought a
+  /// further 25%) while every extra worker is another decoder in memory.
+  static int get _defaultConcurrency =>
+      (Platform.numberOfProcessors / 2).round().clamp(1, 8);
 
   final LibraryRepository _library;
-  final LoudnessScanner _scanner;
+  final int _concurrency;
+  final LoudnessScanner Function() _newScanner;
+
+  /// One scanner per worker, built as workers are first needed: nothing pays
+  /// for a decoder until something asks to measure, and a scan that only ever
+  /// wants one worker never builds eight.
+  final List<LoudnessScanner> _scanners = <LoudnessScanner>[];
 
   final ValueNotifier<LoudnessProgress> progress =
       ValueNotifier<LoudnessProgress>(const LoudnessProgress());
@@ -61,7 +85,7 @@ class LoudnessService {
   bool _stopping = false;
 
   /// Whether this build can measure anything at all.
-  Future<bool> get isSupported => _scanner.isSupported;
+  Future<bool> get isSupported => _workerAt(0).isSupported;
 
   /// Downloaded tracks with no measurement yet.
   int get pendingCount => _library.unmeasuredLoudnessCount();
@@ -70,11 +94,11 @@ class LoudnessService {
   ///
   /// Returns when there is nothing left, or when [stop] was called. Calling it
   /// while a scan is already running does nothing rather than starting a
-  /// second one: two decoders competing for the same cores would make both
-  /// slower and neither would finish sooner.
+  /// second one: the workers below already use as much of the machine as this
+  /// is allowed to, and a second set would make both slower.
   Future<void> scanAll() async {
     if (progress.value.running) return;
-    if (!await _scanner.isSupported) {
+    if (!await isSupported) {
       log.info(_tag, 'this backend cannot measure loudness; nothing to do');
       return;
     }
@@ -82,38 +106,52 @@ class LoudnessService {
     _stopping = false;
     final total = _library.unmeasuredLoudnessCount();
     progress.value = LoudnessProgress(running: true, total: total);
-    log.info(_tag, 'measuring $total track(s)');
+    log.info(_tag, 'measuring $total track(s) on $_concurrency worker(s)');
 
     var done = 0;
     var failed = 0;
     try {
       while (!_stopping) {
-        final batch = _library.tracksNeedingLoudnessScan(limit: _batch);
+        final batch = _library.tracksNeedingLoudnessScan(
+          limit: _batchPerWorker * _concurrency,
+        );
         if (batch.isEmpty) break;
 
         // Guards against a file that cannot be measured being handed back for
         // ever: a batch where nothing was recorded would be the same batch
         // next time round.
         var recorded = 0;
-        for (final track in batch) {
-          if (_stopping) break;
-          if (await _measure(track)) {
-            recorded++;
-          } else {
-            failed++;
-          }
-          done++;
-          progress.value = LoudnessProgress(
-            running: true,
-            done: done,
-            total: total < done ? done : total,
-            failed: failed,
-          );
-          // A breath between files. The scan is the least important thing the
-          // app is doing, and it is competing with the decoder that is
-          // actually playing music.
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        }
+        // Taken from the front by whichever worker is free. Incrementing it is
+        // safe without a lock because it happens between awaits, and an
+        // isolate runs one of those stretches at a time — the parallelism is
+        // in the decoders, not in this loop.
+        var next = 0;
+
+        await Future.wait(
+          List<Future<void>>.generate(_concurrency, (worker) async {
+            final scanner = _workerAt(worker);
+            while (!_stopping && next < batch.length) {
+              final track = batch[next++];
+              if (await _measure(scanner, track)) {
+                recorded++;
+              } else {
+                failed++;
+              }
+              done++;
+              progress.value = LoudnessProgress(
+                running: true,
+                done: done,
+                total: total < done ? done : total,
+                failed: failed,
+              );
+              // A breath between files. The scan is the least important thing
+              // the app is doing, and it is competing with the decoder that is
+              // actually playing music.
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+          }),
+        );
+
         if (recorded == 0) {
           log.warn(_tag, 'nothing in the last batch could be measured');
           break;
@@ -129,8 +167,16 @@ class LoudnessService {
     }
   }
 
+  /// The scanner for worker [index], building the ones not needed until now.
+  LoudnessScanner _workerAt(int index) {
+    while (_scanners.length <= index) {
+      _scanners.add(_newScanner());
+    }
+    return _scanners[index];
+  }
+
   /// Measures one track, and stores what it found. True when a number landed.
-  Future<bool> _measure(Track track) async {
+  Future<bool> _measure(LoudnessScanner scanner, Track track) async {
     final path = _library.audioPath(track);
     if (path == null) {
       // No file where the row says there is one. Recorded as an implausible
@@ -140,7 +186,7 @@ class LoudnessService {
       return false;
     }
 
-    final measured = await _scanner.measure(path);
+    final measured = await scanner.measure(path);
     if (measured == null) {
       _library.setLoudness(track.id, lufs: Loudness.implausiblyQuietLufs);
       return false;
@@ -161,6 +207,6 @@ class LoudnessService {
   Future<void> dispose() async {
     _stopping = true;
     progress.dispose();
-    await _scanner.dispose();
+    await Future.wait(_scanners.map((scanner) => scanner.dispose()));
   }
 }
