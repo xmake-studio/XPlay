@@ -6,6 +6,7 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/formatting.dart';
 import '../../providers.dart';
+import '../../ui/navigation.dart';
 import '../../ui/widgets/context_menu.dart';
 import 'bulk_actions.dart';
 
@@ -32,6 +33,12 @@ Future<void> showLibraryMenu(
   /// that cannot measure. Passed in rather than read here because answering it
   /// means asking libmpv, which is a future and this is not.
   int unmeasured = 0,
+
+  /// Findings the match check is holding, or zero when it has never run.
+  ///
+  /// Passed in for the same reason [unmeasured] is: the number comes from a
+  /// query, and the caller has already made it to draw its own badge.
+  int flaggedMatches = 0,
 
   /// Turns on selection mode, which is otherwise only reachable by a long
   /// press or the button beside this one.
@@ -92,6 +99,20 @@ Future<void> showLibraryMenu(
           detail: 'So the loudness match knows what to correct',
           onSelected: () => _measureLoudness(navigator, ref),
         ),
+      // Not scoped to the filtered view, unlike everything above it: the check
+      // is about the library's *matched* tracks, which is a set the filter bar
+      // cannot express, and a review list that quietly held back half its
+      // findings because a genre chip was up would be worse than no list.
+      ContextMenuEntry(
+        icon: Icons.fact_check_outlined,
+        label: flaggedMatches > 0
+            ? 'Wrong matches (${Fmt.count(flaggedMatches, 'track')})'
+            : 'Check for wrong matches',
+        detail: flaggedMatches > 0
+            ? 'Recordings that may not be the song they are filed under'
+            : 'Checks the recordings XPlay picked for imported tracks',
+        onSelected: () => showWrongMatches(ref),
+      ),
       ContextMenuEntry(
         icon: Icons.download,
         label: notDownloaded.isEmpty

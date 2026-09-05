@@ -9,6 +9,10 @@ import 'source_health.dart';
 import 'source_models.dart';
 import 'track_source.dart';
 
+/// Waits until [provider] may be asked again, for a caller that is pacing
+/// itself. See [TrackMatcher.across].
+typedef SearchPacer = Future<void> Function(String provider);
+
 /// Finds downloadable audio for a track that came from a metadata-only source.
 ///
 /// Spotify gives XPlay a track list but no audio, so each entry has to be
@@ -19,7 +23,8 @@ import 'track_source.dart';
 class TrackMatcher {
   TrackMatcher(TrackSource source, {SourceHealth? health})
       : _sources = [source],
-        _health = health;
+        _health = health,
+        _pace = null;
 
   /// Searches [sources] at once, preferring the earlier one on a tie.
   ///
@@ -30,9 +35,23 @@ class TrackMatcher {
   /// queue that was where most of the wall-clock time went. Asked together, a
   /// dead source costs nothing but its own timeout, in parallel with the
   /// answer that was going to be used anyway.
-  TrackMatcher.across(List<TrackSource> sources, {SourceHealth? health})
-      : _sources = sources,
-        _health = health;
+  ///
+  /// [pace] holds each search back until the provider may be asked again.
+  /// Optional, and supplied only by the download queue: searching used to be
+  /// the one part of an import that ran completely unpaced, so pressing "retry
+  /// failed" on fifty-two tracks fired up to three queries against each of two
+  /// providers as fast as the event loop allowed — a couple of hundred
+  /// requests in half a minute, which is precisely the shape of traffic the
+  /// governor exists to avoid and the only kind this library ever collected a
+  /// real search rate limit for. A person clicking one track still searches
+  /// immediately; that is the interactive lane's whole point.
+  TrackMatcher.across(
+    List<TrackSource> sources, {
+    SourceHealth? health,
+    SearchPacer? pace,
+  })  : _sources = sources,
+        _health = health,
+        _pace = pace;
 
   final List<TrackSource> _sources;
 
@@ -40,10 +59,24 @@ class TrackMatcher {
   /// sources wants both of them asked, every time.
   final SourceHealth? _health;
 
+  /// What to wait on before each search, or null to search at once.
+  final SearchPacer? _pace;
+
   static const String _tag = 'matcher';
 
   /// Minimum score to accept a match.
-  static const int _acceptThreshold = 60;
+  ///
+  /// Public because the library audit re-asks this same question of matches
+  /// that were made long ago — "would today's rules have picked this?" — and
+  /// the answer has to be the one number, not a second copy of it that can
+  /// drift. See `MatchAudit`.
+  static const int acceptThreshold = 60;
+
+  /// The most a candidate can score when nothing in its title matches.
+  ///
+  /// Deliberately below what one word of title agreement is worth, so such a
+  /// candidate is both unacceptable and last. See the end of [scoreCandidate].
+  static const int _noTitleEvidenceCeiling = 20;
 
   /// The score at which searching stops, because nothing better is coming.
   ///
@@ -67,11 +100,20 @@ class TrackMatcher {
   /// Judged by the strict rule those are all rejected, and the mode that reads
   /// a track list without the video would find nothing at all.
   ///
+  /// [exclude] holds `provider:id` keys the answer may not be. It is how
+  /// "this is the wrong recording" is actually acted on: without it, asking
+  /// the matcher again is asking the same question of the same catalogue and
+  /// getting the same answer, so the re-match button deleted a file and
+  /// fetched the identical bytes back. The scoring cannot see what is wrong
+  /// with a match a person rejected — if it could, it would not have chosen it
+  /// — so the only usable instruction is "not that one".
+  ///
   /// Throws [NotFoundFailure] when nothing is close enough, with a hint that
   /// tells the user they can pick a source manually.
   Future<SourceTrack> findAudioFor(
     Track track, {
     bool approximateDuration = false,
+    Set<String> exclude = const {},
   }) async {
     final queries = _queriesFor(track);
     final confident = _confidentScore(track);
@@ -88,6 +130,12 @@ class TrackMatcher {
     // a track over a wait — one probe is how a rest ends, and the alternative
     // is a queue that refuses everything until a timer says otherwise.
     final sources = asking.isEmpty ? _sources.take(1).toList() : asking;
+
+    // Sources that answered at least one query. Its complement — skipped
+    // because resting, or asked and refused every time — is what the verdict
+    // at the end of this method turns on, so it is collected rather than
+    // merely logged.
+    final heard = <String>{};
 
     // The best candidate each source has offered so far, kept apart rather
     // than pooled. Pooling would quietly change what "preference" means: a
@@ -116,7 +164,12 @@ class TrackMatcher {
           refusal ??= failure;
           continue;
         }
+        heard.add(answer.source.key);
         for (final candidate in answer.results) {
+          if (exclude.contains(
+              '${candidate.ref.provider}:${candidate.ref.baseId}')) {
+            continue;
+          }
           final score = scoreCandidate(
             candidate,
             title: track.title,
@@ -143,7 +196,7 @@ class TrackMatcher {
     final best = chosen?.$1;
     final bestScore = chosen?.$2 ?? 0;
 
-    if (best == null || bestScore < _acceptThreshold) {
+    if (best == null || bestScore < acceptThreshold) {
       log.info(
         _tag,
         'no confident match for ${track.searchKey} (best score $bestScore)',
@@ -153,6 +206,39 @@ class TrackMatcher {
       // misleads the user and burns the track's retries on a problem that has
       // nothing to do with it.
       if (bestScore == 0 && refusal != null) throw refusal;
+
+      // The same mistake, one step subtler, and it is the one that actually
+      // bites. The guard above only fires when *nothing* was found, so it
+      // never fires in the case that matters: YouTube is resting off a
+      // refusal, SoundCloud answers with a mediocre near-miss, and a non-zero
+      // best score sends the track down the "not found" path with the one
+      // catalogue that had the answer never having been opened.
+      //
+      // Measured on this library's own queue: 52 tracks were retried while
+      // YouTube was resting a thirty-second strike, all 52 were written off as
+      // "Nothing found", and 19 of them matched on the first ask once YouTube
+      // was actually consulted — several at 100 and 115 against a threshold of
+      // 60. Not one of those was a scoring problem.
+      //
+      // So a source that was not heard from is not evidence of absence, and
+      // the verdict has to say which of the two happened. [NotFoundFailure] is
+      // terminal by design — it means "stop asking, this does not exist" — and
+      // is the wrong word for a catalogue nobody opened.
+      final unheard = [
+        for (final source in _sources)
+          if (!heard.contains(source.key)) source,
+      ];
+      if (unheard.isNotEmpty) {
+        final waiting = unheard.map((source) => source.displayName).join(', ');
+        log.info(_tag, 'not asked: $waiting — reporting a wait, not a miss');
+        // Retryable, and [DownloadManager._fail] already knows what to do with
+        // it: rest that source, defer the job for exactly as long as the rest
+        // lasts, and leave no error on the row. The track keeps its attempts
+        // and its place in the queue instead of landing in the wrong-matches
+        // list under a verdict nothing earned.
+        throw RateLimitFailure(service: unheard.first.displayName);
+      }
+
       throw NotFoundFailure(
         what: '"${track.artist} - ${track.title}"',
         hint: 'XPlay could not confidently find this track to download. '
@@ -242,12 +328,12 @@ class TrackMatcher {
     // and once the wrong file has been downloaded the track's own length is
     // the remix's, which makes the wrong answer self-reinforcing.
     //
-    // The guard is [_isWantedVersion], which only says yes when the names
+    // The guard is [isWantedVersion], which only says yes when the names
     // agree as well: an unrelated song that is merely *also* an original does
     // not get lifted over a remix of the right one.
     ranked.sort((a, b) {
-      final wantedA = _isWantedVersion(a.candidate, track);
-      final wantedB = _isWantedVersion(b.candidate, track);
+      final wantedA = isWantedVersion(a.candidate, track);
+      final wantedB = isWantedVersion(b.candidate, track);
       if (wantedA != wantedB) return wantedA ? -1 : 1;
 
       final byScore = b.score.compareTo(a.score);
@@ -279,6 +365,10 @@ class TrackMatcher {
 
   /// Whether [candidate] is plainly this song, in the version asked for.
   ///
+  /// Public for the same reason as [acceptThreshold]: the audit holds a
+  /// downloaded recording up against the track it was filed under, which is
+  /// exactly this question asked after the fact.
+  ///
   /// Both halves are needed and neither is enough. The variant alone would
   /// float every unrelated original in the results above the remix of the
   /// right song; the names alone are what a remix shares with its original,
@@ -288,7 +378,7 @@ class TrackMatcher {
   /// artist's name appearing somewhere in the candidate's title, artist or
   /// channel. Anything looser and this stops being a statement about identity
   /// and starts being a second, worse scoring function.
-  static bool _isWantedVersion(SourceTrack candidate, Track track) {
+  static bool isWantedVersion(SourceTrack candidate, Track track) {
     final wantedTitle = Ids.matchKey(track.title);
     final candidateTitle = Ids.matchKey(candidate.title);
     if (wantedTitle.isEmpty || candidateTitle.isEmpty) return false;
@@ -297,17 +387,63 @@ class TrackMatcher {
       return false;
     }
 
+    final wantedArtist = Ids.matchKey(track.artist);
+    final haystack = '$candidateTitle ${Ids.matchKey(candidate.artist)} '
+        '${Ids.matchKey(candidate.uploaderName ?? '')}';
+    final namesTheArtist =
+        _isCheckableArtist(wantedArtist) && haystack.contains(wantedArtist);
+
     // A title that says "remix" is asking for one, whatever the library's
     // variant column holds — see the same reasoning in [scoreCandidate].
     final saysVariant = !candidate.variant.isOriginal &&
         wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm));
-    if (candidate.variant != track.variant && !saysVariant) return false;
+    // And a cover by the artist we asked for is their recording of this song,
+    // which is the version an original was asking for.
+    final coverByWantedArtist = track.variant.isOriginal &&
+        candidate.variant == TrackVariant.cover &&
+        namesTheArtist;
+    if (candidate.variant != track.variant &&
+        !saysVariant &&
+        !coverByWantedArtist) {
+      return false;
+    }
 
-    final wantedArtist = Ids.matchKey(track.artist);
     if (!_isCheckableArtist(wantedArtist)) return true;
-    final haystack = '$candidateTitle ${Ids.matchKey(candidate.artist)} '
-        '${Ids.matchKey(candidate.uploaderName ?? '')}';
-    return haystack.contains(wantedArtist);
+    return namesTheArtist;
+  }
+
+  /// Words that mean "a stand-in for the recording" rather than the recording.
+  ///
+  /// [Ids.matchKey] strips bracketed qualifiers, which is right nearly
+  /// everywhere — "(Official Video)", "[HD]", "(Remastered)" are noise — and
+  /// wrong for this handful, where the bracket is the whole difference between
+  /// the song and something that is not the song. A karaoke cut of "Если в
+  /// сердце живёт любовь" has the same name, the same artist and the same
+  /// length as the record, and would otherwise clear the exemption above on
+  /// all three.
+  ///
+  /// Only consulted where that exemption is being considered, so the worst
+  /// this can do is decline to relax a rule — never tighten one.
+  static const List<String> _standInWords = [
+    'karaoke',
+    'караоке',
+    'минус',
+    'minus one',
+    'backing track',
+  ];
+
+  /// Both sides folded but *not* keyed, which is the whole point: [Ids.matchKey]
+  /// is what throws the bracket away, so asking it whether a bracket said
+  /// "karaoke" can only ever be answered no.
+  static bool _isStandIn(SourceTrack candidate, String wantedRawTitle) {
+    final candidateText = Ids.fold(candidate.title);
+    final wantedText = Ids.fold(wantedRawTitle);
+    for (final word in _standInWords) {
+      if (candidateText.contains(word) && !wantedText.contains(word)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Seconds between a candidate's length and the one we are looking for, or
@@ -325,7 +461,7 @@ class TrackMatcher {
   (SourceTrack, int)? _pick(Map<String, (SourceTrack, int)> bySource) {
     for (final source in _sources) {
       final held = bySource[source.key];
-      if (held != null && held.$2 >= _acceptThreshold) return held;
+      if (held != null && held.$2 >= acceptThreshold) return held;
     }
 
     (SourceTrack, int)? best;
@@ -342,6 +478,9 @@ class TrackMatcher {
   /// class was rearranged to stop.
   Future<_Answer> _ask(TrackSource source, String query) async {
     try {
+      // Inside the try: a pacer that throws is a refusal like any other, and
+      // must not escape past the [Future.wait] this runs under.
+      await _pace?.call(source.key);
       final results = await source.search(query, limit: 8);
       _health?.noteSuccess(source.key);
       return _Answer(source: source, results: results);
@@ -388,12 +527,16 @@ class TrackMatcher {
     var score = 0;
 
     // --- title ---------------------------------------------------------
+    // Kept rather than added straight in, because zero of it is a verdict:
+    // see the "nothing says this is the same song" case at the end.
+    var titleScore = 0;
+
     // An empty key matches another empty key exactly, which is a full-marks
     // title agreement between two names that were never compared at all.
     if (wantedTitle.isEmpty || candidateTitle.isEmpty) {
-      score += 0;
+      titleScore = 0;
     } else if (candidateTitle == wantedTitle) {
-      score += 45;
+      titleScore = 45;
       // An exact title is worth more when it is the only thing there is.
       //
       // The artist on a track imported from a Spotify export is whoever holds
@@ -409,13 +552,14 @@ class TrackMatcher {
       // duration is known it is the stronger signal and does this job already,
       // and handing an exact title enough on its own to clear the bar is how a
       // cover gets in ahead of the recording nobody uploaded under that name.
-      if (duration == Duration.zero) score += 10;
+      if (duration == Duration.zero) titleScore += 10;
     } else if (candidateTitle.contains(wantedTitle) ||
         wantedTitle.contains(candidateTitle)) {
-      score += 30;
+      titleScore = 30;
     } else {
-      score += (_wordOverlap(wantedTitle, candidateTitle) * 30).round();
+      titleScore = (_wordOverlap(wantedTitle, candidateTitle) * 30).round();
     }
+    score += titleScore;
 
     // --- artist --------------------------------------------------------
     final int artistScore;
@@ -521,7 +665,29 @@ class TrackMatcher {
     final wantedSaysVariant = !candidate.variant.isOriginal &&
         wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm));
 
-    if (candidate.variant == wantedVariant || wantedSaysVariant) {
+    // A cover credited to the artist that was asked for is that artist's
+    // recording, not a downgrade of somebody else's.
+    //
+    // The case: "RADIO TAPOK - Black Betty". Their upload is titled "Black
+    // Betty (Cover by Radio Tapok | на русском)", so the parser reads a cover,
+    // the library's variant column says original, and the one correct result
+    // lost 25 points for being exactly what was asked for — while an unrelated
+    // song of theirs, "Чёрный октябрь", collected the +10 for being an
+    // original and finished above it. Nearly everything that artist records is
+    // a cover, and the same is true of most of a covers channel's catalogue.
+    //
+    // Narrow on purpose. It needs the artist we asked for to actually appear
+    // on the candidate, which is what separates "their cover of this song"
+    // from "somebody's cover of this song" — the latter is still a downgrade
+    // and still costs 25.
+    final coverByWantedArtist = wantedVariant.isOriginal &&
+        candidate.variant == TrackVariant.cover &&
+        _isCheckableArtist(wantedArtist) &&
+        haystack.contains(wantedArtist);
+
+    if (candidate.variant == wantedVariant ||
+        wantedSaysVariant ||
+        coverByWantedArtist) {
       score += 10;
     } else if (wantedVariant.isOriginal) {
       score -= 25;
@@ -570,8 +736,94 @@ class TrackMatcher {
     // intended trade. A track the user is told was not found costs them a
     // manual search; a track quietly filled with the wrong song costs them the
     // rest of the library's credibility, and is only ever noticed by listening.
+    //
+    // ## Except when the title and the length settle it between them
+    //
+    // The trade above was priced on the assumption that the artist is the only
+    // corroboration there is. On this library it is not, and the bill came to
+    // 236 of 590 refusals landing on exactly this clamp — every one of them
+    // one point below the bar, which is the shape of a rule doing something
+    // other than what it was written for.
+    //
+    // What is actually in that pile, measured against the 48 tracks the queue
+    // had given up on:
+    //
+    //  * an artist written in a different script from the one the upload uses
+    //    — "Splean" against СПЛИН, "Smyslovye Gallyutsinatsii" against
+    //    Смысловые Галлюцинации, "BaishaJAWS" against 白鯊JAWS;
+    //  * a rights holder or a studio credited as the artist, which no upload
+    //    of the music ever names — "Gaijin Entertainment", "WoT Music Team",
+    //    "Starbreeze Entertainment", "物語シリーズ".
+    //
+    // Neither is a doubt about identity. "Arzagir 4.04 (Intro)" at 88 seconds
+    // against an upload called "Arzagir 4.04 (Intro)" of 88 seconds is that
+    // recording, whatever the channel is called, and refusing it teaches the
+    // user that the wrong-matches screen is where tracks go to be lost.
+    //
+    // So the clamp stands unless the title and the length *both* say this is
+    // the same recording: the title carries the whole of the name asked for,
+    // and the length agrees as closely as this scorer knows how to say. That
+    // second half is what keeps it honest — every wrong candidate in the
+    // measured set fails it, and fails it by a mile rather than by a second
+    // ("Stranger Things 2 [Full Album]" at 4298s against 3025s, "RHCP vs Yolka
+    // at Can't Stop vs Прованс" at 53s against 23s). A title alone is exactly
+    // what the clamp was added to stop being enough, and it still is not.
     if (artistScore == 0 && _isCheckableArtist(wantedArtist)) {
-      return math.min(score, _acceptThreshold - 1);
+      // Exact, a containment either way, or every word longer than two
+      // characters accounted for — the three branches above that are about the
+      // names rather than about how many words happen to coincide. Partial
+      // overlap is deliberately not enough: that is the branch that scores a
+      // fraction of 30, and a fraction of a title is exactly the evidence this
+      // clamp exists to distrust.
+      final namedInFull = titleScore >= 30;
+      // To the second, and not "within a second or two", which is the line
+      // this was argued down to rather than the line it started at.
+      //
+      // A tolerance costs more than it looks. The case directly above — a
+      // Korean song called "Dancing on the Edge", by OpalROSE, 199 seconds
+      // against the 200 that was asked for — is one second away from the
+      // wanted length, and so is the correct SoundCloud upload of "Если в
+      // сердце живёт любовь", at 189 against 190. Nothing numeric separates
+      // them: one is a different song of nearly the same length and the other
+      // is the right recording reported by a source that truncates where the
+      // library rounded. Any band wide enough to admit the second admits the
+      // first.
+      //
+      // So the tie is broken on which mistake is worth making. Refusing costs
+      // a track that lands in the review list, where its own upload can be
+      // chosen by hand in one click; admitting costs a file that is quietly
+      // the wrong song and is only ever found by listening to it. Measured
+      // over the 48 tracks this library had given up on, exact seconds
+      // recovers 20 of them and a two-second band recovers 24 — four tracks,
+      // against a guarantee.
+      final lengthAgrees = duration > Duration.zero &&
+          candidate.duration > Duration.zero &&
+          candidate.duration.inSeconds == duration.inSeconds;
+
+      if (!namedInFull || !lengthAgrees || _isStandIn(candidate, title)) {
+        return math.min(score, acceptThreshold - 1);
+      }
+    }
+
+    // --- nothing says this is the same song ------------------------------
+    // The mirror of the rule above, and the one it turned out to be missing.
+    // Not a word of the title we asked for appears in the candidate's — not
+    // exactly, not as a substring, not one word of overlap — so every point it
+    // has is for the artist being right, the length being ordinary and the
+    // variant being original, all three of which the artist's *other* songs
+    // also have.
+    //
+    // The case: searching for "RADIO TAPOK - Black Betty" put "Чёрный
+    // октябрь" first, on 30 for the exact artist + 10 for the variant + 30 for
+    // a length that happened to agree, over the actual Black Betty upload.
+    //
+    // Capped low rather than at the threshold, because this is about order as
+    // much as acceptance: refusing to *auto-download* the wrong song is not
+    // much use if it is still drawn at the top of the list the user is reading
+    // instead. Below anything with even one word of title agreement, which is
+    // worth 30 / word-count at the very least.
+    if (titleScore == 0 && wantedTitle.isNotEmpty) {
+      return math.min(score, _noTitleEvidenceCeiling);
     }
 
     return score;
@@ -706,7 +958,7 @@ class RankedCandidate {
   final int score;
 
   /// Whether the matcher would have taken this one unattended.
-  bool get isConfident => score >= TrackMatcher._acceptThreshold;
+  bool get isConfident => score >= TrackMatcher.acceptThreshold;
 }
 
 /// What one source made of one query.

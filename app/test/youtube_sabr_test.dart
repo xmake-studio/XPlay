@@ -211,6 +211,62 @@ void main() {
       ]);
       expect(readSabrResponse(body, itag: 251).error, contains('sabr.'));
     });
+
+    // The part that says why a transfer stops around a megabyte. It was being
+    // scanned for the text "sabr." like an error message, which a two-byte
+    // protobuf never contains, so the one statement the server makes about the
+    // proof of origin was read as nothing at all.
+    group('the stream protection status', () {
+      test('is read as a status rather than as text', () {
+        final body = _ump([
+          (58, (ProtoWriter()..varint(1, 3)).toBytes()),
+        ]);
+        expect(
+          readSabrResponse(body, itag: 251).protection,
+          SabrProtection.required,
+        );
+      });
+
+      test('reads the healthy and catching-up states too', () {
+        for (final (wire, expected) in [
+          (1, SabrProtection.ok),
+          (2, SabrProtection.pending),
+        ]) {
+          final body = _ump([(58, (ProtoWriter()..varint(1, wire)).toBytes())]);
+          expect(readSabrResponse(body, itag: 251).protection, expected);
+        }
+      });
+
+      // A single answer may carry the transition. Where it ended up is what
+      // decides whether asking again is worth anything.
+      test('takes the last status in the answer', () {
+        final body = _ump([
+          (58, (ProtoWriter()..varint(1, 2)).toBytes()),
+          (58, (ProtoWriter()..varint(1, 3)).toBytes()),
+        ]);
+        expect(
+          readSabrResponse(body, itag: 251).protection,
+          SabrProtection.required,
+        );
+      });
+
+      test('is absent when the server did not say', () {
+        final body = _ump([
+          (20, _mediaHeader(id: 0, itag: 251, start: 0)),
+          (21, _media(0, [1, 2, 3])),
+        ]);
+        expect(readSabrResponse(body, itag: 251).protection, isNull);
+      });
+
+      // An unfamiliar value must not be read as one of the known ones — least
+      // of all as `required`, which ends a download.
+      test('ignores a status it does not recognise', () {
+        final body = _ump([
+          (58, (ProtoWriter()..varint(1, 99)).toBytes()),
+        ]);
+        expect(readSabrResponse(body, itag: 251).protection, isNull);
+      });
+    });
   });
 
   group('assembling', () {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -37,6 +38,31 @@ import 'youtube_sabr.dart';
 /// each video needs only a player call made from inside the page, which is
 /// milliseconds and no playback at all — so a queue of hundreds is served by
 /// the single session captured at the start.
+///
+/// ## Why the silence and the parking are load-bearing
+///
+/// A hidden page playing YouTube is not hidden if it can be heard, and it was
+/// audible in three separate ways, each with its own cause.
+///
+/// It played the first seconds of every download aloud, because muting was
+/// done by a script the warm-up loop injected on its polling interval — the
+/// page had already been playing for a second or two by the time the mute
+/// arrived. That is fixed by [_silenceScript], which is registered as a
+/// document-start user script and so runs before any page script of YouTube's
+/// does. It pins mute rather than setting it, because the player restores the
+/// volume it remembers as soon as it has an element to restore it onto.
+///
+/// It took the machine's media keys, because Windows gives them to whichever
+/// process holds the system media session and a page playing audible media
+/// takes that session. XPlay holds one of its own through `smtc_windows`, so
+/// the engine was answering the keys meant for the app's own player.
+///
+/// And left on a watch page it eventually played something nobody asked for:
+/// when the video ends YouTube's autonav moves the page onto a recommendation
+/// and plays that, minutes after the download it was opened for finished. The
+/// answer to both of those is [_park] — the page is sent to a blank document
+/// the moment a capture lands, so between downloads there is no player alive
+/// to hold a media session or to advance itself.
 class YoutubeAttestation {
   YoutubeAttestation({this.warmUpVideoId = 'jNQXAC9IVRw'});
 
@@ -49,6 +75,10 @@ class YoutubeAttestation {
   static const String _tag = 'youtube';
 
   HeadlessInAppWebView? _engine;
+
+  /// Held so it can be disposed with the engine: an environment is a browser
+  /// process, not a settings object.
+  WebViewEnvironment? _environment;
   Completer<bool>? _ready;
 
   /// Whether a session has been captured and videos can be asked about.
@@ -84,22 +114,75 @@ class YoutubeAttestation {
   ///
   /// Safe to call repeatedly: the work happens once and later callers wait on
   /// the same future.
-  Future<bool> warmUp({Duration timeout = const Duration(seconds: 90)}) {
+  ///
+  /// [videoId] is the video to warm up *on*, and passing the one that is
+  /// actually wanted is worth a page load. The engine used to warm up on
+  /// [warmUpVideoId] and then park, so the first download of a run paid for
+  /// two captures: one on a video nobody asked for and one on the video it
+  /// wanted. Warming up on the wanted video collapses those into one, and the
+  /// page is left on it — [_sessionFor] peeks before it navigates anywhere, and
+  /// parks when it is done.
+  Future<bool> warmUp({
+    Duration timeout = const Duration(seconds: 90),
+    String? videoId,
+  }) {
     final existing = _ready;
     if (existing != null) return existing.future;
 
     final ready = Completer<bool>();
     _ready = ready;
-    unawaited(_warmUp(ready, timeout));
+    unawaited(_warmUp(ready, timeout, videoId));
     return ready.future;
   }
 
-  Future<void> _warmUp(Completer<bool> ready, Duration timeout) async {
+  /// How long to wait before asking the page again, the first time.
+  ///
+  /// The interval used to be a flat two seconds, and that number was the
+  /// single largest avoidable delay in the whole download path. A capture
+  /// normally lands within the first second or so of the page — but nothing
+  /// looked for it until two seconds had passed, and the same two seconds were
+  /// then paid again per video, serialised across the queue, on top of a
+  /// warm-up that paid four of them before the first byte of the first track
+  /// moved.
+  ///
+  /// Polling is nearly free: the peek is one small JavaScript call into a page
+  /// that is already loaded. So the wait starts short and grows towards
+  /// [_maxPoll], which keeps a page that is genuinely slow from being asked
+  /// hundreds of times while a page that is ready is noticed at once.
+  static const Duration _firstPoll = Duration(milliseconds: 150);
+
+  /// The longest gap between two polls.
+  static const Duration _maxPoll = Duration(milliseconds: 500);
+
+  static Duration _grow(Duration wait) {
+    final grown = wait * 1.6;
+    return grown > _maxPoll ? _maxPoll : grown;
+  }
+
+  /// How often the hook script is pushed into the page again.
+  ///
+  /// Separate from the poll interval, and deliberately much slower than it.
+  /// Re-running the hook is not a read: it nudges a stalled player and seeks
+  /// it forward, which is the right thing to do occasionally and the wrong
+  /// thing to do three times a second. So the fast loop does the cheap peek
+  /// and the hook is re-pushed on its own, slower schedule.
+  static const Duration _injectEvery = Duration(seconds: 1);
+
+  Future<void> _warmUp(
+    Completer<bool> ready,
+    Duration timeout,
+    String? videoId,
+  ) async {
     try {
       final engine = HeadlessInAppWebView(
-        initialUrlRequest: URLRequest(
-          url: WebUri('https://www.youtube.com/watch?v=$warmUpVideoId'),
-        ),
+        webViewEnvironment: _environment = await _mutedEnvironment(),
+        // Brought up on a blank document rather than straight onto the video.
+        // The silencing script has to be in place before YouTube's own scripts
+        // run or the opening seconds are audible, and registering a user
+        // script is a round trip of its own — starting blank makes that
+        // ordering something this code decides rather than something two round
+        // trips race over.
+        initialUrlRequest: URLRequest(url: WebUri(_idlePage)),
         initialSettings: InAppWebViewSettings(
           // The player only mints a session for something it is actually
           // playing, and it will not start without this on a page nobody has
@@ -111,6 +194,22 @@ class YoutubeAttestation {
           userAgent: _userAgent,
           transparentBackground: true,
         ),
+        // Both of these have to be in place before YouTube has run a line, and
+        // for the same reason: the things they are there for happen in the
+        // first second or two of the page. The player is audible before a
+        // mute injected on a polling interval arrives, and it makes the one
+        // request the capture needs before a hook injected on that interval
+        // exists to see it.
+        initialUserScripts: UnmodifiableListView<UserScript>([
+          UserScript(
+            source: _silenceScript,
+            injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          ),
+          UserScript(
+            source: _hookScript,
+            injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+          ),
+        ]),
         onWebViewCreated: (_) => log.debug(_tag, 'attestation engine created'),
         onConsoleMessage: (_, message) =>
             log.debug(_tag, 'engine console: ${message.message}'),
@@ -124,28 +223,44 @@ class YoutubeAttestation {
         return;
       }
 
-      final deadline = DateTime.now().add(timeout);
+      // On the video that is actually wanted whenever there is one, so the
+      // first download of a run pays for one capture rather than two.
+      final warmOn = videoId ?? warmUpVideoId;
+      await controller.loadUrl(
+        urlRequest: URLRequest(
+          url: WebUri('https://www.youtube.com/watch?v=$warmOn'),
+        ),
+      );
+
       // The page is a single-page app that finishes loading well before the
       // player exists, so this waits for the player rather than for the load.
-      while (DateTime.now().isBefore(deadline)) {
-        await Future<void>.delayed(const Duration(seconds: 2));
-        try {
-          await controller.evaluateJavascript(source: _hookScript);
-          final captured = await controller.evaluateJavascript(
+      final captured = await _pollUntil(
+        controller,
+        timeout,
+        () async {
+          final answer = await controller.evaluateJavascript(
             source: 'window.__xplayCaptured === true',
           );
-          if (captured == true || captured == 'true') {
-            _captured = true;
-            log.info(_tag, 'playback session captured by the built-in engine');
-            ready.complete(true);
-            return;
-          }
-        } on Object catch (error) {
-          log.debug(_tag, 'warm-up poll failed: $error');
-        }
+          return answer == true || answer == 'true' ? true : null;
+        },
+      );
+
+      if (captured ?? false) {
+        _captured = true;
+        log.info(_tag, 'playback session captured by the built-in engine');
+        // Read while the page is still a YouTube document. Parking takes
+        // the answer away with it, and the id is wanted long afterwards.
+        await readVisitorData();
+        // Left on the video when one was asked for: [_sessionFor] is about to
+        // peek at this very page, and parking would throw away the capture it
+        // is waiting for and make it load the same URL again.
+        if (videoId == null) await _park();
+        ready.complete(true);
+        return;
       }
 
       log.warn(_tag, 'the built-in engine did not produce a session in time');
+      await _park();
       ready.complete(false);
     } on Object catch (error, stackTrace) {
       log.error(_tag, 'the built-in engine failed to start', error, stackTrace);
@@ -191,44 +306,247 @@ class YoutubeAttestation {
     return mine;
   }
 
+  /// A proof of origin this size or larger is the attested one.
+  ///
+  /// The page's opening playback request carries a placeholder of about ten
+  /// bytes, minted before the attestation call has returned; the real one is
+  /// well over a hundred. Thirty-two is comfortably between the two and is the
+  /// bar this class used to apply — reinstated as a *preference* rather than
+  /// as the gate it was, because a gate is what stopped this working when the
+  /// shapes moved. See `note` in the hook script.
+  static const int _strongProofBytes = 32;
+
+  /// How long to keep asking after a weak capture has already landed.
+  ///
+  /// Paid only when the page has given a placeholder and nothing better yet,
+  /// and settled by measurement rather than by taste. At four seconds — the
+  /// first guess — eleven captures over one queue split six weak to five
+  /// strong, and every one of the weak ones settled between 4.3 and 4.9
+  /// seconds after the player's first console line: the grace was expiring
+  /// while the attestation call was still in flight, not after it had failed.
+  ///
+  /// Twelve is chosen against what the wait is being weighed against. A weak
+  /// proof is not a slower download, it is a download that stops just short of
+  /// a megabyte and is then retried — so the alternative to waiting twelve
+  /// seconds is spending a minute or more discovering that it was not worth
+  /// skipping. A page that does produce an attested token returns the moment
+  /// it arrives and pays none of this.
+  static const Duration _strongProofGrace = Duration(seconds: 12);
+
   Future<SabrSession?> _sessionFor(String videoId) async {
-    if (!await warmUp()) return null;
+    // Warmed up on this video when the engine is starting cold, so the first
+    // download of a run is not charged for a capture of something else first.
+    if (!await warmUp(videoId: videoId)) return null;
     final controller = _engine?.webViewController;
     if (controller == null) return null;
 
-    try {
-      await controller.loadUrl(
-        urlRequest: URLRequest(
-          url: WebUri('https://www.youtube.com/watch?v=$videoId'),
-        ),
-      );
+    // The best capture seen during this call, and when the first one landed.
+    // Held out here rather than inside the poll because the poll runs twice —
+    // once before navigating and once after — and a strong proof captured by
+    // the warm-up must not be thrown away by the second one starting over.
+    _Capture? best;
+    DateTime? firstSeen;
 
-      final deadline = DateTime.now().add(const Duration(seconds: 60));
-      while (DateTime.now().isBefore(deadline)) {
-        await Future<void>.delayed(const Duration(seconds: 2));
-        try {
-          await controller.evaluateJavascript(source: _hookScript);
-          final raw = await controller.evaluateJavascript(
-            source: 'window.__xplayPeek(${jsonEncode(videoId)})',
-          );
-          final answer = _decode(raw);
-          if (answer == null || answer['ok'] != true) continue;
-
-          return SabrSession(
-            playbackUrl: answer['playbackUrl'] as String,
-            ustreamerConfig: base64Decode(answer['ustreamerConfig'] as String),
-            streamerContext: base64Decode(answer['streamerContext'] as String),
-          );
-        } on Object catch (error) {
-          log.debug(_tag, 'engine poll for $videoId failed: $error');
-        }
+    /// Takes [capture] if it beats what is held, and says whether to stop.
+    ///
+    /// Stops on a proof that is strong enough to be the attested one, and
+    /// otherwise once the grace period has run out — at which point whatever
+    /// was captured is used, which is exactly what this class did
+    /// unconditionally before.
+    bool settle(_Capture? capture) {
+      if (capture == null) return false;
+      if (best == null || capture.proofBytes > best!.proofBytes) {
+        best = capture;
       }
+      firstSeen ??= DateTime.now();
+      if (best!.proofBytes >= _strongProofBytes) return true;
+      return DateTime.now().difference(firstSeen!) >= _strongProofGrace;
+    }
+
+    try {
+      // The warm-up may have been done on this very video and left the page
+      // sitting on it. Asking before navigating costs one JavaScript call and
+      // saves a whole page load and capture when it answers.
+      if (settle(await _peek(controller, videoId))) {
+        return _accept(videoId, best!);
+      }
+
+      // Only when nothing at all has been captured. A weak capture in hand is
+      // this page already playing this video, and reloading it would throw
+      // away the URL that goes with the proof and start the wait again.
+      if (best == null) {
+        await controller.loadUrl(
+          urlRequest: URLRequest(
+            url: WebUri('https://www.youtube.com/watch?v=$videoId'),
+          ),
+        );
+      }
+
+      await _pollUntil<Object>(
+        controller,
+        const Duration(seconds: 60),
+        () async => settle(await _peek(controller, videoId)) ? true : null,
+      );
+      if (best != null) return _accept(videoId, best!);
 
       log.debug(_tag, 'the engine produced no session for $videoId in time');
       return null;
     } on Object catch (error) {
       log.debug(_tag, 'asking the engine about $videoId failed: $error');
       return null;
+    } finally {
+      // However it went, the page does not stay on a video. Everything the
+      // download needs has been copied out by now and is fetched by the app
+      // itself; what a watch page left open goes on to do — hold the media
+      // keys, then autonav onto a recommendation and play it — is nobody's
+      // idea of a download finishing.
+      await _park();
+    }
+  }
+
+  /// Logs what was settled on and hands back the session itself.
+  ///
+  /// Worth a line each time, because a session built on a placeholder proof
+  /// downloads about a megabyte and then stops, and that is the one failure in
+  /// this app whose cause is invisible from the symptom.
+  SabrSession _accept(String videoId, _Capture capture) {
+    if (capture.proofBytes >= _strongProofBytes) {
+      log.debug(
+        _tag,
+        'session for $videoId carries a ${capture.proofBytes}-byte proof',
+      );
+    } else {
+      log.warn(
+        _tag,
+        'session for $videoId carries only a ${capture.proofBytes}-byte proof '
+        'of origin; the page never produced an attested one, so this download '
+        'may stop at the per-video budget',
+      );
+    }
+    return capture.session;
+  }
+
+  /// Asks the page for [videoId]'s session, or null when it has none yet.
+  Future<_Capture?> _peek(
+    InAppWebViewController controller,
+    String videoId,
+  ) async {
+    try {
+      final raw = await controller.evaluateJavascript(
+        source: 'window.__xplayPeek && window.__xplayPeek('
+            '${jsonEncode(videoId)})',
+      );
+      final answer = _decode(raw);
+      if (answer == null || answer['ok'] != true) return null;
+
+      return _Capture(
+        session: SabrSession(
+          playbackUrl: answer['playbackUrl'] as String,
+          ustreamerConfig: base64Decode(answer['ustreamerConfig'] as String),
+          streamerContext: base64Decode(answer['streamerContext'] as String),
+        ),
+        proofBytes: (answer['proofBytes'] as num?)?.toInt() ?? 0,
+      );
+    } on Object catch (error) {
+      log.debug(_tag, 'engine peek for $videoId failed: $error');
+      return null;
+    }
+  }
+
+  /// Asks [check] repeatedly until it answers or [timeout] runs out.
+  ///
+  /// Two schedules run here, and keeping them apart is the point. [check] is a
+  /// read and runs on the fast one, so a page that is ready is noticed within
+  /// a fraction of a second. The hook script is a *write* — it seeks a stalled
+  /// player forward — and runs on the slow one, because doing that several
+  /// times a second would disturb the very playback the capture depends on.
+  Future<T?> _pollUntil<T extends Object>(
+    InAppWebViewController controller,
+    Duration timeout,
+    Future<T?> Function() check,
+  ) async {
+    final deadline = DateTime.now().add(timeout);
+    var wait = _firstPoll;
+    // Seeded to now rather than left null, so the first *injection* is a
+    // second away while the first *read* is a hundred and fifty milliseconds
+    // away. The hook is already in the page as a document-start user script;
+    // pushing it again before the player exists would only seek an element
+    // that is not there yet.
+    var lastInject = DateTime.now();
+
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(wait);
+      wait = _grow(wait);
+
+      final now = DateTime.now();
+      if (now.difference(lastInject) >= _injectEvery) {
+        lastInject = now;
+        try {
+          await controller.evaluateJavascript(source: _hookScript);
+        } on Object catch (error) {
+          log.debug(_tag, 'engine hook injection failed: $error');
+        }
+      }
+
+      try {
+        final answer = await check();
+        if (answer != null) return answer;
+      } on Object catch (error) {
+        log.debug(_tag, 'engine poll failed: $error');
+      }
+    }
+    return null;
+  }
+
+  /// A browser environment whose audio output is switched off in the engine
+  /// itself, below anything a page can reach.
+  ///
+  /// [_silenceScript] mutes every media element and holds them muted, and that
+  /// is worth keeping — but it is a page-level answer to a page-level problem,
+  /// and it can be got around. A muted element's audio is still audible if the
+  /// player routes it through an `AudioContext`, because the element's mute no
+  /// longer governs the sound once it is in a Web Audio graph. And a document
+  /// the script somehow does not land on is not covered at all.
+  ///
+  /// `--mute-audio` is Chromium's own switch and applies to the whole browser
+  /// process, so no script, graph or timing gap gets under it. It silences
+  /// output only — the media still loads, decodes and plays, which is what the
+  /// session depends on.
+  ///
+  /// Windows only: this is a WebView2 environment option, and the app builds no
+  /// other webview, so nothing else in the process inherits it. Android has no
+  /// equivalent here and keeps the page-level answer, which is why the Web
+  /// Audio route is closed there too.
+  static Future<WebViewEnvironment?> _mutedEnvironment() async {
+    if (defaultTargetPlatform != TargetPlatform.windows) return null;
+    try {
+      return await WebViewEnvironment.create(
+        settings: WebViewEnvironmentSettings(
+          additionalBrowserArguments: '--mute-audio',
+        ),
+      );
+    } on Object catch (error) {
+      // Worth carrying on without: the page-level mute still covers the
+      // ordinary case, and no session at all is the worse outcome.
+      log.warn(_tag, 'could not mute the engine at the browser level: $error');
+      return null;
+    }
+  }
+
+  /// Sends the page to a blank document.
+  ///
+  /// This is where the engine sits whenever it is not mid-capture, which is
+  /// nearly all of the time: one page load and a couple of seconds per video,
+  /// against a queue that can run for an hour.
+  Future<void> _park() async {
+    final controller = _engine?.webViewController;
+    if (controller == null) return;
+    try {
+      await controller.loadUrl(
+        urlRequest: URLRequest(url: WebUri(_idlePage)),
+      );
+    } on Object catch (error) {
+      log.debug(_tag, 'could not park the engine: $error');
     }
   }
 
@@ -249,21 +567,190 @@ class YoutubeAttestation {
 
   Future<void> dispose() async {
     final engine = _engine;
+    final environment = _environment;
     _engine = null;
+    _environment = null;
     _ready = null;
     _captured = false;
     if (engine != null) await engine.dispose();
+    // After the engine, which is running inside it — and tolerated when it
+    // will not go: disposing the engine takes the environment's channel with
+    // it on Windows, so this arrives to find nothing listening and throws
+    // MissingPluginException. The environment is a browser process and worth
+    // asking to release, but not at the cost of failing a shutdown that has
+    // otherwise finished.
+    try {
+      if (environment != null) await environment.dispose();
+    } on Object catch (error) {
+      log.debug(_tag, 'the engine environment did not need releasing: $error');
+    }
   }
 
   static const String _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
+  /// Where the engine sits when it is not capturing anything.
+  static const String _idlePage = 'about:blank';
+
+  /// Runs before any script of the page's own, on every document the engine
+  /// loads, and makes the page incapable of being heard.
+  ///
+  /// The capture hook below also mutes, but it cannot be what does this: it is
+  /// injected by a loop that polls every two seconds, so by the time it lands
+  /// the player has been playing out loud for a second or more — which is
+  /// exactly what a download sounded like. This is registered as a
+  /// document-start user script instead, so it is in place before YouTube has
+  /// run a line.
+  static const String _silenceScript = r'''
+(function () {
+  if (window.__xplaySilenced) return true;
+  window.__xplaySilenced = true;
+
+  var media = window.HTMLMediaElement && HTMLMediaElement.prototype;
+  if (!media) return true;
+
+  var mutedProperty = Object.getOwnPropertyDescriptor(media, 'muted');
+  var volumeProperty = Object.getOwnPropertyDescriptor(media, 'volume');
+  if (!mutedProperty || !mutedProperty.set) return true;
+
+  function silence(element) {
+    try {
+      mutedProperty.set.call(element, true);
+      if (volumeProperty && volumeProperty.set) {
+        volumeProperty.set.call(element, 0);
+      }
+    } catch (e) {}
+  }
+
+  // Pinned rather than set once. The player writes the volume and mute state
+  // it remembers onto the element as soon as it has one, so a value written
+  // here beforehand is written over a moment later. Reads answer what was
+  // asked for, so nothing sits in a loop trying to make it stick.
+  //
+  // Muted is also what the session depends on: an unmuted page nobody has
+  // clicked is not allowed to autoplay at all, and a player that never starts
+  // never mints anything.
+  Object.defineProperty(media, 'muted', {
+    configurable: true,
+    enumerable: mutedProperty.enumerable,
+    get: function () { return true; },
+    set: function () { silence(this); }
+  });
+  if (volumeProperty && volumeProperty.set) {
+    Object.defineProperty(media, 'volume', {
+      configurable: true,
+      enumerable: volumeProperty.enumerable,
+      get: function () { return 0; },
+      set: function () { silence(this); }
+    });
+  }
+
+  // Nothing starts before it is silent. play() covers what the player starts
+  // itself; createElement covers an element that starts from an autoplay
+  // attribute and so never goes through play() at all.
+  var play = media.play;
+  media.play = function () {
+    silence(this);
+    return play.apply(this, arguments);
+  };
+
+  var createElement = Document.prototype.createElement;
+  Document.prototype.createElement = function () {
+    var element = createElement.apply(this, arguments);
+    try {
+      if (element instanceof HTMLMediaElement) silence(element);
+    } catch (e) {}
+    return element;
+  };
+
+  document.addEventListener('play', function (event) {
+    silence(event.target);
+  }, true);
+  // Setting a value it already holds fires nothing, so this cannot feed
+  // itself.
+  document.addEventListener('volumechange', function (event) {
+    silence(event.target);
+  }, true);
+
+  // Web Audio is the way around a muted element, and the likeliest explanation
+  // for a fraction of a second still being audible: once the player routes an
+  // element through an AudioContext, the element's own mute no longer governs
+  // the sound. So nothing is allowed to reach the speakers — a connection to a
+  // context's destination is dropped and the graph left to end nowhere, which
+  // the player neither notices nor needs.
+  try {
+    var connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (target) {
+      try {
+        if (target && this.context && target === this.context.destination) {
+          return target;
+        }
+      } catch (e) {}
+      return connect.apply(this, arguments);
+    };
+  } catch (e) {}
+
+  // The media keys belong to the app. Windows gives them to whichever process
+  // holds the system media session, and a page playing audible media takes
+  // that session for itself — which is how a hidden engine ended up answering
+  // the keys meant for XPlay's own player. Silence above is most of the
+  // answer, because a muted element is not offered the session; this refuses
+  // the metadata that would claim it anyway.
+  try {
+    var session = navigator.mediaSession;
+    if (session) {
+      session.setActionHandler = function () {};
+      Object.defineProperty(session, 'metadata', {
+        configurable: true,
+        get: function () { return null; },
+        set: function () {}
+      });
+      Object.defineProperty(session, 'playbackState', {
+        configurable: true,
+        get: function () { return 'none'; },
+        set: function () {}
+      });
+    }
+  } catch (e) {}
+
+  // Nothing follows the video that was asked for: at the end it goes back to
+  // its own start rather than on to whatever YouTube would play next. Parking
+  // the page is the real answer to autonav — this covers the seconds before a
+  // capture lands, when the page is still on a video that can reach its end,
+  // and rewinding rather than pausing keeps the player making the requests the
+  // capture is sitting there waiting for.
+  document.addEventListener('ended', function (event) {
+    try {
+      var element = event.target;
+      if (!(element instanceof HTMLMediaElement)) return;
+      element.currentTime = 0;
+      var resumed = element.play();
+      if (resumed && resumed.catch) resumed.catch(function () {});
+    } catch (e) {}
+  }, true);
+
+  return true;
+})();
+''';
+
   /// Installed into the page, repeatedly and harmlessly.
   ///
-  /// Written to be run more than once: the warm-up polls until the player has
-  /// minted something, and re-running must not stack hooks or lose what has
-  /// already been captured.
+  /// Registered as a document-start user script *and* re-run by the polling
+  /// loop, which is two jobs. The first is the one that matters and it is not
+  /// optional: the player makes exactly one request the capture can use, and
+  /// it makes it within the first second or two of the page. Injected only by
+  /// the loop — every two seconds, first pass at two — this hook replaced
+  /// `window.fetch` long after that request had already gone, and then watched
+  /// a further ninety seconds of range GETs that carry no body to read. It
+  /// captured nothing, on every run, and the whole download path quietly fell
+  /// back to the routes the engine exists to get around.
+  ///
+  /// The second job is the poll itself: re-running nudges a player that has
+  /// stalled, and on a platform whose document-start injection lands late it
+  /// is the fallback that still installs the hook. So it is written to be run
+  /// more than once — re-running must not stack hooks or lose what has already
+  /// been captured.
   ///
   /// The capture itself is one field out of one request. The player sends its
   /// media requests as `Request` objects rather than as a url and an init, so
@@ -286,6 +773,7 @@ class YoutubeAttestation {
   window.__xplayHooked = true;
   window.__xplayCaptured = false;
   window.__xplayContext = null;
+  window.__xplayProofBytes = 0;
 
   function toBase64(buffer) {
     var bytes = new Uint8Array(buffer);
@@ -333,23 +821,46 @@ class YoutubeAttestation {
   // Field 19 of a playback request is the streamer context, and field 2 inside
   // it is the proof of origin.
   //
-  // The proof is the whole point, and the player's *first* request does not
-  // carry one — it is minted a moment later. Taking the first context that
-  // comes past therefore yields something that looks right, is about 140 bytes
-  // instead of 210, and is refused. So a context only counts once it has a
-  // proof in it, and later ones replace earlier ones because a fresher session
-  // is worth more.
+  // ## Why the best one is kept rather than the first
+  //
+  // A page emits more than one of these and they are not equivalent. The
+  // opening request carries a placeholder — ten bytes, minted before the
+  // attestation call has finished — and the requests after it carry the real
+  // thing, which is an order of magnitude longer. Both satisfy "field 2 is
+  // present", which is all this used to test, so whichever arrived first won;
+  // and the first to arrive is always the placeholder.
+  //
+  // A session built on the placeholder is not refused. That is what made this
+  // hard to see: it is *served*, at full speed, for about a megabyte, and then
+  // the answers quietly stop carrying media. Which is the same ceiling the
+  // whole playback-session route exists to get around, reached by a different
+  // road — and it is why a log full of "stopped sending data at 947186 bytes"
+  // pointed at the transfer rather than at this function.
+  //
+  // So nothing is rejected here — a page that only ever produces ten bytes
+  // still yields a session, exactly as before — but a longer proof always
+  // displaces a shorter one, and the length is published so the Dart side can
+  // afford to wait a moment for it. See `_strongProofBytes`.
   function note(buffer, url) {
     try {
       var found = field(new Uint8Array(buffer), 19);
       if (!found || !found.length) return;
       var proof = field(found, 2);
-      if (!proof || proof.length < 32) return;
+      if (!proof) return;
+      if (window.__xplayCaptured && proof.length <= window.__xplayProofBytes) {
+        return;
+      }
       window.__xplayContext = toBase64(found);
+      window.__xplayProofBytes = proof.length;
       // The URL matters as much as the proof. The one the player is using has
       // had its `n` parameter unscrambled by the player's own JavaScript; the
       // one the player endpoint hands out has not, and googlevideo answers 403
       // to it. Taking the player's own is what avoids reimplementing that.
+      //
+      // Taken from the same request as the proof, always. The two travel
+      // together — a proof paired with another request's URL is ignored — so
+      // this assignment belongs inside the same guard as the one above rather
+      // than after it.
       window.__xplayUrl = url;
       window.__xplayCaptured = true;
     } catch (e) {}
@@ -435,7 +946,8 @@ class YoutubeAttestation {
       ok: true,
       playbackUrl: window.__xplayUrl,
       ustreamerConfig: toStandardBase64(blob),
-      streamerContext: window.__xplayContext
+      streamerContext: window.__xplayContext,
+      proofBytes: window.__xplayProofBytes || 0
     });
   };
 
@@ -450,6 +962,19 @@ class YoutubeAttestation {
   return true;
 })();
 ''';
+}
+
+/// One capture off the page, with how strong its proof of origin is.
+///
+/// The size travels with the session because it is the only thing that
+/// distinguishes a session that will deliver a whole file from one that will
+/// deliver a megabyte, and nothing downstream can work it out for itself: both
+/// are accepted, both are served, and only the second one stops.
+class _Capture {
+  const _Capture({required this.session, required this.proofBytes});
+
+  final SabrSession session;
+  final int proofBytes;
 }
 
 /// Whether this platform has a browser engine to attest with.

@@ -25,6 +25,7 @@ import 'playback/media_controls.dart';
 import 'playback/media_controls_binder.dart';
 import 'playback/media_kit_engine.dart';
 import 'playback/player_controller.dart';
+import 'sources/match_audit.dart';
 import 'sources/source_registry.dart';
 import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
@@ -46,6 +47,7 @@ class AppServices {
     required this.downloads,
     required this.mediaControls,
     required this.loudness,
+    required this.matchAudit,
     required this.sources,
     required this.downloadManager,
     required this.imports,
@@ -106,6 +108,7 @@ class AppServices {
       // Costs nothing until something asks it to scan: the decoder behind it
       // is built on first use, and a test that never measures never makes one.
       loudness: LoudnessService(library: library),
+      matchAudit: MatchAudit(library: library, sources: sources),
       sources: sources,
       downloadManager: downloadManager,
       imports: imports,
@@ -143,6 +146,9 @@ class AppServices {
 
   /// Measures how loud each downloaded file is, for the loudness match.
   final LoudnessService loudness;
+
+  /// Checks whether downloaded recordings are the songs they claim to be.
+  final MatchAudit matchAudit;
 
   /// Every external provider XPlay can reach.
   final SourceRegistry sources;
@@ -185,6 +191,19 @@ class AppServices {
     final database = AppDatabase.open(databasePath);
     final settingsStore = SettingsStore(database);
     final settings = SettingsController(settingsStore);
+
+    // Applied here rather than in the settings screen, and re-applied on every
+    // change, so a release build that is asked for debug lines starts
+    // producing them from boot rather than from whenever the screen was last
+    // opened. Boot is where several of the interesting lines are.
+    void syncLogLevel() {
+      log.minimumLevel = settings.value.verboseLogging
+          ? LogLevel.debug
+          : (kReleaseMode ? LogLevel.info : LogLevel.debug);
+    }
+
+    syncLogLevel();
+    settings.addListener(syncLogLevel);
 
     // Re-open the store if the user has pointed the library somewhere else.
     final override = settings.value.mediaRootOverride;
@@ -243,6 +262,7 @@ class AppServices {
     );
     await mediaControls.start();
     final loudness = LoudnessService(library: library);
+    final matchAudit = MatchAudit(library: library, sources: sources);
     final imports = ImportService(
       library: library,
       sources: sources,
@@ -343,6 +363,7 @@ class AppServices {
       downloads: downloads,
       mediaControls: mediaControls,
       loudness: loudness,
+      matchAudit: matchAudit,
       sources: sources,
       downloadManager: downloadManager,
       imports: imports,
@@ -367,6 +388,7 @@ class AppServices {
     sync.dispose();
     bridge.dispose();
     imports.close();
+    matchAudit.dispose();
     downloadManager.dispose();
     sources.close();
     player.dispose();

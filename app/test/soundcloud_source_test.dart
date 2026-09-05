@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -330,6 +331,85 @@ https://cf-hls-media.sndcdn.com/media/0/2/two.128.mp3
       }
 
       expect(received, 2048, reason: 'both segments, end to end');
+    });
+
+    // The window is what makes a track arrive quickly — twenty-six segments
+    // took two seconds in sequence and seven hundred milliseconds six at a
+    // time — and it used to be refilled in batches, so every six segments the
+    // connections went idle waiting for the slowest of them. The first of
+    // those stalls is the one the user watches.
+    test('the segment window rolls rather than emptying and refilling',
+        () async {
+      const segments = 18;
+      final body = StringBuffer('#EXTM3U\n');
+      for (var i = 0; i < segments; i++) {
+        body.writeln('#EXTINF:9.9,');
+        body.writeln('https://cf-hls-media.sndcdn.com/media/0/$i/s$i.128.mp3');
+      }
+      body.writeln('#EXT-X-ENDLIST');
+
+      // The first segment never answers until the test says so, which is the
+      // shape a stalled CDN connection actually has.
+      final held = Completer<void>();
+      final asked = <String>[];
+
+      final source = SoundcloudSource(
+        httpClient: MockClient((request) async {
+          final url = request.url;
+          if (url.host == 'm.soundcloud.com') {
+            return http.Response('{"clientId":"$clientId"}', 200);
+          }
+          if (url.host == 'cf-hls-media.sndcdn.com') {
+            if (url.path.endsWith('.m3u8')) {
+              return http.Response(body.toString(), 200);
+            }
+            asked.add(url.path);
+            if (url.path.endsWith('/s0.128.mp3')) await held.future;
+            return http.Response.bytes(List<int>.filled(1024, 7), 200);
+          }
+          if (url.path.startsWith('/media/')) {
+            return http.Response(
+              jsonEncode({
+                'url': 'https://cf-hls-media.sndcdn.com/playlist/x/'
+                    'playlist.m3u8',
+              }),
+              200,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(
+            jsonEncode(trackJson()),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }),
+      );
+      addTearDown(source.close);
+
+      final ref = const SourceRef(provider: 'soundcloud', id: '1234567');
+      final stream = (await source.resolveStreams(ref)).first;
+
+      var received = 0;
+      final transfer = source.download(ref, stream).listen((chunk) {
+        received += chunk.length;
+      });
+      addTearDown(transfer.cancel);
+
+      // Everything except the held segment has had its turn by now. Batched,
+      // this could never exceed the six of the first window, because segment
+      // six was not asked for until segment zero had been handed on.
+      await pumpEventQueue();
+      expect(
+        asked.length,
+        greaterThan(6),
+        reason: 'the freed connections were given to later segments while the '
+            'first one was still outstanding',
+      );
+
+      held.complete();
+      await transfer.asFuture<void>();
+      expect(received, segments * 1024, reason: 'in order and complete');
+      expect(asked, hasLength(segments), reason: 'each one asked for once');
     });
 
     test('an unfinished playlist is refused rather than saved short',

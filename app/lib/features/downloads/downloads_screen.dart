@@ -7,7 +7,9 @@ import '../../core/formatting.dart';
 import '../../core/theme.dart';
 import '../../domain/download_job.dart';
 import '../../providers.dart';
+import '../../ui/navigation.dart';
 import 'source_picker_sheet.dart';
+import 'wrong_matches_view.dart';
 
 /// Live view of the download queue.
 ///
@@ -21,8 +23,123 @@ final downloadSummaryProvider = Provider<DownloadQueueSummary>(
   (ref) => ref.watch(downloadManagerProvider).summary,
 );
 
+/// The Downloads section: the queue, and the review list for recordings that
+/// turned out to be the wrong song.
+///
+/// Two tabs rather than two sections in the sidebar. Everything the review list
+/// offers ends in a download — re-match, pick another recording — so it belongs
+/// beside the queue those land in; and the badge on the tab is what makes a
+/// hundred wrong matches discoverable at all, which a menu entry buried in the
+/// library's `⋯` would not be.
 class DownloadsScreen extends ConsumerWidget {
   const DownloadsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final flagged = ref.watch(wrongMatchCountProvider);
+    final tab = ref.watch(downloadsTabProvider);
+    final reviewing = tab == DownloadsTab.wrongMatches;
+    void select(DownloadsTab picked) =>
+        ref.read(downloadsTabProvider.notifier).state = picked;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(XSpace.lg, XSpace.lg, XSpace.lg, 0),
+          child: Row(
+            children: [
+              _Tab(
+                label: 'Queue',
+                selected: !reviewing,
+                onTap: () => select(DownloadsTab.queue),
+              ),
+              const SizedBox(width: XSpace.sm),
+              _Tab(
+                label: 'Wrong matches',
+                badge: flagged,
+                selected: reviewing,
+                onTap: () => select(DownloadsTab.wrongMatches),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: reviewing ? const WrongMatchesView() : const _QueueView(),
+        ),
+      ],
+    );
+  }
+}
+
+/// One of the two tabs at the top of the section.
+class _Tab extends StatelessWidget {
+  const _Tab({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.badge = 0,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  /// Drawn beside the label when it is not zero. Deliberately loud: it is the
+  /// only thing in the app that says the library may be holding the wrong
+  /// music, and nobody goes looking for a tab they have no reason to suspect.
+  final int badge;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: XRadius.allMedium,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: XSpace.md,
+          vertical: XSpace.sm,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                color: selected ? colors.textPrimary : colors.textSecondary,
+              ),
+            ),
+            if (badge > 0) ...[
+              const SizedBox(width: XSpace.sm),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                  color: colors.error.withValues(alpha: 0.16),
+                  borderRadius: XRadius.allSmall,
+                ),
+                child: Text(
+                  '$badge',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: colors.error,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Live view of the download queue.
+class _QueueView extends ConsumerWidget {
+  const _QueueView();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -38,22 +155,16 @@ class DownloadsScreen extends ConsumerWidget {
           padding: const EdgeInsets.all(XSpace.lg),
           child: Row(
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'Downloads',
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                  Text(
-                    summary.isIdle
-                        ? 'Queue is empty'
-                        : '${Fmt.count(summary.remaining, 'track')} left · '
-                            '${Fmt.bytes(summary.bytesRemaining)} to go',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ],
+              // No heading of its own: the tab above says "Queue", and a
+              // second word saying the same thing was costing a line of a
+              // screen whose whole job is showing as much of the queue as
+              // possible.
+              Text(
+                summary.isIdle
+                    ? 'Queue is empty'
+                    : '${Fmt.count(summary.remaining, 'track')} left · '
+                        '${Fmt.bytes(summary.bytesRemaining)} to go',
+                style: Theme.of(context).textTheme.bodySmall,
               ),
               const Spacer(),
               if (summary.failed > 0)

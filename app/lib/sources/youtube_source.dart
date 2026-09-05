@@ -10,6 +10,7 @@ import 'package:xplay_core/xplay_core.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 
 import '../core/app_log.dart';
+import 'http_json.dart';
 import 'proxy_client.dart';
 import 'source_models.dart';
 import 'title_parser.dart';
@@ -91,7 +92,7 @@ import 'youtube_session.dart';
 /// it, because stream URLs are where a client difference actually bites, and a
 /// session that turns out not to serve whole files must not cost the user the
 /// path that already worked.
-class YoutubeSource implements AudioSource {
+class YoutubeSource implements AudioSource, UploadIndex {
   YoutubeSource({
     http.Client? httpClient,
     YoutubeSessionStore? sessions,
@@ -471,6 +472,104 @@ class YoutubeSource implements AudioSource {
     return SourceFailure.unavailable(title: videoId);
   }
 
+  // ------------------------------------------------------------- describing
+
+  /// How many oEmbed lookups are in flight at once.
+  ///
+  /// oEmbed is a static, unauthenticated endpoint that returns a few hundred
+  /// bytes and takes no part in the bot checks the player call is subject to,
+  /// so it tolerates far more than the one-request-per-nine-seconds the
+  /// download pacer has learned. Six is chosen to keep a whole-library audit
+  /// down to about a minute for a thousand tracks while staying obviously
+  /// polite; measured on a real library, 120 lookups at eight at a time
+  /// completed without a single refusal.
+  static const int _describeConcurrency = 6;
+
+  @override
+  Future<Map<SourceRef, SourceTrack?>> describeUploads(
+    List<SourceRef> refs,
+  ) async {
+    final answers = <SourceRef, SourceTrack?>{};
+    // Plain chunks rather than a worker pool: the batch handed over is already
+    // sized by the caller, every lookup costs about the same, and a pool would
+    // be machinery for a saving nobody would notice.
+    for (var i = 0; i < refs.length; i += _describeConcurrency) {
+      final slice = refs.skip(i).take(_describeConcurrency).toList();
+      final found = await Future.wait([
+        for (final ref in slice) _describeOne(ref),
+      ]);
+      for (var j = 0; j < slice.length; j++) {
+        if (found[j] case final answer?) answers[slice[j]] = answer.track;
+      }
+    }
+    return answers;
+  }
+
+  /// One oEmbed lookup, turning every outcome into a value.
+  ///
+  /// Null means "could not ask" — a timeout, a refusal, an outage. A returned
+  /// wrapper holding a null track means YouTube answered and the video is not
+  /// there: 404 for a deleted one, 401 for one that has been made private.
+  /// Those two are the whole reason the wrapper exists, because the audit says
+  /// something quite different about a video that is gone than about a video
+  /// it failed to reach.
+  Future<_Described?> _describeOne(SourceRef ref) async {
+    final watch = 'https://www.youtube.com/watch?v=${ref.baseId}';
+    final url = Uri.https('www.youtube.com', '/oembed', {
+      'url': watch,
+      'format': 'json',
+    });
+
+    try {
+      final json = await _oembed.getObject(url);
+      // 404 arrives here as null: the video has been deleted.
+      if (json == null) return const _Described(null);
+
+      final rawTitle = json['title'] as String? ?? '';
+      if (rawTitle.isEmpty) return null;
+      final author = json['author_name'] as String? ?? '';
+      final parsed = TitleParser.parse(rawTitle, uploader: author);
+
+      return _Described(
+        SourceTrack(
+          ref: SourceRef(provider: key, id: ref.baseId, url: watch),
+          title: parsed.title,
+          artist: parsed.artist,
+          featuring: parsed.featuring,
+          // oEmbed does not carry a length. Left at zero rather than guessed,
+          // and the audit reads zero as "no opinion" rather than as a
+          // disagreement — see `MatchIssue.wrongLength`.
+          duration: Duration.zero,
+          artworkUrl: json['thumbnail_url'] as String?,
+          variant: parsed.variant,
+          uploaderName: author.isEmpty ? null : author,
+        ),
+      );
+    } on XPlayFailure catch (failure) {
+      // A private video answers 401 rather than 404. It is just as gone as a
+      // deleted one as far as re-downloading is concerned.
+      if (failure.code == 'network.server.401' ||
+          failure.code == 'network.server.403') {
+        return const _Described(null);
+      }
+      log.debug(_tag, 'could not describe ${ref.baseId}: ${failure.code}');
+      return null;
+    }
+  }
+
+  /// Client for the oEmbed endpoint.
+  ///
+  /// Its own rather than the extractor's, because this is an ordinary public
+  /// JSON API and [JsonHttp] is what the app uses for those: it already turns
+  /// a 404 into a null and a 429 into a [RateLimitFailure], which is exactly
+  /// the vocabulary [describeUploads] answers in.
+  JsonHttp get _oembed => _oembedClient ??= JsonHttp(
+        serviceName: displayName,
+        client: _injectedHttp ?? proxiedClient(_proxy),
+      );
+
+  JsonHttp? _oembedClient;
+
   SourceTrack _sourceTrackFromPlayer(
     String videoId,
     Map<String, Object?> video,
@@ -537,7 +636,7 @@ class YoutubeSource implements AudioSource {
         // library records as the track's codec and bitrate. Swapping the
         // bytes underneath a chosen candidate would file AAC in a `.webm` and
         // claim it was Opus.
-        if (await _underBudget(direct)) return direct;
+        if (await _underBudget(ref.baseId, direct)) return direct;
 
         // The playlist first, and ahead of hunting for a progressive format
         // that still works, because it is the only route measured to deliver a
@@ -570,8 +669,13 @@ class YoutubeSource implements AudioSource {
         // The premise has also aged: the hunt keeps anything under [_capBytes]
         // on the grounds that it cannot meet the ceiling, and the ceiling
         // being enforced now cuts a 667 KB stream at 64 KB.
-        if (!(_sabrSessions?.canMint ?? false)) {
-          final servable = await _servableDirect(direct);
+        // A build that can mint reaches the adaptive formats whole and the
+        // hunt would take that away — unless this video has already shown
+        // that its session is capped too, in which case there is nothing left
+        // to protect and a progressive format that still serves is the best
+        // thing on offer.
+        if (!_sessionCouldServe(ref.baseId)) {
+          final servable = await _servableDirect(ref.baseId, direct);
           if (servable.isNotEmpty) {
             log.info(
               _tag,
@@ -626,23 +730,278 @@ class YoutubeSource implements AudioSource {
   ///
   /// Costs one request per resolve, and on a healthy connection that request
   /// is cancelled the moment its status arrives.
-  Future<bool> _underBudget(List<StreamCandidate> direct) async {
-    // A stream that ends before the ceiling can never meet it, so a video made
-    // only of those needs no probing at all.
-    final large = direct.where((c) => c.sizeBytes > _capBytes).toList();
-    if (large.isEmpty) return true;
+  Future<bool> _underBudget(String videoId, List<StreamCandidate> direct) async {
+    // A transfer of this video was already cut off at the ceiling. That is a
+    // measurement and the probe below is a prediction, so it wins outright —
+    // including over the shortcut beneath it, which was the other half of the
+    // loop: a video whose formats are all small skipped the probe entirely and
+    // was declared healthy, and the ceiling being enforced now cuts small
+    // streams too.
+    if (_capMeasured.contains(videoId)) return false;
 
-    large.sort((a, b) => b.bitrateKbps.compareTo(a.bitrateKbps));
-    final canary = large.firstWhere(
+    if (direct.isEmpty) return true;
+
+    // Every format is probed, including the ones that end before the ceiling.
+    //
+    // This used to skip them, on the reasoning that "a stream that ends before
+    // the ceiling can never meet it" — and that reasoning has stopped holding.
+    // The refusal is not applied only after a megabyte has moved; on a video
+    // this address has been decided about it arrives on the first request,
+    // whatever its size. Measured on two videos from this queue whose every
+    // format was small: 0.83 MB and 0.57 MB in total, both declared healthy
+    // here without a single request, both answered 403 before a byte moved.
+    //
+    // What the shortcut bought was one saved request on a minority of videos.
+    // What it cost was routing those videos to the reader that cannot fetch
+    // them, and — because nothing had been measured — doing it again on every
+    // retry.
+    final ranked = [...direct]
+      ..sort((a, b) => b.bitrateKbps.compareTo(a.bitrateKbps));
+    // Still the best Opus stream where there is one: see above about probing
+    // the format the picker will actually take rather than the largest.
+    final canary = ranked.firstWhere(
       (c) => c.codec == AudioCodec.opus,
-      orElse: () => large.first,
+      orElse: () => ranked.first,
     );
 
     // A probe that could not reach YouTube says nothing about the budget, and
     // guessing "capped" would send a healthy connection down the AAC path for
     // no reason.
-    return await _probeOverBudget(canary) != true;
+    final capped = await _probeOverBudget(canary);
+    // Only a definite answer is worth remembering. `null` means the probe
+    // could not reach YouTube, and treating that as a measurement is the one
+    // mistake this record must not make: it decides whether the browser is
+    // skipped, and skipping it on a guess is how a capped video ends up
+    // failing at a megabyte instead of downloading.
+    if (capped != null) _budgetVerdict[videoId] = !capped;
+    if (capped == false) _noteWholeFile(videoId, canary);
+    return capped != true;
   }
+
+  // -------------------------------------------- what the probe already knows
+
+  /// What the resolve step measured about a video's ordinary connection.
+  ///
+  /// `true` — a format was served past the budget, so this address is not
+  /// being held to a megabyte on this video. `false` — it was refused, and
+  /// only a playback session gets the whole file. Absent — nothing definite
+  /// was learned, because the probe could not reach YouTube at all.
+  ///
+  /// This exists because the answer used to be thrown away the moment it had
+  /// chosen a route. [download] then made a playback session for the video
+  /// anyway — a browser page load and a capture, per track, serialised behind
+  /// every other track's — to fetch bytes the ranged reader was about to fetch
+  /// at two to four megabytes a second. On a connection YouTube is not
+  /// refusing, that wait *was* the wait before a download visibly started.
+  final Map<String, bool> _budgetVerdict = {};
+
+  /// Formats measured to serve past the budget, keyed by video id and holding
+  /// provider tags (itags).
+  ///
+  /// Kept per itag rather than per video because the budget does not fall on
+  /// every format evenly — one video served its multichannel formats whole
+  /// while refusing Opus past a megabyte — so "this video is fine" is not a
+  /// statement a single probe is entitled to make about a format it did not
+  /// ask about.
+  final Map<String, Set<String>> _wholeFile = {};
+
+  void _noteWholeFile(String videoId, StreamCandidate candidate) {
+    final tag = candidate.providerTag;
+    if (tag == null) return;
+    // One request answering is not a promise about the next thirty, and for a
+    // video a transfer was already cut off on it is a promise this class has
+    // watched break. Guarded here rather than at each caller so no route can
+    // quietly re-open the one that is known not to work.
+    if (_capMeasured.contains(videoId)) return;
+    if (_wholeFile.length > _streamCacheLimit) {
+      _wholeFile.clear();
+      _budgetVerdict.clear();
+    }
+    (_wholeFile[videoId] ??= <String>{}).add(tag);
+  }
+
+  /// Whether [stream] will hand over its whole file over the ordinary
+  /// connection — asking YouTube directly when the resolve step happened not
+  /// to ask about this particular format.
+  ///
+  /// The resolve probe asks about one format: the best Opus stream, which is
+  /// what the picker takes at the default quality. It is not what the picker
+  /// takes at every quality — Balanced prefers the AAC stream and Best
+  /// available the highest bitrate on offer — and a format nobody measured is
+  /// not a format anybody may skip the browser for.
+  ///
+  /// So it is measured, here, for the price of one request that is cancelled
+  /// as soon as its status line arrives. That is worth doing precisely because
+  /// of what it is being weighed against: the alternative is a browser page
+  /// load and a capture, taking seconds rather than milliseconds, and taking
+  /// them one track at a time because there is one page.
+  ///
+  /// Only ever asked of a video the probe already found healthy. A video it
+  /// found capped, or could not reach, goes straight to the session as before:
+  /// asking again would spend a round trip to be told what is already known.
+  Future<bool> _servesWholeFile(String videoId, StreamCandidate stream) async {
+    final tag = stream.providerTag;
+    if (tag == null) return false;
+    // Stated here as well as enforced in [_noteWholeFile], because this is the
+    // answer that decides whether the playback session is asked for at all,
+    // and it should not depend on a clearing having happened somewhere else.
+    if (_capMeasured.contains(videoId)) return false;
+    if (_wholeFile[videoId]?.contains(tag) ?? false) return true;
+    if (_budgetVerdict[videoId] != true) return false;
+
+    if (await _probeOverBudget(stream) == false) {
+      _noteWholeFile(videoId, stream);
+      return true;
+    }
+    return false;
+  }
+
+  /// Unlearns what was measured about [videoId], after the transfer disagreed.
+  ///
+  /// The probe is a good predictor and not a promise, and the cost of it being
+  /// wrong should be one attempt rather than every attempt: without this, a
+  /// retry would consult the same stale measurement, skip the session again
+  /// and stop at the same megabyte.
+  void _forgetWholeFile(String videoId) {
+    _wholeFile.remove(videoId);
+    _budgetVerdict[videoId] = false;
+  }
+
+  /// Videos a real transfer was cut off on, as opposed to probed.
+  ///
+  /// [_underBudget] re-probes on every resolve, deliberately — the budget is
+  /// applied per video and YouTube changes its mind — and that is why
+  /// [_forgetWholeFile] on its own was not enough to break the loop: the next
+  /// resolve simply overwrote the verdict with a fresh probe, and the probe
+  /// says "healthy" for exactly the videos this set exists for. A request that
+  /// overruns the ceiling on a spent budget is refused before a byte moves and
+  /// the probe sees it; one made while the budget still has room is answered
+  /// 206 and truncated during delivery, which the probe never looks at because
+  /// it reads the status line and cancels.
+  ///
+  /// So a transfer that was actually cut off outranks any probe. It is not a
+  /// prediction about the budget, it is the budget having been hit.
+  final Set<String> _capMeasured = <String>{};
+
+  void _noteCapMeasured(String videoId) {
+    if (_capMeasured.length > _streamCacheLimit) _capMeasured.clear();
+    _capMeasured.add(videoId);
+    _forgetWholeFile(videoId);
+    log.info(
+      _tag,
+      '$videoId was cut off at the budget; '
+      'the direct route is out for this video',
+    );
+  }
+
+  /// How far past the ceiling a stall still reads as the budget.
+  ///
+  /// The budget is not enforced to the byte: the stops measured across one
+  /// session ran to about 1.08× of [_capBytes], and a window is a megabyte
+  /// wide so one that begins just under the ceiling can carry the position
+  /// past it. Half again is comfortably clear of that and still far short of
+  /// where a genuine mid-file stall would land.
+  static const int _capStallCeiling = _capBytes + _capBytes ~/ 2;
+
+  /// The budget having caught the playback session too, and the routing that
+  /// has to follow from it.
+  ///
+  /// This is the case the download path had no answer for. The session exists
+  /// because the ranged reader is held to a megabyte; when the session is held
+  /// to the same megabyte there is nothing left in that direction, and the
+  /// walk used to say so as a plain timeout — which records nothing, changes
+  /// nothing, and sends the retry back down the identical route. Measured over
+  /// one session: 188 stops, fourteen videos, every one of them stopping on
+  /// the same byte it stopped on the attempt before, for forty minutes.
+  ///
+  /// So two things are written down before the failure is raised. The video is
+  /// marked as measured, which is what makes the next [resolveStreams] offer
+  /// HLS instead of the adaptive formats; and the session is dropped, because
+  /// one that has been refused this way is refused for good and a fresh
+  /// capture is the only thing that could differ.
+  ///
+  /// Retryable on purpose, and this is the whole point of the change. The
+  /// track goes straight back into the queue, and the attempt that follows is
+  /// a *different* attempt rather than the same one repeated — which is the
+  /// distinction the old timeout could not make.
+  /// Videos whose playback session was held to the budget as well.
+  ///
+  /// Separate from [_capMeasured], which is about the *direct* route, because
+  /// the two decide different things and a video can be in one and not the
+  /// other. This one decides whether asking the browser is worth a page load:
+  /// once the answer is no, it stays no for the life of the process, and the
+  /// download falls through to the playlist route or to the honest refusal.
+  final Set<String> _sessionCapped = <String>{};
+
+  /// Whether a playback session is still a route worth planning around for
+  /// [videoId] — this build can make one, and this video has not already had
+  /// one refused.
+  bool _sessionCouldServe(String videoId) =>
+      (_sabrSessions?.canMint ?? false) && !_sessionCapped.contains(videoId);
+
+  /// Whether the session route has been ruled out for [videoId], for a test.
+  @visibleForTesting
+  bool sessionCapped(String videoId) => _sessionCapped.contains(videoId);
+
+  XPlayFailure _sabrBudgetStop(
+    SourceRef ref,
+    int itag, {
+    required int served,
+    required int total,
+    required String why,
+  }) {
+    if (_sessionCapped.length > _streamCacheLimit) _sessionCapped.clear();
+    _sessionCapped.add(ref.baseId);
+    _noteCapMeasured(ref.baseId);
+    _sabrSessions?.forget(ref.baseId);
+    log.info(
+      _tag,
+      'the playback session for ${ref.baseId} is capped as well '
+      '($served of $total bytes, itag $itag): $why',
+    );
+    return NetworkFailure.timeout(
+      what: 'The download',
+      cause: 'the playback session delivered $served bytes of $total and '
+          'stopped — $why. Retrying on the playlist route instead',
+    );
+  }
+
+  /// Which route [download] would take for [stream], for a test.
+  ///
+  /// True means the ranged reader and no browser at all. Visible for testing
+  /// because the alternative is a headless browser engine, which no unit test
+  /// can start — and this decision is the difference between a download that
+  /// starts now and one that starts in several seconds' time.
+  @visibleForTesting
+  Future<bool> servesWholeFile(String videoId, StreamCandidate stream) =>
+      _servesWholeFile(videoId, stream);
+
+  /// Records the verdict [resolveStreams] would have recorded, for a test.
+  ///
+  /// [healthy] true is "a format of this video was served past the budget",
+  /// false is "it was refused". Leaving it unset entirely is the third state,
+  /// and the states are not interchangeable: see [_budgetVerdict].
+  @visibleForTesting
+  void noteBudgetVerdict(String videoId, {required bool healthy}) =>
+      _budgetVerdict[videoId] = healthy;
+
+  /// Records what a transfer being cut off at the ceiling records, for a test.
+  ///
+  /// The real caller is the ranged reader, several hundred lines and a live
+  /// socket away, and what it does to the routing afterwards is the part worth
+  /// pinning down.
+  @visibleForTesting
+  void noteCapMeasured(String videoId) => _noteCapMeasured(videoId);
+
+  /// The resolve step's budget decision, for a test.
+  ///
+  /// Reached in the app through [resolveStreams], behind a whole InnerTube
+  /// manifest. This is the decision itself: true keeps the direct candidates,
+  /// false is what sends the resolver to HLS and the download to a playback
+  /// session.
+  @visibleForTesting
+  Future<bool> underBudget(String videoId, List<StreamCandidate> direct) =>
+      _underBudget(videoId, direct);
 
   /// The progressive formats that might still serve a whole file.
   ///
@@ -659,6 +1018,7 @@ class YoutubeSource implements AudioSource {
   /// cheap probe tried against it. This narrows the field rather than settling
   /// it, which is why it sits behind the playlist path rather than in front.
   Future<List<StreamCandidate>> _servableDirect(
+    String videoId,
     List<StreamCandidate> direct,
   ) async {
     final servable = <StreamCandidate>[
@@ -669,7 +1029,10 @@ class YoutubeSource implements AudioSource {
       ..sort((a, b) => b.bitrateKbps.compareTo(a.bitrateKbps));
 
     for (final candidate in large) {
-      if (await _probeOverBudget(candidate) == false) servable.add(candidate);
+      if (await _probeOverBudget(candidate) == false) {
+        _noteWholeFile(videoId, candidate);
+        servable.add(candidate);
+      }
     }
     return servable;
   }
@@ -883,6 +1246,21 @@ class YoutubeSource implements AudioSource {
   /// the way to certain, at 300 ms each. The wider client list stays last,
   /// because those clients' URLs serve about a megabyte before returning 403
   /// and are a worse outcome than a retry.
+  ///
+  /// ## Why the clients are asked one at a time
+  ///
+  /// `getManifest` takes a list and does not stop at the first client that
+  /// answers: it asks *every* one of them and merges the results. The list
+  /// here is a ladder of fallbacks rather than a set to be pooled, so handing
+  /// it over whole meant the ordinary, working case paid for the fallbacks
+  /// too — two player calls and two `HEAD` requests where one of each was
+  /// enough, before a single byte of audio had been asked for.
+  ///
+  /// Nothing is lost by stopping early. The headset client is the one whose
+  /// URLs serve a whole file, the second pin is the same client with a
+  /// different version string, and duplicate itags were being discarded by the
+  /// merge anyway — so what the extra calls contributed to a successful
+  /// resolve was, precisely, latency.
   Future<yt.StreamManifest> _manifest(String videoId) async {
     Object? lastError;
     StackTrace? lastStack;
@@ -906,15 +1284,17 @@ class YoutubeSource implements AudioSource {
         ],
       ];
 
-      try {
-        return await _yt.videos.streamsClient.getManifest(
-          videoId,
-          ytClients: clients,
-          requireWatchPage: false,
-        );
-      } catch (error, stackTrace) {
-        lastError = error;
-        lastStack = stackTrace;
+      for (final client in clients) {
+        try {
+          return await _yt.videos.streamsClient.getManifest(
+            videoId,
+            ytClients: [client],
+            requireWatchPage: false,
+          );
+        } catch (error, stackTrace) {
+          lastError = error;
+          lastStack = stackTrace;
+        }
       }
     }
 
@@ -1266,23 +1646,38 @@ class YoutubeSource implements AudioSource {
       return;
     }
 
-    // A browser-supplied session, when there is one, is preferred over the
-    // ranged reader for the same stream. It delivers the identical itag —
+    // A browser-supplied session is what reaches the media when the ordinary
+    // connection is being held to a megabyte. It delivers the identical itag —
     // same codec, same container, same byte count — so nothing the library
     // records about the track changes; the only difference is that it is not
     // stopped at a megabyte.
     //
-    // Preferred, but not the only route. The session comes from the web
-    // player, which negotiates the adaptive formats; a video that offers only
-    // a progressive one has nothing there to fetch. Those are also the videos
-    // small enough for the ranged reader to finish, which is why the fallback
-    // below is a working route rather than a second way to fail: `resolve`
-    // only keeps a progressive candidate once it has measured that the whole
-    // file still transfers.
+    // It is not the route when the ordinary connection is serving the whole
+    // file, which is what [_servesWholeFile] settles. Both routes end in the
+    // same bytes at comparable speed, and only one of them costs a browser
+    // page load and a muted capture first — seconds, per track, taken one at
+    // a time because there is a single page. It used to be taken whether or
+    // not it was needed, and on a connection YouTube is not refusing that wait
+    // *was* the wait before a download appeared to start.
+    //
+    // The session is also not the only route in the other direction. It comes
+    // from the web player, which negotiates the adaptive formats; a video that
+    // offers only a progressive one has nothing there to fetch. Those are also
+    // the videos small enough for the ranged reader to finish, which is why
+    // the fallback below is a working route rather than a second way to fail:
+    // `resolve` only keeps a progressive candidate once it has measured that
+    // the whole file still transfers.
     final itag = int.tryParse(stream.providerTag ?? '');
     if (itag != null) {
-      final sessions = _sabrSessions;
-      final playback = await sessions?.obtain(ref.baseId);
+      // ...and it is not the route for a video whose session was itself held
+      // to the megabyte. Minting a replacement costs a page load and a muted
+      // capture and arrives with the same proof of origin the last one was
+      // refused for, so the only thing a second attempt reliably produces is a
+      // second identical stop. See [_sessionCapped].
+      final sessions = _sessionCapped.contains(ref.baseId) ? null : _sabrSessions;
+      final wholeFileDirect = await _servesWholeFile(ref.baseId, stream);
+      final playback =
+          wholeFileDirect ? null : await sessions?.obtain(ref.baseId);
 
       // A build that can mint but did not, this time. The engine is starting
       // cold, or the page did not settle inside the poll. What matters is that
@@ -1293,7 +1688,13 @@ class YoutubeSource implements AudioSource {
       // permanent "verification required" on a video that downloads perfectly
       // a few seconds later. Reported as a timeout instead, which the queue
       // retries — by which time the engine is warm.
-      if (playback == null && (sessions?.canMint ?? false)) {
+      //
+      // Not when the direct route was measured whole, which is the one case
+      // where no session was ever asked for and the reader below is exactly
+      // the right thing to use.
+      if (!wholeFileDirect &&
+          playback == null &&
+          (sessions?.canMint ?? false)) {
         throw NetworkFailure.timeout(
           what: 'The browser session',
           cause: 'no playback session for ${ref.baseId} yet; '
@@ -1400,6 +1801,10 @@ class YoutubeSource implements AudioSource {
             position == 0 &&
             refreshes == 0 &&
             await _servesOnlyPreface(url)) {
+          // Whatever the resolve step measured about this video, the transfer
+          // has just disagreed with it. See [_forgetWholeFile]: the retry must
+          // be allowed to reach for a playback session.
+          _forgetWholeFile(ref.baseId);
           throw SourceFailure.verificationRequired(
             title: ref.baseId,
             cause: 'the stream URL served only its first '
@@ -1416,6 +1821,7 @@ class YoutubeSource implements AudioSource {
           // at resolve time looks for, arriving later because this video had
           // no playlist to fall back to.
           if (position <= _capBytes) {
+            _forgetWholeFile(ref.baseId);
             throw SourceFailure.verificationRequired(
               title: ref.baseId,
               cause: 'YouTube served $position bytes of $total and then '
@@ -1478,9 +1884,42 @@ class YoutubeSource implements AudioSource {
       // nowhere would loop forever, so it is counted.
       if (position == windowStart) {
         if (++emptyWindows > _maxUrlRefreshes) {
+          // The budget, arriving as silence rather than as a refusal.
+          //
+          // [_probeOverBudget] is built on the premise that a request
+          // overrunning the ceiling "is refused outright, before a byte
+          // moves", and that is one of two shapes it takes. The other is this
+          // one: the range is answered 206, roughly a megabyte is delivered,
+          // and the connection then stops — after which every fresh URL
+          // returns an empty window, because the budget is spent per video and
+          // a new URL does not refill it.
+          //
+          // Told apart from an ordinary stall by where it happened. A dropped
+          // connection can stop anywhere; this stops within reach of the
+          // ceiling, every time. Measured across 48 of these in one session,
+          // the stop positions ran from 885,886 to 1,132,540 bytes against a
+          // ceiling of 1,048,576 — a spread of about ±15%, so the band below
+          // is generous rather than tight.
+          if (position < total && position <= _capStallCeiling) {
+            // What the 403 paths above already do, and the reason this branch
+            // exists: without it the transfer reports a plain timeout, the
+            // measurement saying this video serves whole files is left
+            // standing, and the retry re-resolves, consults it, skips the
+            // playback session and stops at the same megabyte. Three attempts,
+            // three megabytes, one row marked failed with a message about
+            // responding too slowly.
+            _noteCapMeasured(ref.baseId);
+            throw NetworkFailure.timeout(
+              what: 'The download',
+              cause: 'YouTube delivered $position bytes of $total and then '
+                  'stopped; the per-video budget, arriving as a truncated '
+                  'response rather than a 403',
+            );
+          }
           throw NetworkFailure.timeout(
             what: 'The download',
-            cause: 'YouTube stopped sending data at $position of $total bytes',
+            cause: 'YouTube stopped sending data at $position of $total bytes '
+                '(ranged reader)',
           );
         }
         url = await _freshUrl(ref, info.tag);
@@ -1639,6 +2078,11 @@ class YoutubeSource implements AudioSource {
     var requests = 0;
     var stalls = 0;
 
+    // The opening answer is allowed to say attestation is still catching up;
+    // it says so on a healthy session too. What is not allowed is for the walk
+    // to end while it is still saying it — see [_sabrBudgetStop].
+    var protection = opening.protection;
+
     final budget = _sabrRequestBudget(total);
     while (assembler.contiguous < total && requests < budget) {
       final seek = stalls == 0
@@ -1658,6 +2102,22 @@ class YoutubeSource implements AudioSource {
           answer.servedUntilMs! > servedUntilMs) {
         servedUntilMs = answer.servedUntilMs!;
       }
+      protection = answer.protection ?? protection;
+
+      // The server saying outright that this request's proof of origin is not
+      // good enough. Nothing about asking again changes it — not a fresh seek,
+      // not a fresh URL — so the eight stalls that used to follow are eight
+      // round trips spent confirming what has just been stated.
+      if (protection == SabrProtection.required) {
+        throw _sabrBudgetStop(
+          ref,
+          itag,
+          served: assembler.contiguous,
+          total: total,
+          why: 'the session was told its proof of origin is not accepted '
+              '(stream protection: attestation required)',
+        );
+      }
 
       final before = assembler.contiguous;
       for (final chunk in answer.chunks) {
@@ -1668,10 +2128,38 @@ class YoutubeSource implements AudioSource {
 
       if (assembler.contiguous == before) {
         if (++stalls > _maxSabrStalls) {
+          // A walk that stops within reach of the ceiling is the per-video
+          // budget, not a stall, whatever the protection part did or did not
+          // say — measured across a session of 188 of these, every one of
+          // which stopped between 885,886 and 1,132,540 bytes and none of
+          // which carried an error.
+          //
+          // Bounded below as well as above. The measured stops all sat within
+          // ±15% of the ceiling, so a walk that gives up at two hundred
+          // kilobytes is a stall like any other and must not cost the video
+          // its session — half the budget is comfortably under everything
+          // observed and comfortably over a short stall.
+          if (assembler.contiguous >= _capBytes ~/ 2 &&
+              assembler.contiguous <= _capStallCeiling) {
+            throw _sabrBudgetStop(
+              ref,
+              itag,
+              served: assembler.contiguous,
+              total: total,
+              why: 'the answers stopped carrying media within reach of the '
+                  'per-video budget',
+            );
+          }
+
+          // Named for the route it came from. This message and the ranged
+          // reader's were byte-identical, and the two mean opposite things —
+          // one is the playback session failing, the other is the direct
+          // budget the session exists to get around — so a log full of them
+          // could not say which half of the download path was broken.
           throw NetworkFailure.timeout(
             what: 'The download',
             cause: 'YouTube stopped sending data at ${assembler.contiguous} '
-                'of $total bytes',
+                'of $total bytes (playback session, itag $itag)',
           );
         }
       } else {
@@ -2208,10 +2696,30 @@ class YoutubeSource implements AudioSource {
     _client = null;
     _extractorHttp?.close();
     _extractorHttp = null;
+    // Only when it owns its socket. A test that injected a client owns that
+    // client, and closing it here would take the fake down mid-suite.
+    if (_injectedHttp == null) _oembedClient?.close();
+    _oembedClient = null;
     _ownHttp?.close();
     _ownHttp = null;
     _visitorId = null;
+    _wholeFile.clear();
+    _budgetVerdict.clear();
+    _capMeasured.clear();
+    _sessionCapped.clear();
   }
+}
+
+/// One answer from [YoutubeSource.describeUploads], including the useful
+/// answer "nothing".
+///
+/// A wrapper rather than a bare nullable, so that "YouTube says this video is
+/// gone" survives being carried alongside "YouTube could not be reached" —
+/// two outcomes that both look like null and mean opposite things.
+class _Described {
+  const _Described(this.track);
+
+  final SourceTrack? track;
 }
 
 /// Raised when a browser-minted session answers without the format that was

@@ -46,7 +46,7 @@ import 'track_source.dart';
 /// which is why this reads the legacy MP3 HLS variant, whose segments are
 /// plain MP3 frames and concatenate into an ordinary file. The AAC and
 /// `cbc-`/`ctr-encrypted-hls` variants are encrypted and are left alone.
-class SoundcloudSource implements TrackSource {
+class SoundcloudSource implements TrackSource, UploadIndex {
   SoundcloudSource({http.Client? httpClient, JsonHttp? json})
       : _injectedHttp = httpClient,
         _json = json ?? JsonHttp(serviceName: 'SoundCloud', client: httpClient);
@@ -354,25 +354,43 @@ class SoundcloudSource implements TrackSource {
       );
     }
 
-    for (var start = 0; start < segments.length; start += _segmentWindow) {
-      final window = segments.skip(start).take(_segmentWindow);
-      // Started together, awaited in order. A `Future.wait` would do the same
-      // but would also lose which segment failed, and that is the one thing
-      // worth reporting when a track cannot be fetched.
-      final inFlight = [
-        for (final segment in window) _segment(Uri.parse(segment)),
-      ];
-      for (var index = 0; index < inFlight.length; index++) {
-        try {
-          yield await inFlight[index];
-        } on Object {
-          // The rest of the window is already in flight and nobody is going to
-          // read it. Left alone it completes into an unhandled error.
-          for (final pending in inFlight.skip(index + 1)) {
-            unawaited(pending.catchError((Object _) => const <int>[]));
-          }
-          rethrow;
+    // Started together, awaited in order. A `Future.wait` would do the same
+    // but would also lose which segment failed, and that is the one thing
+    // worth reporting when a track cannot be fetched.
+    //
+    // The window rolls rather than refilling in batches. Fetching six, waiting
+    // for all six and only then asking for the next six means every batch is
+    // as slow as its slowest member and the connections sit idle while the
+    // tail arrives — on a forty-segment track that is six separate stalls, and
+    // one of them is the first, which is the wait the user actually watches.
+    // Replacing each request as its bytes are handed on keeps the same six
+    // connections busy from the first segment to the last, and asks for
+    // exactly the same segments in exactly the same order.
+    final inFlight = Queue<Future<List<int>>>();
+    var next = 0;
+
+    void fill() {
+      while (inFlight.length < _segmentWindow && next < segments.length) {
+        inFlight.add(_segment(Uri.parse(segments[next++])));
+      }
+    }
+
+    fill();
+    while (inFlight.isNotEmpty) {
+      final head = inFlight.removeFirst();
+      // Refilled before the head is awaited, not after: the point of the
+      // window is that the next request is already travelling while this one
+      // is being waited for.
+      fill();
+      try {
+        yield await head;
+      } on Object {
+        // The rest of the window is already in flight and nobody is going to
+        // read it. Left alone it completes into an unhandled error.
+        for (final pending in inFlight) {
+          unawaited(pending.catchError((Object _) => const <int>[]));
         }
+        rethrow;
       }
     }
   }
@@ -490,9 +508,72 @@ class SoundcloudSource implements TrackSource {
     ).toString();
   }
 
+  // ------------------------------------------------------------- describing
+
+  /// How many ids go into one `/tracks` call.
+  ///
+  /// The endpoint's own documented ceiling. Two hundred and thirty tracks —
+  /// the SoundCloud half of one real library — is five requests at this size
+  /// instead of two hundred and thirty, which is the difference between an
+  /// audit that is worth offering and one that is not.
+  static const int _describeBatch = 50;
+
+  @override
+  Future<Map<SourceRef, SourceTrack?>> describeUploads(
+    List<SourceRef> refs,
+  ) async {
+    final answers = <SourceRef, SourceTrack?>{};
+
+    for (var i = 0; i < refs.length; i += _describeBatch) {
+      final slice = refs.skip(i).take(_describeBatch).toList();
+      final List<Object?> found;
+      try {
+        found = await _getList('/tracks', {
+          'ids': slice.map((ref) => ref.baseId).join(','),
+        });
+      } on XPlayFailure catch (failure) {
+        // The whole batch went unasked. Left out of the map rather than
+        // recorded as absent uploads: fifty tracks are not all deleted at
+        // once, and saying so would be fifty wrong verdicts from one timeout.
+        log.info(_tag, 'could not describe a batch (${failure.code})');
+        continue;
+      }
+
+      // What came back, by id. SoundCloud answers with the tracks it knows
+      // about and simply omits the rest, in an order it does not promise, so
+      // the ids have to be read out of the payload rather than zipped against
+      // the request.
+      final byId = <String, SourceTrack>{};
+      for (final entry in found) {
+        if (entry is! Map) continue;
+        final track = _toSourceTrack(entry.cast<String, Object?>(), keepShort: true);
+        if (track != null) byId[track.ref.baseId] = track;
+      }
+
+      // An id the batch did not answer for has been deleted or made private.
+      // That is a real finding, and it is safe to draw here precisely because
+      // the request itself succeeded.
+      for (final ref in slice) {
+        answers[ref] = byId[ref.baseId];
+      }
+    }
+
+    return answers;
+  }
+
   // ------------------------------------------------------------------ parsing
 
-  SourceTrack? _toSourceTrack(Map<String, Object?> json) {
+  /// [keepShort] switches off the preview filter.
+  ///
+  /// Searching must not offer a thirty-second clip as a song, which is what
+  /// the filter is for. Describing an upload the library *already downloaded*
+  /// is the opposite job: if a preview did get in — from an import made before
+  /// that rule existed — then dropping it here would leave the audit unable to
+  /// say what the file is, which is the one thing it was asked.
+  SourceTrack? _toSourceTrack(
+    Map<String, Object?> json, {
+    bool keepShort = false,
+  }) {
     final id = (json['id'] as num?)?.toInt();
     final rawTitle = (json['title'] as String?)?.trim();
     if (id == null || rawTitle == null || rawTitle.isEmpty) return null;
@@ -500,7 +581,7 @@ class SoundcloudSource implements TrackSource {
     final duration = Duration(
       milliseconds: (json['duration'] as num?)?.toInt() ?? 0,
     );
-    if (duration < _shortestRealTrack) return null;
+    if (!keepShort && duration < _shortestRealTrack) return null;
 
     final uploader = (json['user'] as Map?)?['username'] as String?;
 
@@ -566,6 +647,29 @@ class SoundcloudSource implements TrackSource {
       }
     }
     return null;
+  }
+
+  /// The same, for an endpoint that answers with an array rather than an
+  /// object. `/tracks?ids=` is the only one the app asks.
+  Future<List<Object?>> _getList(
+    String path, [
+    Map<String, String> query = const {},
+  ]) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final clientId = await _requireClientId();
+      try {
+        return await _json.getArray(
+          Uri.https(_api, path, {...query, 'client_id': clientId}),
+        );
+      } on XPlayFailure catch (failure) {
+        final rejected = failure.code == 'network.server.401' ||
+            failure.code == 'network.server.403';
+        if (!rejected || attempt == 1) rethrow;
+        log.info(_tag, 'client id rejected, looking up a fresh one');
+        _clientId = null;
+      }
+    }
+    return const [];
   }
 
   Future<String> _requireClientId() async {

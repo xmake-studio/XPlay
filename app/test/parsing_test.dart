@@ -521,6 +521,161 @@ Tracklist:
         );
       });
 
+      // The other side of the same rule, and the reason it is not simply
+      // "no artist, no match". An artist written in another script, or a
+      // rights holder no upload ever names, is not a doubt about identity —
+      // and on this library that pile was 236 of 590 refusals, every one of
+      // them landing exactly one point below the bar.
+      group('unless the title and the length settle it', () {
+        int scoreOf({
+          required String candidateTitle,
+          required String candidateArtist,
+          required int candidateSeconds,
+          required String wantedTitle,
+          required String wantedArtist,
+          required int wantedSeconds,
+        }) =>
+            TrackMatcher.scoreCandidate(
+              _candidate(
+                title: candidateTitle,
+                artist: candidateArtist,
+                seconds: candidateSeconds,
+              ),
+              title: wantedTitle,
+              artist: wantedArtist,
+              duration: Duration(seconds: wantedSeconds),
+            );
+
+        test('an artist in a different script is accepted', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Выхода нет [Клип]',
+              candidateArtist: 'СПЛИН',
+              candidateSeconds: 231,
+              wantedTitle: 'Выхода нет',
+              wantedArtist: 'Splean',
+              wantedSeconds: 231,
+            ),
+            greaterThanOrEqualTo(60),
+          );
+        });
+
+        test('a studio credited as the artist is accepted', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Arzagir 4.04 (Intro)',
+              candidateArtist: 'Aleksey Vanchuk and Andrey Kulik',
+              candidateSeconds: 88,
+              wantedTitle: 'Arzagir 4.04 (Intro)',
+              wantedArtist: 'WoT Music Team',
+              wantedSeconds: 88,
+            ),
+            greaterThanOrEqualTo(60),
+          );
+        });
+
+        // The whole exemption turns on this. Without it the rule is "an exact
+        // title is enough", which is what the clamp was added to stop.
+        test('a length that is one second out is not enough', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Arzagir 4.04 (Intro)',
+              candidateArtist: 'Aleksey Vanchuk and Andrey Kulik',
+              candidateSeconds: 89,
+              wantedTitle: 'Arzagir 4.04 (Intro)',
+              wantedArtist: 'WoT Music Team',
+              wantedSeconds: 88,
+            ),
+            lessThan(60),
+          );
+        });
+
+        test('a length nobody knows is not enough', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Arzagir 4.04 (Intro)',
+              candidateArtist: 'Aleksey Vanchuk and Andrey Kulik',
+              candidateSeconds: 88,
+              wantedTitle: 'Arzagir 4.04 (Intro)',
+              wantedArtist: 'WoT Music Team',
+              wantedSeconds: 0,
+            ),
+            lessThan(60),
+          );
+        });
+
+        test('a partly overlapping title is not enough, however well the '
+            'length agrees', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Dancing in the Rain',
+              candidateArtist: 'Somebody Else',
+              candidateSeconds: 200,
+              wantedTitle: 'Dancing on the Edge',
+              wantedArtist: 'Gaijin Entertainment',
+              wantedSeconds: 200,
+            ),
+            lessThan(60),
+            reason: 'some of the words in common is the evidence the clamp is '
+                'there to distrust, whatever the stopwatch says',
+          );
+        });
+
+        // A candidate naming only part of the wanted title *does* qualify,
+        // and it has to: the wanted title is often the upload's name with a
+        // subtitle still attached, and it is the subtitle that goes missing.
+        // "Dive Back In Time - 动画《时光代理人》片头曲" is stored with the
+        // series name; the upload is called "Dive Back In Time(動畫《時光代理人》
+        // 片頭曲)", whose bracket [Ids.matchKey] strips — so what is actually
+        // being compared is "dive back in time" against the longer stored
+        // name. The exact second is what carries this.
+        test('a title the stored name merely extends still qualifies', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Dive Back In Time(動畫《時光代理人》片頭曲)',
+              candidateArtist: '白鯊JAWS',
+              candidateSeconds: 175,
+              wantedTitle: 'Dive Back In Time - 动画《时光代理人》片头曲',
+              wantedArtist: 'BaishaJAWS',
+              wantedSeconds: 175,
+            ),
+            greaterThanOrEqualTo(60),
+          );
+        });
+
+        // matchKey drops bracketed qualifiers, which is right for "(Official
+        // Video)" and catastrophic here: a karaoke cut has the song's name,
+        // the song's artist and the song's length, and would clear all three
+        // of the tests above.
+        test('a karaoke cut is still refused', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Если в сердце живёт любовь (Караоке)',
+              candidateArtist: 'Юлия Савичева',
+              candidateSeconds: 190,
+              wantedTitle: 'Если в сердце живёт любовь',
+              wantedArtist: 'Yulia Savicheva',
+              wantedSeconds: 190,
+            ),
+            lessThan(60),
+          );
+        });
+
+        test('but a karaoke track that asked for one is not', () {
+          expect(
+            scoreOf(
+              candidateTitle: 'Что-то (Караоке)',
+              candidateArtist: 'Кто-то',
+              candidateSeconds: 190,
+              wantedTitle: 'Что-то (Караоке)',
+              wantedArtist: 'Somebody',
+              wantedSeconds: 190,
+            ),
+            greaterThanOrEqualTo(60),
+          );
+        });
+      });
+
       test('a track with no artist to check is still matchable', () {
         // Nothing to hold a candidate against, so the rule must not apply:
         // refusing everything for failing to match "unknown artist" would
@@ -538,6 +693,58 @@ Tracklist:
           ),
           greaterThanOrEqualTo(60),
         );
+      });
+    });
+
+    // The list a person looked at and did not believe: searching for "RADIO
+    // TAPOK - Black Betty" put "Чёрный октябрь" — a different song of theirs
+    // entirely — above their Black Betty, which is the only upload of it.
+    group('the right artist, the wrong song', () {
+      int forTapok(SourceTrack candidate) => TrackMatcher.scoreCandidate(
+            candidate,
+            title: 'Black Betty',
+            artist: 'RADIO TAPOK',
+            duration: const Duration(seconds: 168),
+          );
+
+      // How their whole catalogue is titled, and what the parser makes of it.
+      final theirCover = _candidate(
+        title: 'Black Betty (Cover by Radio Tapok | на русском)',
+        artist: 'Spiderbait',
+        seconds: 168,
+        uploader: 'RADIO TAPOK',
+        variant: TrackVariant.cover,
+      );
+      final otherSong = _candidate(
+        title: 'Чёрный октябрь (Lyric Video 2022)',
+        artist: 'RADIO TAPOK',
+        seconds: 168,
+      );
+
+      test('an unrelated song by the same artist is not confident', () {
+        // Exact artist, agreeing length, original variant — everything but the
+        // one field that says which song it is.
+        expect(forTapok(otherSong), lessThan(60));
+      });
+
+      test('and does not outrank the song that was asked for', () {
+        expect(forTapok(otherSong), lessThan(forTapok(theirCover)));
+      });
+
+      test('their own cover is the recording, not a downgrade', () {
+        expect(forTapok(theirCover), greaterThanOrEqualTo(60));
+      });
+
+      test("but somebody else's cover still is a downgrade", () {
+        // The narrowness of the rule: no RADIO TAPOK anywhere on the upload.
+        final stranger = _candidate(
+          title: 'Black Betty (Cover)',
+          artist: 'Spiderbait',
+          seconds: 168,
+          uploader: 'Some Covers Channel',
+          variant: TrackVariant.cover,
+        );
+        expect(forTapok(stranger), lessThan(forTapok(theirCover)));
       });
     });
 

@@ -13,6 +13,7 @@ import 'imports/import_service.dart';
 import 'imports/spotify_account_service.dart';
 import 'playback/loudness_service.dart';
 import 'playback/player_controller.dart';
+import 'sources/match_audit.dart';
 import 'sources/source_registry.dart';
 import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
@@ -38,6 +39,11 @@ final playerProvider = ChangeNotifierProvider<PlayerController>(
 
 final loudnessProvider = Provider<LoudnessService>(
   (ref) => ref.watch(servicesProvider).loudness,
+);
+
+/// Checks whether downloaded recordings are the songs they claim to be.
+final matchAuditProvider = Provider<MatchAudit>(
+  (ref) => ref.watch(servicesProvider).matchAudit,
 );
 
 final settingsControllerProvider = ChangeNotifierProvider<SettingsController>(

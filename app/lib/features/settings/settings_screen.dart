@@ -301,6 +301,20 @@ class SettingsScreen extends ConsumerWidget {
                   ),
                 ],
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: settings.verboseLogging,
+                onChanged: (value) => controller.update(
+                  (current) => current.copyWith(verboseLogging: value),
+                ),
+                title: const Text('Record debug detail'),
+                subtitle: Text(
+                  'Keeps the step-by-step lines as well as the summary — '
+                  'which route each download took, and why. Worth turning on '
+                  'before reproducing a problem, and off again afterwards.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
             ],
           ),
         ),

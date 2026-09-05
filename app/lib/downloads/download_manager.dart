@@ -364,9 +364,47 @@ class DownloadManager extends ChangeNotifier {
 
     final reset = track.copyWith(source: origin);
     _library.save(reset);
+    // Struck off, so the matcher cannot simply choose it again. Putting the
+    // ref back to the origin makes the matcher run; it does not make it reach
+    // a different conclusion, and on its own that is a button that deletes a
+    // file and downloads the identical bytes back into it. See
+    // [TrackMatcher.findAudioFor]'s `exclude`.
+    _rejectMatch(track.id, current);
+    // Any verdict the audit reached was about the recording being abandoned
+    // here. It would expire on its own — it names the ref it judged — but the
+    // review list should lose the row the moment the user acts on it, not on
+    // the next scan.
+    _library.forgetMatchReport(track.id);
     log.info(_tag, '${track.title}: forgetting $current, will match again');
     return reset;
   }
+
+  /// Recordings a track has been told, by a person, not to use again.
+  ///
+  /// Keyed by track id and holding `provider:id`, and deliberately per-process
+  /// rather than stored: this is a fact about the run of the queue the user is
+  /// watching, and a permanent blacklist would be a much larger promise than
+  /// the review screen is asking for — a track whose only good upload was
+  /// temporarily broken should not be barred from it for ever.
+  ///
+  /// Bounded the crude way. Even "re-match everything" on a large library adds
+  /// one entry per track, so the ceiling exists to stop a pathological session
+  /// growing without limit rather than because the ordinary case comes close.
+  final Map<String, Set<String>> _rejectedMatches = {};
+
+  static const int _rejectedMatchLimit = 5000;
+
+  void _rejectMatch(String trackId, SourceRef ref) {
+    if (_rejectedMatches.length > _rejectedMatchLimit) {
+      _rejectedMatches.clear();
+    }
+    (_rejectedMatches[trackId] ??= <String>{})
+        .add('${ref.provider}:${ref.baseId}');
+  }
+
+  /// What the matcher may not answer with for [trackId].
+  Set<String> rejectedMatchesFor(String trackId) =>
+      _rejectedMatches[trackId] ?? const {};
 
   /// The ref [track] was known by before an audio source was matched to it.
   ///
@@ -414,6 +452,9 @@ class DownloadManager extends ChangeNotifier {
           : chosen.duration,
     );
     _library.save(picked);
+    // Same as in [forgetMatch]: the recording that was judged is not the one
+    // being fetched now.
+    _library.forgetMatchReport(picked.id);
 
     // The failed row describes an attempt at a recording nobody is going to
     // fetch now, and leaving it there would show the old error against a
@@ -650,6 +691,18 @@ class DownloadManager extends ChangeNotifier {
     await _governor.acquire(provider, lane);
   }
 
+  /// Holds [TrackMatcher]'s searches to the same pace as its transfers.
+  ///
+  /// Matching is a search, and until now it was the one request an import made
+  /// that the governor never saw: transfers were spaced and the hundreds of
+  /// queries that chose what to transfer were not. "Retry failed" on a long
+  /// list is the worst case and the one that was measured — two providers,
+  /// up to three queries each, per track, with nothing between them.
+  SearchPacer _searchPacer(DownloadJob job) => (provider) => _awaitTurn(
+        provider,
+        _lanes[job.id] ?? DownloadLane.forPriority(job.priority),
+      );
+
   /// Wraps [bytes] so a bulk transfer reads at something like playback speed.
   ///
   /// Returns the stream untouched for the interactive lane, for an unpaced
@@ -743,13 +796,28 @@ class DownloadManager extends ChangeNotifier {
     final service = failure is RateLimitFailure
         ? failure.service.toLowerCase()
         : _sources.audio.key;
+
+    // Whether this call is what starts the rest, rather than one more job
+    // running into a rest that is already under way. [SourceHealth] draws the
+    // same line for the ladder — a refusal collected during a rest does not
+    // make it longer — and the sweep below needs it for the same reason.
+    final entering = _health.isAvailable(service);
     _health.noteRefusal(service, failure);
 
     // Stop what is in flight *against that source*. Those requests are going
     // to be refused too, and each one refused makes the block longer. A
     // transfer from a different provider is none of this one's business.
-    for (final entry in _jobSourceKeys.entries.toList()) {
-      if (entry.value.startsWith('$service:')) _running[entry.key]?.cancel();
+    //
+    // Once, at the start of the rest. Every job that goes on to want this
+    // source arrives here too — a matcher that could not ask it reports the
+    // wait as a refusal, and a long queue produces one per track — and
+    // sweeping on each of those would cancel whatever the previous sweep's
+    // [pump] had just started. Fifty-two held tracks would spend the rest
+    // starting transfers and killing them.
+    if (entering) {
+      for (final entry in _jobSourceKeys.entries.toList()) {
+        if (entry.value.startsWith('$service:')) _running[entry.key]?.cancel();
+      }
     }
     notifyListeners();
     unawaited(pump());
@@ -775,6 +843,15 @@ class DownloadManager extends ChangeNotifier {
         ? failure.service.toLowerCase()
         : _jobSourceKeys[job.id]?.split(':').first;
     if (provider == null) return;
+
+    // A provider that is already resting has had its refusal counted once, by
+    // whichever request actually collected it. Everything arriving afterwards
+    // is that same refusal reaching the other jobs — most of them never sent a
+    // request at all, having been told by [SourceHealth] not to bother — and
+    // doubling the spacing once per job turns one refusal into as many as the
+    // queue is long. Fifty-two deferred tracks would walk a healthy 150 ms to
+    // the 45-second ceiling in a single pass, over one refusal.
+    if (!_health.isAvailable(provider)) return;
 
     _governor.noteRefusal(provider, failure);
     _persistSpacing();
@@ -1214,6 +1291,7 @@ class DownloadManager extends ChangeNotifier {
     Set<String> rejected,
     CancellationToken token, {
     bool durationIsBorrowed = false,
+    SearchPacer? pace,
   }) async {
     final others = [
       for (final source in _sources.audioSources)
@@ -1224,12 +1302,20 @@ class DownloadManager extends ChangeNotifier {
     token.throwIfCancelled();
     final SourceTrack match;
     try {
-      match = await TrackMatcher.across(others, health: _health).findAudioFor(
+      match = await TrackMatcher.across(
+        others,
+        health: _health,
+        pace: pace,
+      ).findAudioFor(
         // A borrowed length is put back to "unknown" for the search. The
         // matcher then judges the candidate the way it judges any track whose
         // length nobody stated, which is exactly what the situation is.
         durationIsBorrowed ? track.copyWith(duration: Duration.zero) : track,
         approximateDuration: from.needsMatching,
+        // A whole provider is being struck off here, so this rarely changes
+        // the answer — but it costs nothing and the one case it covers is real:
+        // the same upload mirrored on the source being moved to.
+        exclude: rejectedMatchesFor(track.id),
       );
     } on XPlayFailure catch (failure) {
       log.info(_tag, '${track.title}: no luck elsewhere either (${failure.code})');
@@ -1273,11 +1359,13 @@ class DownloadManager extends ChangeNotifier {
       final match = await TrackMatcher.across(
         _sources.audioSources,
         health: _health,
+        pace: _searchPacer(job),
       ).findAudioFor(
         track,
         // A track read out of a compilation's description knows its length
         // only as the gap between two hand-typed timecodes.
         approximateDuration: source.needsMatching,
+        exclude: rejectedMatchesFor(track.id),
       );
       source = match.ref;
       track = track.copyWith(
@@ -1415,6 +1503,7 @@ class DownloadManager extends ChangeNotifier {
           rejected,
           token,
           durationIsBorrowed: durationIsBorrowed,
+          pace: _searchPacer(job),
         );
         if (moved == null) rethrow;
         (track, source) = moved;
@@ -1905,6 +1994,15 @@ class DownloadManager extends ChangeNotifier {
   static const Duration _artworkRetryDelay = Duration(milliseconds: 800);
 
   void _fail(DownloadJob job, XPlayFailure failure) {
+    // The manager was torn down while this job was in flight. [dispose]
+    // cancels the running tokens, but a transfer already past its last
+    // cancellation check still unwinds through here — and every branch below
+    // writes to the database, which by then is closed. The row is not worth
+    // recovering: the process is going away, and the job is picked up again on
+    // the next launch by the same boot pass that re-queues interrupted
+    // downloads.
+    if (_disposed) return;
+
     _noteBackPressure(job, failure);
 
     // Being refused is not this track's fault, and counting it against the

@@ -229,9 +229,23 @@ class RateGovernor {
   /// download slot open throughout. The queue was crawling because it had
   /// mistaken a dropped connection for a rebuke. Real rate limiting arrives as
   /// a [RateLimitFailure] and still counts.
-  static bool isPressure(XPlayFailure failure) =>
-      failure is RateLimitFailure ||
-      failure.code == 'source.extractor_broken';
+  ///
+  /// `source.extractor_broken` has now gone the same way, and it was the
+  /// loudest of the three. It is raised when a stream URL refuses a byte range
+  /// after four fresh URLs, which is the per-video delivery budget `YoutubeSource`
+  /// describes at length: "a budget of delivered bytes per video, per address,
+  /// and nothing a client can do resets it". Waiting longer between requests
+  /// does not buy back a byte of it, so counting it as pace doubled the
+  /// spacing over something spacing cannot move.
+  ///
+  /// The cost is in this library's own log. Of 285 YouTube pushbacks in one
+  /// session, every one was this code and not one was a real
+  /// [RateLimitFailure]; the spacing sat pinned at the 45-second ceiling 364
+  /// times. A queue that asks once every three quarters of a minute cannot be
+  /// told apart from a blocked one, which is how it was reported — YouTube was
+  /// limiting nothing, and the queue was throttling itself over a budget it
+  /// had already worked around by falling back to HLS.
+  static bool isPressure(XPlayFailure failure) => failure is RateLimitFailure;
 
   /// A duration within ±[_jitter] of [base], never negative.
   Duration _jittered(Duration base) {

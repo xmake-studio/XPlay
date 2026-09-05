@@ -97,6 +97,7 @@ class AppSettings {
     this.mediaRootOverride,
     this.autoFetchLyrics = true,
     this.autoFetchArtwork = true,
+    this.verboseLogging = false,
     this.librarySort = TrackSort.recentlyAdded,
     this.themeMode = AppThemeMode.system,
     this.syncServerUrl,
@@ -144,6 +145,15 @@ class AppSettings {
 
   final bool autoFetchLyrics;
   final bool autoFetchArtwork;
+
+  /// Whether the log keeps debug lines as well as the rest.
+  ///
+  /// Off by default because debug is noisy and the ring buffer is finite. It
+  /// is here at all because the questions that need it are the ones a release
+  /// build cannot otherwise answer — which route a download took, what a
+  /// playback session's proof of origin looked like — and asking a user to
+  /// install a debug build to find out is not a diagnostic path.
+  final bool verboseLogging;
   final TrackSort librarySort;
 
   /// Light, dark, or whatever the OS is set to. Defaults to following the OS.
@@ -283,6 +293,7 @@ class AppSettings {
     Object? mediaRootOverride = _unset,
     bool? autoFetchLyrics,
     bool? autoFetchArtwork,
+    bool? verboseLogging,
     TrackSort? librarySort,
     AppThemeMode? themeMode,
     Object? syncServerUrl = _unset,
@@ -321,6 +332,7 @@ class AppSettings {
             : mediaRootOverride as String?,
         autoFetchLyrics: autoFetchLyrics ?? this.autoFetchLyrics,
         autoFetchArtwork: autoFetchArtwork ?? this.autoFetchArtwork,
+        verboseLogging: verboseLogging ?? this.verboseLogging,
         librarySort: librarySort ?? this.librarySort,
         themeMode: themeMode ?? this.themeMode,
         syncServerUrl: syncServerUrl == _unset
@@ -371,6 +383,7 @@ class AppSettings {
         if (mediaRootOverride != null) 'mediaRootOverride': mediaRootOverride,
         'autoFetchLyrics': autoFetchLyrics,
         'autoFetchArtwork': autoFetchArtwork,
+        'verboseLogging': verboseLogging,
         'librarySort': librarySort.name,
         'themeMode': themeMode.name,
         if (syncServerUrl != null) 'syncServerUrl': syncServerUrl,
@@ -424,6 +437,7 @@ class AppSettings {
         mediaRootOverride: json['mediaRootOverride'] as String?,
         autoFetchLyrics: json['autoFetchLyrics'] as bool? ?? true,
         autoFetchArtwork: json['autoFetchArtwork'] as bool? ?? true,
+        verboseLogging: json['verboseLogging'] as bool? ?? false,
         librarySort: TrackSort.fromName(json['librarySort'] as String?),
         themeMode: AppThemeMode.fromName(json['themeMode'] as String?),
         syncServerUrl: json['syncServerUrl'] as String?,

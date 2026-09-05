@@ -11,6 +11,7 @@ import '../../providers.dart';
 import '../../ui/widgets/selection_toolbar.dart';
 import '../../ui/widgets/track_row.dart';
 import '../../ui/widgets/x_scrollbar.dart';
+import '../downloads/wrong_matches_view.dart';
 import '../player/now_playing_screen.dart';
 import '../playlists/add_to_playlist.dart';
 import 'bulk_actions.dart';
@@ -430,6 +431,7 @@ class _LibraryMenuButtonState extends ConsumerState<_LibraryMenuButton> {
             widget.tracks,
             filtered: widget.filtered,
             unmeasured: _unmeasured,
+            flaggedMatches: ref.read(wrongMatchCountProvider),
             onSelect: widget.onSelect,
             position: box == null
                 ? Offset.zero

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -11,6 +12,7 @@ import 'package:xplay/sources/lrclib_source.dart';
 import 'package:xplay/sources/proxy_client.dart';
 import 'package:xplay/sources/source_registry.dart';
 import 'package:xplay/sources/spotify_source.dart';
+import 'package:xplay/sources/youtube_sabr.dart';
 import 'package:xplay/sources/youtube_source.dart';
 import 'package:xplay_core/xplay_core.dart';
 
@@ -242,6 +244,429 @@ void main() {
         addTearDown(source.close);
 
         expect(await source.servesOnlyPreface(url), isFalse);
+      });
+    });
+
+    /// Which route a download takes decides how long it waits before its first
+    /// byte. The ranged reader starts immediately; a playback session costs a
+    /// browser page load and a muted capture first, and there is one page, so
+    /// the whole queue takes those one at a time. The session is what reaches
+    /// a video the address is being held to a megabyte on — and the resolve
+    /// step has already asked which of those is true.
+    group('choosing between the ranged reader and a playback session', () {
+      const stream = StreamCandidate(
+        url: 'https://rr1.googlevideo.com/videoplayback?itag=140',
+        codec: AudioCodec.aac,
+        bitrateKbps: 128,
+        sizeBytes: 4 * 1024 * 1024,
+        container: 'mp4',
+        providerTag: '140',
+      );
+
+      test('a format measured whole is read directly, without probing twice',
+          () async {
+        var probes = 0;
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async {
+            probes++;
+            return http.Response('', 206);
+          }),
+        );
+        addTearDown(source.close);
+        source.noteBudgetVerdict('abc', healthy: true);
+
+        expect(await source.servesWholeFile('abc', stream), isTrue);
+        expect(probes, 1, reason: 'the format the picker took was not the one '
+            'the resolve probe asked about, so it is asked about here');
+
+        expect(await source.servesWholeFile('abc', stream), isTrue);
+        expect(probes, 1, reason: 'and the answer is remembered');
+      });
+
+      test('a format the budget refuses falls back to a session', () async {
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async => http.Response('', 403)),
+        );
+        addTearDown(source.close);
+        source.noteBudgetVerdict('abc', healthy: true);
+
+        expect(await source.servesWholeFile('abc', stream), isFalse);
+      });
+
+      // The point of the verdict. A video already measured as capped is not
+      // asked about again: the answer is known, and the round trip would be
+      // spent learning it a second time on the one path that is already slow.
+      test('a video measured capped is not probed again', () async {
+        var requests = 0;
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async {
+            requests++;
+            return http.Response('', 206);
+          }),
+        );
+        addTearDown(source.close);
+        source.noteBudgetVerdict('abc', healthy: false);
+
+        expect(await source.servesWholeFile('abc', stream), isFalse);
+        expect(requests, isZero);
+      });
+
+      // A transfer that was actually cut off outranks every probe, and this is
+      // the loop that made a queue stop halfway through the same track three
+      // times over.
+      //
+      // The budget is spent per video on *delivered* bytes, and the probe
+      // delivers none: it asks for a range past the ceiling and cancels on the
+      // status line. So while a video still has room, the probe is answered
+      // 206 and the format is recorded whole — and the transfer that follows
+      // spends the megabyte and is truncated. Nothing wrote that down, so the
+      // retry consulted the same recording, skipped the session and stopped at
+      // the same byte.
+      test('a format a transfer was cut off on is never read directly again',
+          () async {
+        var probes = 0;
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async {
+            probes++;
+            // The probe's view throughout: room left, nothing refused.
+            return http.Response('', 206);
+          }),
+        );
+        addTearDown(source.close);
+        source.noteBudgetVerdict('abc', healthy: true);
+
+        // Resolve time: the probe answers, the format is recorded whole, and
+        // the download takes the ranged reader.
+        expect(await source.servesWholeFile('abc', stream), isTrue);
+        expect(probes, 1);
+
+        // The transfer then stops at the ceiling.
+        source.noteCapMeasured('abc');
+
+        expect(
+          await source.servesWholeFile('abc', stream),
+          isFalse,
+          reason: 'the recording that sent it down the direct route is what '
+              'the transfer just disproved',
+        );
+
+        // And the half that actually held the loop together. The retry
+        // re-resolves, and the resolve step probes again from scratch — so
+        // forgetting the recording is not enough on its own, because the next
+        // probe would answer 206 and put it straight back.
+        expect(
+          await source.underBudget('abc', const [stream]),
+          isFalse,
+          reason: 'a video a transfer was cut off on is capped, whatever a '
+              'probe that delivers no bytes has to say about it',
+        );
+        expect(
+          probes,
+          1,
+          reason: 'and it is not re-probed at all: the probe is the thing that '
+              'was wrong',
+        );
+      });
+
+      // The refusal is not a meter that has to fill up first. On a video this
+      // address has been decided about it arrives on the first request, at any
+      // size — so a video whose every format is smaller than the ceiling can
+      // still be refused outright, and used to be waved through here without
+      // a single request on the reasoning that it could never reach the limit.
+      test('a video whose formats are all small is still probed', () async {
+        const small = StreamCandidate(
+          url: 'https://rr1.googlevideo.com/videoplayback?itag=139',
+          codec: AudioCodec.aac,
+          bitrateKbps: 50,
+          // Well under the megabyte ceiling. Two videos in the queue this was
+          // found on were 0.83 MB and 0.57 MB, and both were refused.
+          sizeBytes: 600 * 1024,
+          container: 'mp4',
+          providerTag: '139',
+        );
+        var requests = 0;
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async {
+            requests++;
+            return http.Response('', 403);
+          }),
+        );
+        addTearDown(source.close);
+
+        expect(
+          await source.underBudget('abc', const [small]),
+          isFalse,
+          reason: 'it was refused, whatever its size says about the ceiling',
+        );
+        expect(requests, 1, reason: 'which can only be known by asking');
+      });
+
+      // The third state, and it is not the same as "capped". Nothing was
+      // learned — the probe could not reach YouTube at all — and a guess in
+      // either direction costs more than the session does.
+      test('a video nothing is known about takes the session', () async {
+        var requests = 0;
+        final source = YoutubeSource(
+          httpClient: MockClient((_) async {
+            requests++;
+            return http.Response('', 206);
+          }),
+        );
+        addTearDown(source.close);
+
+        expect(await source.servesWholeFile('abc', stream), isFalse);
+        expect(requests, isZero);
+      });
+    });
+
+    // The failure this whole routing exists to notice, and the one it used to
+    // miss. A playback session that is itself held to the budget reports a
+    // stall, and a stall says nothing about which route to take next — so the
+    // retry took the identical one, stopped on the identical byte, and did it
+    // again. Measured on a real session: 188 stops across fourteen videos in
+    // forty minutes, each video stopping on the same byte every time.
+    group('a playback session that is capped as well', () {
+      /// A UMP part header. The long form matters here: a fixture that has to
+      /// deliver most of a megabyte in one part cannot be written with the
+      /// two-byte form, which tops out at 16 KB — and a "budget" fixture that
+      /// quietly stops at sixteen kilobytes proves nothing about a ceiling at
+      /// a megabyte.
+      void umpVarint(BytesBuilder out, int value) {
+        if (value < 128) {
+          out.addByte(value);
+        } else if (value < 16384) {
+          out.addByte(0x80 | (value & 0x3F));
+          out.addByte(value >> 6);
+        } else {
+          out.addByte(0xF0);
+          final b = ByteData(4)..setUint32(0, value, Endian.little);
+          out.add(b.buffer.asUint8List());
+        }
+      }
+
+      Uint8List ump(List<(int, List<int>)> parts) {
+        final out = BytesBuilder();
+        for (final (type, payload) in parts) {
+          umpVarint(out, type);
+          umpVarint(out, payload.length);
+          out.add(payload);
+        }
+        return out.toBytes();
+      }
+
+      Uint8List mediaHeader({required int id, required int start}) =>
+          (ProtoWriter()
+                ..varint(1, id)
+                ..varint(3, 251)
+                ..varint(4, 111)
+                ..varint(6, start)
+                ..varint(8, 0)
+                ..varint(10, 16000)
+                ..message(
+                    15,
+                    ProtoWriter()
+                      ..varint(1, start)
+                      ..varint(2, 16000)
+                      ..varint(3, 1000)))
+              .toBytes();
+
+      Uint8List formatInit() => (ProtoWriter()
+            ..message(2, ProtoWriter()..varint(1, 251)..varint(2, 111))
+            ..varint(3, 200000))
+          .toBytes();
+
+      const stream = StreamCandidate(
+        url: 'https://rr1.googlevideo.com/videoplayback?itag=251',
+        codec: AudioCodec.opus,
+        bitrateKbps: 150,
+        // Three megabytes, so a stop just under one is plainly the budget
+        // rather than the end of the file.
+        sizeBytes: 3 * 1024 * 1024,
+        container: 'webm',
+        providerTag: '251',
+      );
+
+      const ref = SourceRef(provider: 'youtube', id: 'vid1');
+
+      /// A source whose browser hands over a session, and whose playback
+      /// endpoint serves [servedBytes] and then answers with [tail].
+      ///
+      /// [minted] counts page loads, which is what a capped video must stop
+      /// paying for.
+      (YoutubeSource, List<int>) cappedSource({
+        required int servedBytes,
+        required List<(int, List<int>)> Function() tail,
+      }) {
+        final minted = <int>[0];
+        var delivered = 0;
+
+        final sessions = SabrSessionStore(
+          mint: (_) async {
+            minted[0]++;
+            return SabrSession(
+              playbackUrl: 'https://rr1.googlevideo.com/videoplayback?sabr=1',
+              ustreamerConfig: Uint8List.fromList(const [1]),
+              streamerContext: Uint8List.fromList(const [2]),
+            );
+          },
+        );
+
+        final source = YoutubeSource(
+          sabrSessions: sessions,
+          httpClient: MockClient((request) async {
+            if (delivered < servedBytes) {
+              final chunk = servedBytes - delivered;
+              final body = ump([
+                (42, formatInit()),
+                (20, mediaHeader(id: 0, start: delivered)),
+                (21, [0, ...List<int>.filled(chunk, 7)]),
+              ]);
+              delivered = servedBytes;
+              return http.Response.bytes(body, 200);
+            }
+            return http.Response.bytes(ump(tail()), 200);
+          }),
+        );
+        return (source, minted);
+      }
+
+      Future<Object?> failureFrom(
+        YoutubeSource source, {
+        StreamCandidate candidate = stream,
+      }) async {
+        try {
+          await source.download(ref, candidate).drain<void>();
+          return null;
+        } on Object catch (error) {
+          return error;
+        }
+      }
+
+      /// The same format, declared as a larger file.
+      StreamCandidate sized(int bytes) => StreamCandidate(
+            url: stream.url,
+            codec: stream.codec,
+            bitrateKbps: stream.bitrateKbps,
+            sizeBytes: bytes,
+            container: stream.container,
+            providerTag: stream.providerTag,
+          );
+
+      test('a stop near the ceiling is recorded as the budget, not a stall',
+          () async {
+        // Answers that carry no media at all, which is how the budget arrives
+        // when the server says nothing about why.
+        final (source, minted) = cappedSource(
+          servedBytes: 950107,
+          tail: () => [(42, formatInit())],
+        );
+        addTearDown(source.close);
+
+        final failure = await failureFrom(source);
+        expect(failure, isA<NetworkFailure>());
+        expect((failure! as XPlayFailure).isRetryable, isTrue,
+            reason: 'the queue has to come back and take the other route');
+        expect(
+          (failure as XPlayFailure).cause.toString(),
+          contains('950107'),
+          reason: 'the fixture really did deliver most of a megabyte before '
+              'stopping, which is the condition being recognised',
+        );
+        expect(
+          source.sessionCapped('vid1'),
+          isTrue,
+          reason: 'the session route is what was just disproved',
+        );
+        expect(
+          await source.servesWholeFile('vid1', stream),
+          isFalse,
+          reason: 'and the direct route is marked too, so the next resolve '
+              'offers the playlist instead of the adaptive formats',
+        );
+
+        // The point of all of it: the second attempt is a different attempt.
+        final before = minted[0];
+        await failureFrom(source);
+        expect(minted[0], before,
+            reason: 'no second page load for a video whose session is spent');
+      });
+
+      // And the lower half. A walk that gives up early has not spent a
+      // budget; it has dropped a connection, and taking the session away for
+      // it would cost the video the one route that works.
+      test('a stall well short of the ceiling is still just a stall', () async {
+        final (source, minted) = cappedSource(
+          servedBytes: 200 * 1024,
+          tail: () => [(42, formatInit())],
+        );
+        addTearDown(source.close);
+
+        expect(await failureFrom(source), isA<NetworkFailure>());
+        expect(source.sessionCapped('vid1'), isFalse);
+        expect(minted[0], 1);
+      });
+
+      // The other half of the rule, and what keeps it from swallowing every
+      // dropped connection. A transfer that stops five megabytes in is a
+      // stall: the budget was cleared long ago, the session is fine, and
+      // striking it off would take away the route that was working.
+      test('a stall far past the ceiling is still just a stall', () async {
+        final (source, minted) = cappedSource(
+          servedBytes: 5 * 1024 * 1024,
+          tail: () => [(42, formatInit())],
+        );
+        addTearDown(source.close);
+
+        expect(
+          await failureFrom(source, candidate: sized(9 * 1024 * 1024)),
+          isA<NetworkFailure>(),
+        );
+        expect(
+          source.sessionCapped('vid1'),
+          isFalse,
+          reason: 'nothing here says the session is the problem',
+        );
+        expect(minted[0], 1);
+      });
+
+      test('an attestation refusal is believed the first time it is said',
+          () async {
+        var requests = 0;
+        final sessions = SabrSessionStore(
+          mint: (_) async => SabrSession(
+            playbackUrl: 'https://rr1.googlevideo.com/videoplayback?sabr=1',
+            ustreamerConfig: Uint8List.fromList(const [1]),
+            streamerContext: Uint8List.fromList(const [2]),
+          ),
+        );
+        final source = YoutubeSource(
+          sabrSessions: sessions,
+          httpClient: MockClient((_) async {
+            requests++;
+            if (requests == 1) {
+              return http.Response.bytes(
+                ump([
+                  (42, formatInit()),
+                  (20, mediaHeader(id: 0, start: 0)),
+                  (21, [0, ...List<int>.filled(64, 7)]),
+                ]),
+                200,
+              );
+            }
+            return http.Response.bytes(
+              ump([(58, (ProtoWriter()..varint(1, 3)).toBytes())]),
+              200,
+            );
+          }),
+        );
+        addTearDown(source.close);
+
+        expect(await failureFrom(source), isA<NetworkFailure>());
+        expect(source.sessionCapped('vid1'), isTrue);
+        // Eight stalls plus the opening answer is what this used to cost.
+        expect(requests, lessThan(4),
+            reason: 'the server stated the reason; asking again cannot '
+                'change it');
       });
     });
 

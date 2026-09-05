@@ -50,6 +50,36 @@ abstract interface class TrackSource {
   void close();
 }
 
+/// A source that can say what its uploads are called cheaply, in bulk.
+///
+/// [TrackSource.details] already answers "what is this recording" — but it
+/// answers it through whatever endpoint serves streams, which is the endpoint
+/// providers guard hardest. On YouTube that is the player call the download
+/// pacer has learned to space nine seconds apart, so asking it about a
+/// thousand tracks is a three-hour job that ends in a bot check.
+///
+/// Auditing a library needs the *name* of an upload and nothing else, a
+/// thousand times over. That is a much smaller question, and both providers
+/// have a much smaller way to ask it. This is that way.
+///
+/// Optional: a source that does not implement it is simply asked the ordinary
+/// way, one [TrackSource.details] call at a time.
+abstract interface class UploadIndex {
+  /// Looks up what each of [refs] is called.
+  ///
+  /// The result distinguishes three answers, and the caller needs all three:
+  ///
+  ///  * a ref mapped to a track — this is what it is called;
+  ///  * a ref mapped to null — the provider says it is not there any more,
+  ///    which is a finding in its own right rather than an error;
+  ///  * a ref missing from the map — it could not be asked, and nothing should
+  ///    be concluded about it.
+  ///
+  /// Implementations must not throw for a single ref that fails. They may
+  /// throw an [XPlayFailure] when the whole batch could not be attempted.
+  Future<Map<SourceRef, SourceTrack?>> describeUploads(List<SourceRef> refs);
+}
+
 /// A source that can also import whole playlists or albums.
 abstract interface class CollectionSource {
   /// True when this source recognises [url].

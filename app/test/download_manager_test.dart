@@ -1205,6 +1205,51 @@ void main() {
       expect(stored.audio, isNotNull);
     });
 
+    // The button's whole promise, and what it did not keep. Putting the ref
+    // back to the origin makes the matcher run again; it does not make it
+    // reach a different conclusion, so a search that still returns the
+    // rejected upload — and it will, it is still the best-scoring thing there
+    // — handed back the identical recording. The file was deleted and
+    // downloaded again, byte for byte, and the row came straight back to the
+    // review list.
+    test('and never the recording that was just rejected', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Dancing on the Edge',
+        artist: 'Gaijin Entertainment',
+        duration: const Duration(seconds: 200),
+        source: const SourceRef(provider: 'spotify', id: 'sp1'),
+      );
+      env.library.save(
+        track.copyWith(source: const SourceRef(provider: 'youtube', id: 'bad')),
+      );
+      // The rejected upload scores highest and is still first in the results.
+      env.audio.searchResults = [
+        const SourceTrackFixture(
+          id: 'bad',
+          title: 'Dancing on the Edge',
+          artist: 'Gaijin Entertainment',
+          seconds: 200,
+        ).build(),
+        const SourceTrackFixture(
+          id: 'other',
+          title: 'Dancing on the Edge',
+          artist: 'Gaijin Entertainment',
+          seconds: 200,
+        ).build(),
+      ];
+      env.offerStream('other');
+
+      env.downloads
+          .enqueue(env.downloads.forgetMatch(env.library.track(track.id)!));
+      await env.waitForIdle(timeout: const Duration(seconds: 10));
+
+      expect(
+        env.library.track(track.id)!.source,
+        const SourceRef(provider: 'youtube', id: 'other'),
+      );
+    });
+
     test('choosing a recording downloads it and clears the failed row',
         () async {
       final env = await newTestEnv();
@@ -1992,6 +2037,64 @@ void main() {
         settled,
         lessThanOrEqualTo(3 * (5 + 1)),
         reason: 'three attempts, five second chances',
+      );
+    });
+
+    test('a source resting through the search does not fail the track',
+        () async {
+      // A rest that outlives the search. The suite's default ladder is ten
+      // milliseconds, which is right for tests about a cooldown ending and
+      // useless for one about what happens *during* it.
+      final env = await newTestEnv(
+        cooldownSteps: const [Duration(seconds: 30)],
+      );
+      final track = env.addTrack(
+        title: 'Wanted Song',
+        artist: 'Wanted Artist',
+        duration: const Duration(seconds: 200),
+        source: const SourceRef(provider: 'spotify', id: 'sp-resting'),
+      );
+
+      // YouTube is sitting out a refusal, so the matcher will not ask it.
+      // SoundCloud answers, with the sort of near-miss that scores well short
+      // of the threshold — the exact arrangement that wrote off fifty-two
+      // tracks as "Nothing found" in thirty-five seconds.
+      env.downloads.health
+          .noteRefusal('youtube', const RateLimitFailure(service: 'YouTube'));
+      env.fallback.searchResults = [
+        const SourceTrackFixture(
+          id: 'sc-near',
+          title: 'Wanted Song',
+          artist: 'Somebody Else',
+          // Five seconds out, which is what keeps this a near-miss. An
+          // unnamed artist is no longer refused on its own: a title carried
+          // in full and a length agreeing to the second is taken as identity.
+          // At 200 this candidate is accepted, the track downloads, and the
+          // test stops being about the verdict during a rest.
+          seconds: 205,
+        ).build(),
+      ];
+
+      env.downloads.enqueue(track);
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+
+      expect(
+        env.audio.searchCalls,
+        isEmpty,
+        reason: 'the premise: the resting source is never asked',
+      );
+
+      final job = env.downloadDao.byTrack(track.id)!;
+      expect(
+        job.state,
+        isNot(DownloadState.failed),
+        reason: 'a track nobody searched for has not failed at anything',
+      );
+      expect(
+        job.failure?.code,
+        isNot('not_found'),
+        reason: 'this is the row that would show up in the wrong-matches list '
+            'telling the user to go and find the song by hand',
       );
     });
 

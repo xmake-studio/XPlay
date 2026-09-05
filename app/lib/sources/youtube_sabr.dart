@@ -185,8 +185,41 @@ class UmpPart {
   static const int formatInitialisation = 42;
 
   /// Carries the reason when the server declines to serve.
-  static const int sendingPolicy = 44;
-  static const int error = 58;
+  static const int sabrError = 44;
+
+  /// Whether the proof of origin this request carried is being accepted.
+  ///
+  /// The part that says why a transfer stops around a megabyte, and it was
+  /// being read as though it were another kind of error text. It is not text:
+  /// it is a one-field message holding [SabrProtection], and the server sends
+  /// it *while still answering 200* — a walk that ignores it sees an ordinary
+  /// answer, then an answer with no media in it, and reports a stall.
+  static const int streamProtectionStatus = 58;
+}
+
+/// What the server makes of the proof of origin a request carried.
+///
+/// The values are the ones observed on the wire and they mean something quite
+/// specific: [pending] is the player being allowed to keep going while
+/// attestation catches up, and [required] is the budget — from here the
+/// answers keep arriving and keep containing no media, which is exactly the
+/// ~1 MB stop this app kept reporting as a timeout.
+enum SabrProtection {
+  ok(1),
+  pending(2),
+  required(3);
+
+  const SabrProtection(this.wire);
+
+  final int wire;
+
+  static SabrProtection? fromWire(int? value) {
+    if (value == null) return null;
+    for (final status in values) {
+      if (status.wire == value) return status;
+    }
+    return null;
+  }
 }
 
 /// Splits a UMP body into parts.
@@ -500,6 +533,7 @@ class SabrResponse {
     this.segmentMs,
     this.servedUntilMs,
     this.error,
+    this.protection,
   });
 
   final List<SabrChunk> chunks;
@@ -521,6 +555,12 @@ class SabrResponse {
 
   /// The reason the server gave for declining, if it declined.
   final String? error;
+
+  /// What the server made of the proof of origin, when it said.
+  ///
+  /// Null means the answer carried no such part, which is the ordinary case
+  /// for a session it is happy with — only the transitions are announced.
+  final SabrProtection? protection;
 }
 
 /// Reads a UMP response, keeping the media that belongs to [itag].
@@ -539,6 +579,7 @@ SabrResponse readSabrResponse(Uint8List body, {required int itag}) {
   int? servedUntilMs;
   SabrFormat? format;
   String? error;
+  SabrProtection? protection;
 
   for (final part in umpParts(body)) {
     switch (part.type) {
@@ -594,11 +635,18 @@ SabrResponse readSabrResponse(Uint8List body, {required int itag}) {
         cursors[part.payload[0]] = at + bytes.length;
         if (bytes.isNotEmpty) chunks.add(SabrChunk(at, bytes));
 
-      case UmpPart.sendingPolicy:
-      case UmpPart.error:
+      case UmpPart.sabrError:
         final text = String.fromCharCodes(
             part.payload.where((b) => b >= 32 && b < 127));
         if (text.contains('sabr.')) error ??= text.trim();
+
+      case UmpPart.streamProtectionStatus:
+        // The last one in the answer wins. A single response may carry the
+        // transition — pending, then required — and it is where it ended up
+        // that decides whether there is any point asking again.
+        protection =
+            SabrProtection.fromWire(protoVarint(protoFields(part.payload), 1)) ??
+                protection;
     }
   }
 
@@ -609,6 +657,7 @@ SabrResponse readSabrResponse(Uint8List body, {required int itag}) {
     segmentMs: segmentMs,
     servedUntilMs: servedUntilMs,
     error: error,
+    protection: protection,
   );
 }
 

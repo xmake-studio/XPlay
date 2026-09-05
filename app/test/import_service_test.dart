@@ -794,6 +794,10 @@ Tracklist:
           id: 'ost',
           title: 'Dancing on the Edge',
           artist: 'War Thunder OST',
+          // Eleven seconds off, so nothing corroborates the artist. At the
+          // track's own length this is now a confident match — see the test
+          // below — and the point here is the unstarred case.
+          duration: const Duration(minutes: 4, seconds: 11),
         ),
       ];
 
@@ -808,6 +812,29 @@ Tracklist:
         isFalse,
         reason: 'nothing vouches for the artist, so it is shown unstarred',
       );
+    });
+
+    // The other half, and the reason the studio-credited case stopped being
+    // hopeless. An upload of exactly the right length, carrying the whole
+    // title, is that recording — the channel being called something else is
+    // what a rights holder in the artist column always looks like.
+    test('an upload of exactly the right length is starred anyway', () async {
+      final env = await newTestEnv();
+      final track = env.addTrack(
+        title: 'Dancing on the Edge',
+        artist: 'Gaijin Entertainment',
+        duration: const Duration(minutes: 4),
+      );
+      env.audio.searchResults = [
+        video(
+          id: 'ost',
+          title: 'Dancing on the Edge',
+          artist: 'War Thunder OST',
+        ),
+      ];
+
+      final found = (await env.imports.findSourcesFor(track)).candidates;
+      expect(found.single.isConfident, isTrue);
     });
 
     test('a source that refused a query is named, not quietly dropped',

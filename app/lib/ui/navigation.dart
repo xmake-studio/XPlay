@@ -55,6 +55,21 @@ void lookUpInFindMusic(WidgetRef ref, String text) {
   showSection(ref, AppSection.search);
 }
 
+/// Which of the Downloads section's two tabs is showing.
+enum DownloadsTab { queue, wrongMatches }
+
+/// Held here rather than in the screen's own state so it can be switched from
+/// outside: the library's menu offers the match check, and landing on the
+/// queue after asking for it would be the wrong half of the section.
+final downloadsTabProvider =
+    StateProvider<DownloadsTab>((ref) => DownloadsTab.queue);
+
+/// Opens the review list for recordings that may be the wrong song.
+void showWrongMatches(WidgetRef ref) {
+  ref.read(downloadsTabProvider.notifier).state = DownloadsTab.wrongMatches;
+  showSection(ref, AppSection.downloads);
+}
+
 /// Shows [playlistId] in the content area, leaving the shell around it.
 void openPlaylist(WidgetRef ref, String playlistId) {
   ref.read(openPlaylistProvider.notifier).state = playlistId;

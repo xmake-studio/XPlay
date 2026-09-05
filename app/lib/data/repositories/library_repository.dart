@@ -2,7 +2,9 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/app_log.dart';
 import '../../core/ids.dart';
+import '../../domain/match_report.dart';
 import '../db/app_database.dart';
+import '../db/audit_dao.dart';
 import '../db/lyrics_dao.dart';
 import '../db/playlist_dao.dart';
 import '../db/track_dao.dart';
@@ -21,17 +23,24 @@ class LibraryRepository {
     required PlaylistDao playlists,
     required LyricsDao lyrics,
     required MediaStore storage,
+    AuditDao? audit,
   })  : _database = database,
         _tracks = tracks,
         _playlists = playlists,
         _lyrics = lyrics,
-        _storage = storage;
+        _storage = storage,
+        // Built here when it is not supplied, unlike the others. It is the one
+        // DAO nothing outside this file constructs, and making every existing
+        // caller — six of them, five in tests — pass one in would be five
+        // edits to say the same thing.
+        _audit = audit ?? AuditDao(database);
 
   final AppDatabase _database;
   final TrackDao _tracks;
   final PlaylistDao _playlists;
   final LyricsDao _lyrics;
   final MediaStore _storage;
+  final AuditDao _audit;
 
   static const String _tag = 'library';
 
@@ -301,6 +310,78 @@ class LibraryRepository {
     await _deleteAudioIfUnused(track);
     log.info(_tag, 'removed download for $trackId');
   }
+
+  // ------------------------------------------------------- match auditing
+
+  /// The verdict on [trackId]'s current recording, or null when there is none.
+  MatchReport? matchReport(String trackId) => _audit.byTrack(trackId);
+
+  /// Every open finding, worst first, with the track each is about.
+  ///
+  /// The ordering the DAO can express is by score; the rest is done here,
+  /// where [MatchIssue] is in reach and its declaration order *is* the
+  /// ordering — see the comment on the enum.
+  List<MatchProblem> matchProblems() {
+    final reports = _audit.open();
+    if (reports.isEmpty) return const [];
+
+    final tracks = {
+      for (final track in _tracks.byIds([
+        for (final report in reports) report.trackId,
+      ]))
+        track.id: track,
+    };
+
+    final problems = [
+      for (final report in reports)
+        if (tracks[report.trackId] case final track?)
+          MatchProblem(track: track, report: report),
+    ];
+
+    problems.sort((a, b) {
+      final byIssue = (a.issue?.index ?? 99).compareTo(b.issue?.index ?? 99);
+      if (byIssue != 0) return byIssue;
+      // Then the least convincing match first: within one kind of problem,
+      // the worst score is the one somebody should look at first.
+      final byScore = a.report.score.compareTo(b.report.score);
+      if (byScore != 0) return byScore;
+      return a.track.title.toLowerCase().compareTo(b.track.title.toLowerCase());
+    });
+    return problems;
+  }
+
+  int openMatchProblemCount() => _audit.openCount();
+
+  /// Tracks whose downloaded recording nobody has checked yet.
+  List<Track> tracksNeedingMatchCheck({int? limit}) =>
+      _tracks.byIds(_audit.needingCheck(limit: limit));
+
+  /// How many of those there are.
+  ///
+  /// Separate from the list because the progress bar wants the number and
+  /// nothing else, and turning nine hundred rows into [Track]s with their tags
+  /// to then call `.length` on them is a query nobody needed.
+  int pendingMatchCheckCount() => _audit.needingCheck().length;
+
+  /// How many tracks a full check would look at.
+  int matchCheckableCount() => _audit.checkableCount();
+
+  /// Tracks matched to a recording some other track also claims.
+  Set<String> tracksSharingAnUpload() => _audit.sharingAnUpload();
+
+  void saveMatchReports(Iterable<MatchReport> reports) =>
+      _audit.saveAll(reports);
+
+  /// Records that the user has looked at this finding and it is fine.
+  void acceptMatch(String trackId) => _audit.accept(trackId);
+
+  void acceptMatches(Iterable<String> trackIds) => _audit.acceptAll(trackIds);
+
+  /// Drops the verdict on [trackId], because its recording is being replaced.
+  void forgetMatchReport(String trackId) => _audit.clear(trackId);
+
+  /// Throws away every verdict, so the next scan re-checks the whole library.
+  void forgetAllMatchReports() => _audit.clearAll();
 
   // ---------------------------------------------------------- loudness
 

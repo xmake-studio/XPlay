@@ -512,5 +512,50 @@ abstract final class Schema {
         WHERE audio_path IS NOT NULL AND audio_loudness_lufs IS NULL
       ''',
     ],
+
+    // ---- v8: what the matcher actually picked, and whether it was right ----
+    //
+    // A track imported from Spotify is a name; the matcher turns it into an
+    // upload. When it gets that wrong the library holds the right title over
+    // the wrong recording, and nothing anywhere records the disagreement —
+    // the only thing that ever notices is a person listening. On one real
+    // library of 907 matched tracks, sampling 120 of them found roughly one
+    // in seven pointing at the wrong recording: an original where a slowed
+    // edit was asked for, a metal cover of Just Dance, and — for a song
+    // called "Прованс" — a twenty-three second news clip about the singer.
+    //
+    // This is where a verdict on that is kept. One row per track, naming the
+    // ref it is about so that re-matching invalidates it, holding what the
+    // upload turned out to be called and which rules it broke. `issues` empty
+    // means the check passed.
+    //
+    // Local, like everything `audio_`: it describes what this device
+    // downloaded, and it is a judgement that can be re-made at any time, so
+    // there is nothing here worth sending to another device.
+    [
+      '''
+      CREATE TABLE track_audit (
+        track_id           TEXT PRIMARY KEY REFERENCES tracks (id) ON DELETE CASCADE,
+        source_provider    TEXT NOT NULL,
+        source_id          TEXT NOT NULL,
+        upload_title       TEXT,
+        upload_artist      TEXT,
+        upload_uploader    TEXT,
+        upload_duration_ms INTEGER,
+        score              INTEGER NOT NULL DEFAULT 0,
+        issues             TEXT NOT NULL DEFAULT '',
+        accepted           INTEGER NOT NULL DEFAULT 0,
+        checked_at         TEXT NOT NULL
+      )
+      ''',
+      // The review list's own query: everything still open. Partial, because
+      // a library that has been through and had its handful of wrong matches
+      // dealt with keeps this index nearly empty, which is the state it
+      // spends nearly all its life in.
+      '''
+      CREATE INDEX idx_track_audit_open ON track_audit (track_id)
+        WHERE issues != '' AND accepted = 0
+      ''',
+    ],
   ];
 }
