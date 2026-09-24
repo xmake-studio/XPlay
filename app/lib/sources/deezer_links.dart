@@ -22,15 +22,15 @@ class DeezerLinkSource implements CollectionSource {
     JsonHttp? json,
     Duration refusalPause = const Duration(milliseconds: 700),
   }) : _injectedHttp = httpClient,
-       _json = json ?? JsonHttp(serviceName: 'Deezer', client: httpClient),
-       _refusalPause = refusalPause;
-
-  /// How long to wait before asking again after the CDN turned a request
-  /// away, multiplied by the attempt. See [_fetch].
-  final Duration _refusalPause;
-
-  /// How many times one request is made before a refusal is believed.
-  static const int _attempts = 4;
+       // See [JsonHttp.forbiddenRetries] for why Deezer asks more than once.
+       _json =
+           json ??
+           JsonHttp(
+             serviceName: 'Deezer',
+             client: httpClient,
+             forbiddenRetries: 3,
+             retryPause: refusalPause,
+           );
 
   static const String _tag = 'deezer';
   static const String _api = 'api.deezer.com';
@@ -220,7 +220,7 @@ class DeezerLinkSource implements CollectionSource {
     String path, [
     Map<String, String>? query,
   ]) async {
-    final json = await _fetch(Uri.https(_api, path, query));
+    final json = await _json.getObject(Uri.https(_api, path, query));
     if (json == null) throw NotFoundFailure(what: 'that Deezer link');
 
     final error = json['error'];
@@ -239,30 +239,6 @@ class DeezerLinkSource implements CollectionSource {
       );
     }
     return json;
-  }
-
-  /// GETs [url], asking again when the CDN in front of the API refuses.
-  ///
-  /// Deezer's API sits behind Akamai, which answers a share of perfectly
-  /// ordinary requests with a 403 "Access Denied" page — measured at about one
-  /// in eight from a single address, at no particular rate, and gone on the
-  /// very next request. It is not the API saying no: the API reports its own
-  /// refusals inside a 200. But a thousand-track playlist is eleven requests,
-  /// so taking each 403 at its word failed nearly every large import on one
-  /// unlucky page. A 403 is retried after a short pause; one that persists
-  /// through every attempt is reported as it is.
-  Future<Map<String, Object?>?> _fetch(Uri url) async {
-    for (var attempt = 1; ; attempt++) {
-      try {
-        return await _json.getObject(url);
-      } on NetworkFailure catch (failure) {
-        if (failure.code != 'network.server.403' || attempt >= _attempts) {
-          rethrow;
-        }
-        log.debug(_tag, 'turned away by the CDN, asking again ($attempt)');
-        await Future<void>.delayed(_refusalPause * attempt);
-      }
-    }
   }
 
   /// Follows the share links the apps hand out to the page they stand for.

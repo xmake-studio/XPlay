@@ -411,7 +411,8 @@ class TrackMatcher {
     // which is the version an original was asking for.
     final coverByWantedArtist = track.variant.isOriginal &&
         candidate.variant == TrackVariant.cover &&
-        namesTheArtist;
+        namesTheArtist &&
+        _uploadedBy(candidate, wantedArtist);
     if (candidate.variant != track.variant &&
         !saysVariant &&
         !coverByWantedArtist) {
@@ -598,6 +599,16 @@ class TrackMatcher {
       score -= 60;
     }
 
+    // A length to check against, and a candidate that states none — which is
+    // every Bandcamp search result. Nothing is wrong with it, but nothing
+    // vouches for it either, and the strongest signal this scorer has is
+    // silent. Enough to put a candidate whose length *does* agree ahead of
+    // it, and to tip a bootleg that only has its name going for it below the
+    // bar; not enough to refuse a candidate whose names are right.
+    if (duration > Duration.zero && candidate.duration == Duration.zero) {
+      score -= 10;
+    }
+
     if (duration > Duration.zero && candidate.duration > Duration.zero) {
       final delta =
           (candidate.duration.inSeconds - duration.inSeconds).abs();
@@ -690,10 +701,20 @@ class TrackMatcher {
     // on the candidate, which is what separates "their cover of this song"
     // from "somebody's cover of this song" — the latter is still a downgrade
     // and still costs 25.
+    //
+    // And where the uploader is known, it is the uploader who has to be the
+    // artist. A name in the title only says whose song it is, which is true
+    // of everybody's cover: "Morgan Wallen - Been By Now (Rendition)",
+    // uploaded by Ty Greene, names Morgan Wallen and is Ty Greene singing.
     final coverByWantedArtist = wantedVariant.isOriginal &&
         candidate.variant == TrackVariant.cover &&
         _isCheckableArtist(wantedArtist) &&
-        haystack.contains(wantedArtist);
+        haystack.contains(wantedArtist) &&
+        _uploadedBy(candidate, wantedArtist);
+
+    // Whether the candidate is some other version of the original asked for.
+    // Kept, because it caps the score once everything else has been added.
+    var otherVersion = false;
 
     if (candidate.variant == wantedVariant ||
         wantedSaysVariant ||
@@ -701,6 +722,7 @@ class TrackMatcher {
       score += 10;
     } else if (wantedVariant.isOriginal) {
       score -= 25;
+      otherVersion = true;
     } else {
       // Asking for an instrumental and being handed the original is the
       // single most annoying way for this to go wrong, so the penalty has to
@@ -720,6 +742,15 @@ class TrackMatcher {
     for (final unwanted in _noiseTerms) {
       if (_containsPhrase(wantedTitle, unwanted)) continue;
       if (_containsPhrase(haystack, unwanted)) score -= 25;
+    }
+    final wantedWords = _allWords(title);
+    final candidateWords = _allWords(candidate.title);
+    for (final unwanted in _djToolTerms) {
+      if (_containsPhrase(wantedWords, unwanted)) continue;
+      if (_containsPhrase(candidateWords, unwanted)) {
+        score -= 25;
+        break;
+      }
     }
 
     // --- nothing vouches for this being the same artist ------------------
@@ -836,7 +867,28 @@ class TrackMatcher {
       return math.min(score, _noTitleEvidenceCeiling);
     }
 
+    // --- a different version is never taken unattended -------------------
+    // The penalty above only orders a remix below the original. On its own it
+    // lets one through whenever everything else is perfect: "Mexico Honey (DJ
+    // Drug War and PRPL NRG Remix)" is the right title, the right artist and
+    // the right length, so 45 + 30 + 30 − 25 = 80 took it straight past the
+    // bar — measured on a real chart matched without YouTube, where the
+    // fallbacks are full of exactly this. A remix is still offered, and still
+    // ranked, for someone choosing by hand; it is just not a guess the queue
+    // makes on its own.
+    if (otherVersion) return math.min(score, acceptThreshold - 1);
+
     return score;
+  }
+
+  /// Whether [candidate] was uploaded by [matchKeyedArtist], as far as can be
+  /// told: true when the uploader is not known, since then there is nothing
+  /// to contradict the names on the upload.
+  static bool _uploadedBy(SourceTrack candidate, String matchKeyedArtist) {
+    final uploader = Ids.matchKey(candidate.uploaderName ?? '');
+    if (uploader.isEmpty) return true;
+    return uploader.contains(matchKeyedArtist) ||
+        matchKeyedArtist.contains(uploader);
   }
 
   /// Whether [matchKeyedArtist] is a name a candidate can be held against.
@@ -861,6 +913,24 @@ class TrackMatcher {
     'one hour',
     'loop',
   ];
+
+  /// Words that mark a DJ tool: the song with a beat-only intro and outro to
+  /// mix in and out of, usually with its tempo in the title. Bandcamp is full
+  /// of them, filed under the artist's own name.
+  ///
+  /// Kept apart from [_noiseTerms] because these live *inside* the brackets
+  /// that [Ids.matchKey] throws away — "Been By Now (Intro & Outro)" — so
+  /// they have to be looked for in a form that keeps them. The older terms
+  /// are not moved across: "(Original Mix)" is the original, and reading its
+  /// bracket would start charging it for the word "mix".
+  static const List<String> _djToolTerms = ['intro', 'outro', 'bpm'];
+
+  /// [text] folded into space-separated words, brackets and all.
+  static String _allWords(String text) => Ids.fold(text)
+      .replaceAll(RegExp("['’ʼ`]"), '')
+      .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
 
   /// Whether [haystack] contains [phrase] as whole words.
   ///

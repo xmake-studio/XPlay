@@ -17,7 +17,7 @@ import 'track_source.dart';
 /// shape is therefore tried against progressively cleaner terms.
 class DeezerSource implements MetadataSource {
   DeezerSource({JsonHttp? http})
-      : _http = http ?? JsonHttp(serviceName: 'Deezer');
+      : _http = http ?? JsonHttp(serviceName: 'Deezer', forbiddenRetries: 3);
 
   final JsonHttp _http;
 
