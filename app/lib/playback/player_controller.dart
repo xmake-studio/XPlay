@@ -287,6 +287,7 @@ class PlayerController extends ChangeNotifier {
   }
 
   Future<void> next() async {
+    _dropRepeatOne();
     _queue = _queue.advance(manual: true);
     await _loadCurrent(autoPlay: true);
   }
@@ -300,11 +301,13 @@ class PlayerController extends ChangeNotifier {
       await seek(Duration.zero);
       return;
     }
+    _dropRepeatOne();
     _queue = _queue.back();
     await _loadCurrent(autoPlay: true);
   }
 
   Future<void> jumpTo(int orderIndex) async {
+    _dropRepeatOne();
     _queue = _queue.jumpToOrderIndex(orderIndex);
     await _loadCurrent(autoPlay: true, chosenByUser: true);
   }
@@ -369,6 +372,14 @@ class PlayerController extends ChangeNotifier {
     _queue = _queue.withRepeat(mode);
     _settings.update((current) => current.copyWith(repeat: mode));
     notifyListeners();
+  }
+
+  /// Like Spotify: repeating the track lasts only until the user moves to
+  /// another one, then it falls back to repeating the queue.
+  void _dropRepeatOne() {
+    if (_queue.repeat != RepeatMode.one) return;
+    _queue = _queue.withRepeat(RepeatMode.all);
+    _settings.update((current) => current.copyWith(repeat: RepeatMode.all));
   }
 
   void setShuffle(ShuffleMode mode) {
