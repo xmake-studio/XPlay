@@ -1,7 +1,11 @@
 import 'package:xplay_core/xplay_core.dart';
 
 import '../data/settings/app_settings.dart';
+import 'audius_source.dart';
+import 'bandcamp_source.dart';
+import 'deezer_links.dart';
 import 'deezer_source.dart';
+import 'internet_archive_source.dart';
 import 'lrclib_source.dart';
 import 'proxy_client.dart';
 import 'soundcloud_source.dart';
@@ -19,6 +23,16 @@ enum LinkKind {
   spotifyPlaylist('Spotify playlist'),
   spotifyAlbum('Spotify album'),
   spotifyTrack('Spotify track'),
+
+  // One kind per provider rather than per shape of link. What a SoundCloud or
+  // Bandcamp address points at — a track, a set, a whole profile — is only
+  // known for certain once the provider has been asked, and the preview names
+  // the collection itself; the kind only has to say where it came from.
+  soundcloud('SoundCloud'),
+  bandcamp('Bandcamp'),
+  audius('Audius'),
+  archive('Internet Archive'),
+  deezer('Deezer'),
   searchQuery('Search'),
   unknown('Unrecognised');
 
@@ -29,7 +43,18 @@ enum LinkKind {
   bool get isCollection =>
       this == LinkKind.youtubePlaylist ||
       this == LinkKind.spotifyPlaylist ||
-      this == LinkKind.spotifyAlbum;
+      this == LinkKind.spotifyAlbum ||
+      isProviderLink;
+
+  /// A link to one of the providers read through [CollectionSource], which is
+  /// everything but YouTube and Spotify's own kinds.
+  bool get isProviderLink => const {
+        LinkKind.soundcloud,
+        LinkKind.bandcamp,
+        LinkKind.audius,
+        LinkKind.archive,
+        LinkKind.deezer,
+      }.contains(this);
 }
 
 /// Owns every source adapter and works out which one handles a given input.
@@ -62,7 +87,18 @@ class SourceRegistry {
         sabrSessions: playback,
       ),
       playbackSessions: playback,
-      fallbacks: [SoundcloudSource()],
+      // Preference order: the first of these with a good enough match wins a
+      // tie. SoundCloud stays first because it has earned it on real queues;
+      // Bandcamp is the artist's own release and Audius the next best home
+      // for an edit; the Archive is last because what it has is rarely what
+      // anyone else has.
+      fallbacks: [
+        SoundcloudSource(),
+        BandcampSource(),
+        AudiusSource(),
+        InternetArchiveSource(),
+      ],
+      links: [DeezerLinkSource()],
       spotify: SpotifySource(
         clientId: settings.spotifyClientId,
         clientSecret: settings.spotifyClientSecret,
@@ -70,6 +106,7 @@ class SourceRegistry {
       lyrics: LrclibSource(),
       metadata: DeezerSource(),
       youtubeSessions: sessions,
+      searchDisabled: settings.disabledSources,
     );
   }
 
@@ -84,10 +121,13 @@ class SourceRegistry {
     required this.lyrics,
     required this.metadata,
     this.fallbacks = const [],
+    this.links = const [],
     YoutubeSessionStore? youtubeSessions,
     SabrSessionStore? playbackSessions,
+    Set<String> searchDisabled = const {},
   })  : youtubeSessions = youtubeSessions ?? YoutubeSessionStore(),
-        playbackSessions = playbackSessions ?? SabrSessionStore();
+        playbackSessions = playbackSessions ?? SabrSessionStore(),
+        _searchDisabled = {...searchDisabled};
 
   /// Playback sessions handed over by the browser extension.
   ///
@@ -119,6 +159,18 @@ class SourceRegistry {
   /// Track lists only. Spotify never serves audio, by design.
   final CollectionSource spotify;
 
+  /// Other providers that are read for their track lists and nothing else —
+  /// Deezer. Their entries are matched to an audio source at download time,
+  /// exactly as Spotify's are.
+  final List<CollectionSource> links;
+
+  /// Keys of the audio sources the user has asked not to be searched.
+  ///
+  /// Held here rather than read from settings each time because the registry
+  /// outlives any one settings object, and the switch has to take effect on
+  /// the next search rather than the next launch. See [setSearchable].
+  final Set<String> _searchDisabled;
+
   final LyricsSource lyrics;
   final MetadataSource metadata;
 
@@ -128,7 +180,58 @@ class SourceRegistry {
   TrackSource get audioSource => audio;
 
   /// Every source that can serve audio, best first.
+  ///
+  /// Including the ones the user has switched off for searching: a track
+  /// already matched to a provider has to be fetchable from it, whatever the
+  /// switch now says — see [searchSources] for the list that is *asked*.
   List<TrackSource> get audioSources => [audio, ...fallbacks];
+
+  /// The audio sources to search when looking for a track, best first.
+  ///
+  /// The primary source is always among them. The rest can be switched off one
+  /// by one in settings, which changes where the matcher, the search box, the
+  /// versions browser and the source picker look — and nothing else. A link
+  /// pasted from a switched-off provider still imports, and a track already
+  /// matched to one still downloads.
+  List<TrackSource> get searchSources => [
+        audio,
+        for (final source in fallbacks)
+          if (!_searchDisabled.contains(source.key)) source,
+      ];
+
+  /// Whether [key] is searched. The primary source always is.
+  bool isSearchable(String key) =>
+      key == audio.key || !_searchDisabled.contains(key);
+
+  /// Turns searching [key] on or off for everything that asks from now on.
+  void setSearchable(String key, {required bool enabled}) {
+    if (key == audio.key) return;
+    if (enabled) {
+      _searchDisabled.remove(key);
+    } else {
+      _searchDisabled.add(key);
+    }
+  }
+
+  /// The display name of the source registered under [provider], or null.
+  String? displayNameFor(String provider) =>
+      audioSourceFor(provider)?.displayName;
+
+  /// The source key a failure's service name refers to.
+  ///
+  /// A [RateLimitFailure] names its service the way the user reads it —
+  /// "Internet Archive" — and the queue rests sources by key. For most
+  /// providers the two only differ in case, which is what the queue used to
+  /// assume; this is the lookup that stops assuming it.
+  String providerKeyFor(String service) {
+    final wanted = service.toLowerCase();
+    for (final source in audioSources) {
+      if (source.key == wanted || source.displayName.toLowerCase() == wanted) {
+        return source.key;
+      }
+    }
+    return wanted;
+  }
 
   /// The audio source registered under [provider], or null when the ref came
   /// from somewhere that does not serve audio — a Spotify id, or a track that
@@ -140,7 +243,12 @@ class SourceRegistry {
     return null;
   }
 
-  List<CollectionSource> get collectionSources => [audio, spotify];
+  List<CollectionSource> get collectionSources => [
+        audio,
+        spotify,
+        ...links,
+        ...fallbacks.whereType<CollectionSource>(),
+      ];
 
   /// Classifies a pasted string without doing any network work.
   LinkKind classify(String input) {
@@ -158,6 +266,17 @@ class SourceRegistry {
         return LinkKind.spotifyTrack;
       }
     }
+
+    // Every other provider is recognised by its own address, before the
+    // YouTube rules below get a chance to read an eleven-character path
+    // segment as a video id.
+    if (SoundcloudSource.isLink(trimmed)) return LinkKind.soundcloud;
+    if (BandcampSource.parseLink(trimmed) != null) return LinkKind.bandcamp;
+    if (AudiusSource.isLink(trimmed)) return LinkKind.audius;
+    if (InternetArchiveSource.parseLink(trimmed) != null) {
+      return LinkKind.archive;
+    }
+    if (DeezerLinkSource.isLink(trimmed)) return LinkKind.deezer;
 
     final looksLikeUrl =
         trimmed.startsWith('http') || trimmed.contains('youtu');
@@ -204,6 +323,9 @@ class SourceRegistry {
   void close() {
     audio.close();
     for (final source in fallbacks) {
+      source.close();
+    }
+    for (final source in links) {
       source.close();
     }
     spotify.close();

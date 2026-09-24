@@ -71,6 +71,28 @@ class JsonHttp {
     return decoded.cast<String, Object?>();
   }
 
+  /// POSTs a JSON body and decodes a JSON object.
+  ///
+  /// For the handful of search endpoints that take their query as a document
+  /// rather than as parameters — Bandcamp's is one.
+  Future<Map<String, Object?>?> postJson(
+    Uri url,
+    Object? payload, {
+    Map<String, String> headers = const {},
+  }) async {
+    final body = await _send(
+      () => _client.post(
+        url,
+        headers: _headers({'Content-Type': 'application/json', ...headers}),
+        body: jsonEncode(payload),
+      ),
+    );
+    if (body == null) return null;
+    final decoded = _decode(body);
+    if (decoded is! Map) return null;
+    return decoded.cast<String, Object?>();
+  }
+
   /// Parses a response body, translating "this is not JSON at all".
   ///
   /// Decoding used to happen outside the guarded send, so a captive portal or

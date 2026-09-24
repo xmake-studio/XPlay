@@ -224,9 +224,19 @@ class TrackMatcher {
       // the verdict has to say which of the two happened. [NotFoundFailure] is
       // terminal by design — it means "stop asking, this does not exist" — and
       // is the wrong word for a catalogue nobody opened.
+      //
+      // Bounded, though, for every source but the first. A secondary source
+      // that has refused on every rung of the rest ladder has stopped working
+      // rather than paused, and "wait for it" would then mean for ever: every
+      // track no other source can find would be deferred and retried and
+      // deferred again, and the queue would never drain. The first source
+      // keeps the full protection — it holds most of what anyone imports, and
+      // a long block there is the very case this rule was written for.
       final unheard = [
-        for (final source in _sources)
-          if (!heard.contains(source.key)) source,
+        for (final (index, source) in _sources.indexed)
+          if (!heard.contains(source.key) &&
+              (index == 0 || !(health?.isDown(source.key) ?? false)))
+            source,
       ];
       if (unheard.isNotEmpty) {
         final waiting = unheard.map((source) => source.displayName).join(', ');

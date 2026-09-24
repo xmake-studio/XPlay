@@ -5,6 +5,7 @@ import 'package:xplay/core/theme.dart';
 import 'package:xplay/domain/download_job.dart';
 import 'package:xplay/features/library/library_screen.dart';
 import 'package:xplay/features/player/player_bar.dart';
+import 'package:xplay/features/settings/settings_screen.dart';
 import 'package:xplay/ui/playback_icons.dart';
 import 'package:xplay/ui/shell.dart';
 import 'package:xplay/ui/widgets/track_row.dart';
@@ -822,6 +823,39 @@ void main() {
       await tester.pump();
 
       expect(env.settings.value.downloadQuality, AudioQuality.compact);
+    });
+
+    testWidgets('a source can be switched off for searching, at once',
+        (tester) async {
+      final env = testEnv;
+      await pumpApp(tester, env);
+      await goToSection(tester, AppSection.settings);
+
+      // The test registry's one extra source, which the fakes call "Fake".
+      final toggle = find.widgetWithText(SwitchListTile, 'Fake');
+      // The settings list is built lazily, so the card has to be scrolled to
+      // before it exists at all.
+      await tester.scrollUntilVisible(
+        toggle,
+        300,
+        scrollable: find
+            .descendant(
+              of: find.byType(SettingsScreen),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await tester.ensureVisible(toggle);
+      await tester.pump();
+      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+
+      await tester.tap(toggle);
+      await tester.pump();
+
+      expect(env.settings.value.disabledSources, contains('soundcloud'));
+      expect(env.sources.isSearchable('soundcloud'), isFalse,
+          reason: 'the next search already leaves it out, without a restart');
+      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
     });
   });
 }

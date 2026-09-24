@@ -46,7 +46,13 @@ import 'track_source.dart';
 /// which is why this reads the legacy MP3 HLS variant, whose segments are
 /// plain MP3 frames and concatenate into an ordinary file. The AAC and
 /// `cbc-`/`ctr-encrypted-hls` variants are encrypted and are left alone.
-class SoundcloudSource implements TrackSource, UploadIndex {
+///
+/// ## Links
+///
+/// A pasted SoundCloud link imports whatever it points at — a track, a set or
+/// album, everything a profile has uploaded, or everything it has liked —
+/// through the same `/resolve` call the web player uses to open a page.
+class SoundcloudSource implements AudioSource, UploadIndex {
   SoundcloudSource({http.Client? httpClient, JsonHttp? json})
       : _injectedHttp = httpClient,
         _json = json ?? JsonHttp(serviceName: 'SoundCloud', client: httpClient);
@@ -561,8 +567,292 @@ class SoundcloudSource implements TrackSource, UploadIndex {
     return answers;
   }
 
+  // ------------------------------------------------------------- collections
+
+  /// The most tracks one profile or likes link imports.
+  ///
+  /// Both are paged two hundred at a time with no end the API will state in
+  /// advance, and a profile that reposts for a living can run to tens of
+  /// thousands. This is far past any library anyone meant to paste in one go.
+  static const int _maxListedTracks = 2000;
+
+  @override
+  bool handles(String url) => isLink(url);
+
+  @override
+  Future<SourceCollection> collection(String url) async {
+    final link = await _expandShortLink(url);
+    final parsed = _parseLink(link);
+    if (parsed == null) throw ImportFailure.unrecognisedLink(input: url);
+
+    final resolved = await _get('/resolve', {'url': parsed.resolvable});
+    if (resolved == null) {
+      throw NotFoundFailure(
+        what: 'that SoundCloud link',
+        hint: 'Check it opens in a browser. Private sets need their secret '
+            'link, which ends in a long code.',
+      );
+    }
+
+    final kind = resolved['kind'];
+    if (kind == 'track') {
+      final track =
+          _toSourceTrack(resolved, keepShort: true, fullLength: true);
+      if (track == null) throw NotFoundFailure(what: 'that SoundCloud track');
+      return SourceCollection(
+        title: track.title,
+        author: track.artist,
+        artworkUrl: track.artworkUrl,
+        sourceUrl: url,
+        tracks: [track],
+        origin: PlaylistOrigin.soundcloud,
+      );
+    }
+    if (kind == 'playlist' || kind == 'system-playlist') {
+      return _playlist(resolved, url);
+    }
+    if (kind == 'user') return _profile(resolved, url, likes: parsed.likes);
+
+    throw ImportFailure.unrecognisedLink(input: url);
+  }
+
+  Future<SourceCollection> _playlist(Map<String, Object?> json, String url) async {
+    final listed = json['tracks'];
+    final entries = [
+      if (listed is List)
+        for (final entry in listed)
+          if (entry is Map) entry.cast<String, Object?>(),
+    ];
+
+    // A set arrives with its first few tracks described in full and the rest
+    // as bare ids — the web player fetches those as they scroll into view.
+    // They are fetched here in the endpoint's own batches, then put back in
+    // the set's order, which the batch endpoint does not keep.
+    final missing = [
+      for (final entry in entries)
+        if (entry['title'] == null && entry['id'] != null) '${entry['id']}',
+    ];
+    final fetched = <String, Map<String, Object?>>{};
+    for (var i = 0; i < missing.length; i += _describeBatch) {
+      final batch = missing.skip(i).take(_describeBatch).join(',');
+      for (final entry in await _getList('/tracks', {'ids': batch})) {
+        if (entry is! Map) continue;
+        fetched['${entry['id']}'] = entry.cast<String, Object?>();
+      }
+    }
+
+    final tracks = <SourceTrack>[];
+    for (final entry in entries) {
+      final full = entry['title'] == null ? fetched['${entry['id']}'] : entry;
+      if (full == null) continue;
+      final track = _toSourceTrack(full, keepShort: true, fullLength: true);
+      if (track != null) tracks.add(track);
+    }
+
+    if (tracks.isEmpty) throw ImportFailure.privatePlaylist(service: displayName);
+    log.info(_tag, 'set "${json['title']}": ${tracks.length} tracks');
+
+    return SourceCollection(
+      title: (json['title'] as String?)?.trim() ?? 'SoundCloud set',
+      author: (json['user'] as Map?)?['username'] as String?,
+      description: json['description'] as String?,
+      artworkUrl: _largeArtwork(json['artwork_url'] as String?) ??
+          tracks.first.artworkUrl,
+      sourceUrl: url,
+      tracks: tracks,
+      origin: PlaylistOrigin.soundcloud,
+    );
+  }
+
+  /// Everything a profile uploaded, or everything it liked.
+  Future<SourceCollection> _profile(
+    Map<String, Object?> user,
+    String url, {
+    required bool likes,
+  }) async {
+    final id = user['id'];
+    if (id == null) throw NotFoundFailure(what: 'that SoundCloud profile');
+    final name = (user['username'] as String?)?.trim() ?? 'SoundCloud';
+
+    final tracks = <SourceTrack>[];
+    final seen = <String>{};
+    Map<String, Object?>? page = await _get(
+      likes ? '/users/$id/likes' : '/users/$id/tracks',
+      {'limit': '200', 'linked_partitioning': '1'},
+    );
+
+    while (page != null && tracks.length < _maxListedTracks) {
+      final collection = page['collection'];
+      if (collection is List) {
+        for (final entry in collection) {
+          if (entry is! Map) continue;
+          // A like is a wrapper round a track or a set. Only tracks are taken:
+          // a liked set is someone else's playlist, one link away.
+          final json = likes ? entry['track'] : entry;
+          if (json is! Map) continue;
+          final track = _toSourceTrack(
+            json.cast<String, Object?>(),
+            keepShort: true,
+            fullLength: true,
+          );
+          if (track != null && seen.add(track.ref.id)) tracks.add(track);
+        }
+      }
+      final next = page['next_href'] as String?;
+      if (next == null || next.isEmpty) break;
+      page = await _getNext(Uri.parse(next));
+    }
+
+    if (tracks.isEmpty) {
+      throw NotFoundFailure(
+        what: likes
+            ? 'any liked tracks on that profile'
+            : 'any uploads on that profile',
+        hint: likes ? 'A profile can keep its likes private.' : null,
+      );
+    }
+
+    log.info(_tag, '$name ${likes ? 'likes' : 'uploads'}: ${tracks.length}');
+    return SourceCollection(
+      title: likes ? '$name — likes' : name,
+      author: likes ? 'Likes' : 'Uploads',
+      artworkUrl: _largeArtwork(user['avatar_url'] as String?),
+      sourceUrl: url,
+      tracks: tracks,
+      origin: PlaylistOrigin.soundcloud,
+    );
+  }
+
+  /// Follows `on.soundcloud.com` share links to the page they stand for.
+  ///
+  /// The app's share button hands out these rather than the page address, and
+  /// the resolver does not accept them.
+  Future<String> _expandShortLink(String url) async {
+    final uri = _uriOf(url);
+    if (uri == null || uri.host.toLowerCase() != 'on.soundcloud.com') {
+      return url;
+    }
+    try {
+      final request = http.Request('GET', uri)
+        ..headers['User-Agent'] = JsonHttp.userAgent;
+      final response =
+          await _http.send(request).timeout(const Duration(seconds: 15));
+      await response.stream.drain<void>();
+      if (response case final http.BaseResponseWithUrl followed) {
+        return followed.url.toString();
+      }
+    } on Object catch (error) {
+      log.debug(_tag, 'could not expand $url: $error');
+    }
+    return url;
+  }
+
+  /// Whether [input] is a SoundCloud link this source can import.
+  static bool isLink(String input) {
+    final uri = _uriOf(input);
+    if (uri == null) return false;
+    if (uri.host.toLowerCase() == 'on.soundcloud.com') {
+      return uri.pathSegments.any((segment) => segment.isNotEmpty);
+    }
+    return _parseLink(input) != null;
+  }
+
+  static Uri? _uriOf(String input) {
+    var text = input.trim();
+    if (!text.contains('soundcloud.com')) return null;
+    if (!text.startsWith('http')) text = 'https://$text';
+    return Uri.tryParse(text);
+  }
+
+  /// Sections of the site that share the address space with profile names.
+  static const Set<String> _reserved = {
+    'discover',
+    'search',
+    'stream',
+    'feed',
+    'you',
+    'upload',
+    'charts',
+    'pages',
+    'settings',
+    'messages',
+    'notifications',
+    'jobs',
+    'imprint',
+    'terms-of-use',
+    'pro',
+    'mobile',
+    'people',
+    'tags',
+    'signin',
+    'logout',
+    'artist-tools',
+  };
+
+  /// What a SoundCloud page address asks for, in the form `/resolve` takes.
+  ///
+  /// A profile's sub-pages are mapped onto what they list: its tracks page is
+  /// the profile, its likes page is its likes. The address is rebuilt on the
+  /// canonical host with the query dropped — except a private set's secret
+  /// token, which lives in the path and is kept.
+  static ({String resolvable, bool likes})? _parseLink(String input) {
+    final uri = _uriOf(input);
+    if (uri == null) return null;
+    final host = uri.host.toLowerCase();
+    if (host != 'soundcloud.com' &&
+        host != 'www.soundcloud.com' &&
+        host != 'm.soundcloud.com') {
+      return null;
+    }
+
+    final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segments.isEmpty || _reserved.contains(segments.first.toLowerCase())) {
+      return null;
+    }
+
+    final user = segments.first;
+    if (segments.length == 1) {
+      return (resolvable: 'https://soundcloud.com/$user', likes: false);
+    }
+
+    final second = segments[1].toLowerCase();
+    switch (second) {
+      case 'likes':
+        return (resolvable: 'https://soundcloud.com/$user', likes: true);
+      case 'tracks':
+      case 'popular-tracks':
+        return (resolvable: 'https://soundcloud.com/$user', likes: false);
+      case 'sets':
+        // `/user/sets` alone is a list of playlists, not one of them.
+        if (segments.length < 3) return null;
+        return (
+          resolvable: 'https://soundcloud.com/${segments.take(4).join('/')}',
+          likes: false,
+        );
+      case 'albums':
+      case 'reposts':
+      case 'followers':
+      case 'following':
+      case 'comments':
+        return null;
+    }
+    // `/user/track` or `/user/track/s-secret`.
+    return (
+      resolvable: 'https://soundcloud.com/${segments.take(3).join('/')}',
+      likes: false,
+    );
+  }
+
+  static String? _largeArtwork(String? url) =>
+      url?.replaceFirst('-large.', '-t500x500.');
+
   // ------------------------------------------------------------------ parsing
 
+  /// [fullLength] reports a snippet under the length of the song it is cut
+  /// from. Only for lists the user pasted, where the song is what is wanted;
+  /// the audit needs the opposite, since a thirty-second file is exactly what
+  /// it is looking for.
+  ///
   /// [keepShort] switches off the preview filter.
   ///
   /// Searching must not offer a thirty-second clip as a song, which is what
@@ -573,13 +863,20 @@ class SoundcloudSource implements TrackSource, UploadIndex {
   SourceTrack? _toSourceTrack(
     Map<String, Object?> json, {
     bool keepShort = false,
+    bool fullLength = false,
   }) {
     final id = (json['id'] as num?)?.toInt();
     final rawTitle = (json['title'] as String?)?.trim();
     if (id == null || rawTitle == null || rawTitle.isEmpty) return null;
 
+    // A snippet reports thirty seconds as its duration and the song's real
+    // length as `full_duration`. Search drops snippets on the first; a list the
+    // user pasted keeps them, under the length of the song they stand for —
+    // the queue finds that song somewhere that will serve it whole.
+    final reported = (json['duration'] as num?)?.toInt() ?? 0;
+    final full = (json['full_duration'] as num?)?.toInt() ?? 0;
     final duration = Duration(
-      milliseconds: (json['duration'] as num?)?.toInt() ?? 0,
+      milliseconds: fullLength && full > reported ? full : reported,
     );
     if (!keepShort && duration < _shortestRealTrack) return null;
 
@@ -607,8 +904,7 @@ class SoundcloudSource implements TrackSource, UploadIndex {
       featuring: parsed.featuring,
       duration: duration,
       // `t500x500` is the same image at a usable size; the default is 100px.
-      artworkUrl: (json['artwork_url'] as String?)
-          ?.replaceFirst('-large.', '-t500x500.'),
+      artworkUrl: _largeArtwork(json['artwork_url'] as String?),
       description: json['description'] as String?,
       year: _yearOf(json['display_date'] ?? json['created_at']),
       variant: parsed.variant,
@@ -670,6 +966,26 @@ class SoundcloudSource implements TrackSource, UploadIndex {
       }
     }
     return const [];
+  }
+
+  /// Follows a `next_href`, which names the page but not the client id.
+  Future<Map<String, Object?>?> _getNext(Uri next) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final clientId = await _requireClientId();
+      try {
+        return await _json.getObject(
+          next.replace(
+            queryParameters: {...next.queryParameters, 'client_id': clientId},
+          ),
+        );
+      } on XPlayFailure catch (failure) {
+        final rejected = failure.code == 'network.server.401' ||
+            failure.code == 'network.server.403';
+        if (!rejected || attempt == 1) rethrow;
+        _clientId = null;
+      }
+    }
+    return null;
   }
 
   Future<String> _requireClientId() async {

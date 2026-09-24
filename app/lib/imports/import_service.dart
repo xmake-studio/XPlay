@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -16,6 +17,7 @@ import '../sources/source_registry.dart';
 import '../sources/spotify_account.dart';
 import '../sources/title_parser.dart';
 import '../sources/track_matcher.dart';
+import '../sources/track_source.dart';
 import 'spotify_export.dart';
 
 /// What to do with a long video that has a track list in its description.
@@ -275,7 +277,12 @@ class ImportService {
       LinkKind.youtubePlaylist ||
       LinkKind.spotifyPlaylist ||
       LinkKind.spotifyAlbum ||
-      LinkKind.spotifyTrack =>
+      LinkKind.spotifyTrack ||
+      LinkKind.soundcloud ||
+      LinkKind.bandcamp ||
+      LinkKind.audius ||
+      LinkKind.archive ||
+      LinkKind.deezer =>
         _previewCollection(trimmed, kind),
       LinkKind.searchQuery => _previewSearch(trimmed),
       LinkKind.unknown => throw ImportFailure.unrecognisedLink(input: trimmed),
@@ -347,7 +354,11 @@ class ImportService {
   }
 
   Future<ImportPreview> _previewSearch(String query) async {
-    final results = await _sources.audioSource.search(query, limit: 20);
+    final results = await _searchEverywhere(
+      query,
+      primaryLimit: 20,
+      otherLimit: _otherSourceResults,
+    );
     if (results.isEmpty) {
       throw NotFoundFailure(
         what: '"$query"',
@@ -375,8 +386,13 @@ class ImportService {
     var totalSeconds = 0;
 
     for (final track in sample) {
+      // Asked of the provider the track came from. A track list with no audio
+      // of its own — Spotify, Deezer — has no stream to measure yet, and a
+      // SoundCloud set is not YouTube's to answer for.
+      final source = _sources.audioSourceFor(track.ref.provider);
+      if (source == null) continue;
       try {
-        final streams = await _sources.audioSource.resolveStreams(track.ref);
+        final streams = await source.resolveStreams(track.ref);
         final chosen = StreamCandidate.pickBest(streams, AudioQuality.high);
         if (chosen == null) continue;
         totalBytes += chosen.sizeBytes;
@@ -390,6 +406,94 @@ class ImportService {
 
     if (totalSeconds == 0) return null;
     return totalBytes / totalSeconds;
+  }
+
+  // ----------------------------------------------------- searching everywhere
+
+  /// How many results each source other than the primary adds to a search.
+  ///
+  /// Enough that the right upload, if a source has it, is in the list; few
+  /// enough that twenty YouTube results are not buried under sixty others.
+  static const int _otherSourceResults = 8;
+
+  /// How long a person waits on any one source before its answer is dropped.
+  ///
+  /// The sources are asked together, so the slowest one sets the wait. A
+  /// provider that is having a bad afternoon should cost its own results, not
+  /// hold everyone else's back for the full network timeout.
+  static const Duration _interactiveSearchTimeout = Duration(seconds: 12);
+
+  /// Searches every enabled source at once and merges what they found.
+  ///
+  /// Merged a rank at a time — each source's first result, then each one's
+  /// second — so the best answer from every catalogue is near the top, where
+  /// it can be seen, rather than below the primary source's twentieth.
+  ///
+  /// One source failing costs only its own results. Every source failing
+  /// throws the primary's failure, which is the one most worth reading.
+  Future<List<SourceTrack>> _searchEverywhere(
+    String query, {
+    required int primaryLimit,
+    required int otherLimit,
+  }) async {
+    final sources = _sources.searchSources;
+
+    final answers = await Future.wait([
+      for (final source in sources)
+        _searchOne(
+          source,
+          query,
+          identical(source, _sources.audio) ? primaryLimit : otherLimit,
+        ),
+    ]);
+
+    if (answers.every((answer) => answer.results == null)) {
+      for (final answer in answers) {
+        if (answer.failure case final failure?) throw failure;
+      }
+    }
+    return _interleave([
+      for (final answer in answers) answer.results ?? const [],
+    ]);
+  }
+
+  /// One source's answer, with a refusal or a timeout turned into a value so
+  /// that [Future.wait] does not abandon everyone else's over it.
+  Future<({List<SourceTrack>? results, XPlayFailure? failure})> _searchOne(
+    TrackSource source,
+    String query,
+    int limit,
+  ) async {
+    try {
+      final results = await source
+          .search(query, limit: limit)
+          .timeout(_interactiveSearchTimeout);
+      return (results: results, failure: null);
+    } on TimeoutException {
+      log.info(_tag, '${source.displayName} search timed out');
+      return (
+        results: null,
+        failure: NetworkFailure.timeout(what: source.displayName),
+      );
+    } on XPlayFailure catch (failure) {
+      log.info(_tag, '${source.displayName} search failed (${failure.code})');
+      return (results: null, failure: failure);
+    }
+  }
+
+  /// Takes one from each list in turn until all are empty.
+  static List<SourceTrack> _interleave(List<List<SourceTrack>> lists) {
+    final seen = <SourceRef>{};
+    final merged = <SourceTrack>[];
+    final longest = lists.fold(0, (most, list) => math.max(most, list.length));
+    for (var rank = 0; rank < longest; rank++) {
+      for (final list in lists) {
+        if (rank < list.length && seen.add(list[rank].ref)) {
+          merged.add(list[rank]);
+        }
+      }
+    }
+    return merged;
   }
 
   double? _bytesPerSecondFrom(List<StreamCandidate> streams, Duration duration) {
@@ -902,7 +1006,15 @@ class ImportService {
     int limit = 12,
   }) async {
     final query = '${track.artist} ${track.title} ${variant.searchTerm}';
-    final results = await _sources.audioSource.search(query, limit: limit * 3);
+    // Every enabled source, not only the primary. Edits — slowed, sped up,
+    // nightcore, remixes — are exactly what SoundCloud and Audius are full of
+    // and what YouTube files under a hundred near-identical titles, so this is
+    // the one list where asking more places changes the answer most.
+    final results = await _searchEverywhere(
+      query,
+      primaryLimit: limit * 3,
+      otherLimit: limit * 2,
+    );
 
     return [
       for (final result in results)
@@ -972,7 +1084,7 @@ class ImportService {
     Track track, {
     int limit = 20,
   }) =>
-      TrackMatcher.across(_sources.audioSources).rank(track, limit: limit);
+      TrackMatcher.across(_sources.searchSources).rank(track, limit: limit);
 
   /// Adds a chosen variant, linked back to the original.
   Future<Track> addVariant(

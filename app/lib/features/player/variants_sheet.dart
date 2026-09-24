@@ -221,12 +221,14 @@ class _VariantsSheetState extends ConsumerState<VariantsSheet> {
       );
     }
 
+    final sources = ref.read(sourceRegistryProvider);
     return ListView.builder(
       itemCount: _results.length,
       itemBuilder: (context, index) {
         final result = _results[index];
         final candidate = result.candidate;
         final added = _added.contains(candidate.ref.id);
+        final sourceName = sources.displayNameFor(candidate.ref.provider);
         return ListTile(
           dense: true,
           // Which kind of version this is, on the tab that mixes them. On a
@@ -242,7 +244,10 @@ class _VariantsSheetState extends ConsumerState<VariantsSheet> {
           ),
           subtitle: Text(
             '${candidate.artist} · ${Fmt.duration(candidate.duration)}'
-            '${candidate.uploaderName == null ? '' : ' · ${candidate.uploaderName}'}',
+            '${candidate.uploaderName == null ? '' : ' · ${candidate.uploaderName}'}'
+            // Versions come from every enabled source now, and where one lives
+            // is part of choosing it.
+            '${sourceName == null ? '' : ' · $sourceName'}',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),

@@ -1,8 +1,8 @@
 name: xplay
 description: >-
-  Offline-first music player for Windows and Android. Imports from YouTube and
-  Spotify, stores everything locally, and syncs its library through a server
-  you host yourself.
+  Offline-first music player for Windows and Android. Imports from YouTube,
+  SoundCloud, Bandcamp, Audius, the Internet Archive, Spotify and Deezer, stores
+  everything locally, and syncs its library through a server you host yourself.
 publish_to: 'none'
 version: 0.1.0+1
 
