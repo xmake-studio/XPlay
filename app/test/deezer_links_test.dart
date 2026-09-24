@@ -222,5 +222,52 @@ void main() {
         isA<NotFoundFailure>(),
       );
     });
+
+    test(
+      'a CDN refusal is asked again rather than failing the import',
+      () async {
+        var calls = 0;
+        final source = DeezerLinkSource(
+          refusalPause: Duration.zero,
+          httpClient: MockClient((request) async {
+            calls++;
+            // Akamai's "Access Denied", now and then, in front of a healthy API.
+            if (calls.isOdd) {
+              return http.Response('<H1>Access Denied</H1>', 403);
+            }
+            return json(track(1, title: 'Boston'));
+          }),
+        );
+        addTearDown(source.close);
+
+        final one = await source.collection('https://www.deezer.com/track/1');
+        expect(one.tracks.single.title, 'Boston');
+        expect(calls, 2);
+      },
+    );
+
+    test('a refusal that never lifts is reported as it is', () async {
+      var calls = 0;
+      final source = DeezerLinkSource(
+        refusalPause: Duration.zero,
+        httpClient: MockClient((_) async {
+          calls++;
+          return http.Response('<H1>Access Denied</H1>', 403);
+        }),
+      );
+      addTearDown(source.close);
+
+      await expectLater(
+        source.collection('https://www.deezer.com/track/1'),
+        throwsA(
+          isA<NetworkFailure>().having(
+            (f) => f.code,
+            'code',
+            'network.server.403',
+          ),
+        ),
+      );
+      expect(calls, 4);
+    });
   });
 }

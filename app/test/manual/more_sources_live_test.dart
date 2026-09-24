@@ -123,7 +123,7 @@ void main() {
       addTearDown(source.close);
       await importLink(
         source,
-        'https://soundcloud.com/soundcloud-the-peak/sets/the-peak-hot-new-electronic',
+        'https://soundcloud.com/daithan-841369678/sets/phonk-2025',
       );
     });
 
