@@ -54,6 +54,32 @@ class JsonHttp {
     return decoded;
   }
 
+  /// POSTs a JSON body and decodes a JSON object.
+  ///
+  /// Separate from [postForm] because the two are not interchangeable at
+  /// either end: an OAuth token endpoint rejects a JSON body, and a site's own
+  /// search endpoint — which is what this is for — rejects a form-encoded one.
+  Future<Map<String, Object?>?> postJson(
+    Uri url,
+    Map<String, Object?> body, {
+    Map<String, String> headers = const {},
+  }) async {
+    final response = await _send(
+      () => _client.post(
+        url,
+        headers: {
+          ..._headers(headers),
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(body),
+      ),
+    );
+    if (response == null) return null;
+    final decoded = _decode(response);
+    if (decoded is! Map) return null;
+    return decoded.cast<String, Object?>();
+  }
+
   /// POSTs a form-encoded body and decodes a JSON object.
   ///
   /// Used for OAuth token endpoints, which do not accept JSON bodies.

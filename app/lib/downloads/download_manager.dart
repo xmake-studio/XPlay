@@ -8,16 +8,19 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../core/app_log.dart';
 import '../core/ids.dart';
+import '../data/db/attempt_dao.dart';
 import '../data/db/download_dao.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/settings/app_settings.dart';
 import '../data/settings/settings_controller.dart';
 import '../domain/download_job.dart';
+import '../domain/source_attempt.dart';
 import '../sources/http_json.dart';
 import '../sources/source_health.dart';
 import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
 import '../sources/track_matcher.dart';
+import '../sources/track_source.dart';
 import 'file_downloader.dart';
 import 'pacer.dart';
 import 'rate_governor.dart';
@@ -37,6 +40,7 @@ class DownloadManager extends ChangeNotifier {
     required LibraryRepository library,
     required SourceRegistry sources,
     required SettingsController settings,
+    SourceAttemptDao? attempts,
     FileDownloader? downloader,
     Duration Function(int attempts)? retryDelay,
     Duration requeueDelay = const Duration(seconds: 2),
@@ -46,6 +50,7 @@ class DownloadManager extends ChangeNotifier {
     Duration recoverySweep = const Duration(minutes: 5),
     http.Client? artworkClient,
   })  : _dao = dao,
+        _attempts = attempts,
         _health = health ?? SourceHealth(ladder: cooldownSteps),
         _governor = governor ?? RateGovernor(),
         _recoverySweep = recoverySweep,
@@ -61,6 +66,14 @@ class DownloadManager extends ChangeNotifier {
   }
 
   final DownloadDao _dao;
+
+  /// What each source has already said about each track, kept across runs.
+  ///
+  /// Optional so a test that is not about this can leave it out and get the
+  /// old behaviour — every source asked afresh, nothing written down. See
+  /// [SourceAttempt] for what it buys when it is there.
+  final SourceAttemptDao? _attempts;
+
   final LibraryRepository _library;
   final SourceRegistry _sources;
   final SettingsController _settings;
@@ -107,6 +120,15 @@ class DownloadManager extends ChangeNotifier {
   /// spin against each other as fast as the event loop allows, which is what
   /// froze the app whenever a download was in progress.
   final Map<String, DateTime> _deferred = {};
+
+  /// The provider each running job is fetching from *now*.
+  ///
+  /// Distinct from [_jobProviders], which is what the queue read off the row
+  /// when it started the job and is what the per-provider concurrency cap is
+  /// counted against. This one follows the job when the matcher moves it to a
+  /// different source mid-flight, and exists so a failure is recorded against
+  /// the catalogue that actually produced it.
+  final Map<String, String> _jobCurrentProvider = {};
 
   /// Recordings that just failed, keyed the same way.
   ///
@@ -375,6 +397,11 @@ class DownloadManager extends ChangeNotifier {
     // review list should lose the row the moment the user acts on it, not on
     // the next scan.
     _library.forgetMatchReport(track.id);
+    // Matching again means asking again, and every source that wrote this
+    // track off would otherwise be skipped — leaving the matcher to re-run
+    // with the one provider the user has just rejected struck off as well, and
+    // nothing at all left to ask.
+    _attempts?.clear(track.id);
     log.info(_tag, '${track.title}: forgetting $current, will match again');
     return reset;
   }
@@ -465,6 +492,10 @@ class DownloadManager extends ChangeNotifier {
     // This recording may itself be one that failed earlier — the user is
     // entitled to insist, and to not sit out a backoff they did not cause.
     _failedSources.remove('${chosen.ref.provider}:${chosen.ref.baseId}');
+    // Whatever the search concluded about this source and this song, the user
+    // is looking at a recording from it. Only that one verdict goes: the other
+    // sources have said nothing that this contradicts.
+    _attempts?.clearProvider(picked.id, chosen.ref.provider);
     _health.wakeAll();
 
     log.info(_tag, '${picked.title}: user chose ${chosen.ref}');
@@ -522,6 +553,11 @@ class DownloadManager extends ChangeNotifier {
     // backoff they did not ask for.
     _failedSources.clear();
     _deferred.remove(jobId);
+    // And what the sources said, which is the same instruction one layer down:
+    // without this the matcher would skip every provider that has already
+    // written this track off, which is usually all of them — so the button
+    // would re-run a search whose answer was decided before it was pressed.
+    _attempts?.clear(job.trackId);
     // Asking for it again withdraws the cancellation, if that is what stopped
     // it. Left behind, the flag would stop the retry the moment it started.
     _userCancelled.remove(jobId);
@@ -540,6 +576,9 @@ class DownloadManager extends ChangeNotifier {
   void retryAllFailed() {
     _failedSources.clear();
     _deferred.clear();
+    // Read before the requeue: a moment later these rows no longer say
+    // `failed` and there is nothing left to ask.
+    _attempts?.clearAll(_dao.trackIdsIn(const [DownloadState.failed]));
     // "Try again" also means "and stop sitting out whatever wait you were in",
     // and it gives the automatic sweep its budget back.
     _health.clear();
@@ -1068,6 +1107,7 @@ class DownloadManager extends ChangeNotifier {
       _progress.remove(job.id);
       _jobSourceKeys.remove(job.id);
       _jobProviders.remove(job.id);
+      _jobCurrentProvider.remove(job.id);
       _lanes.remove(job.id);
       notifyListeners();
       // Keep the queue moving.
@@ -1293,10 +1333,7 @@ class DownloadManager extends ChangeNotifier {
     bool durationIsBorrowed = false,
     SearchPacer? pace,
   }) async {
-    final others = [
-      for (final source in _sources.audioSources)
-        if (!rejected.contains(source.key)) source,
-    ];
+    final others = _sourcesWorthAsking(track.id, excluding: rejected);
     if (others.isEmpty) return null;
 
     token.throwIfCancelled();
@@ -1337,6 +1374,112 @@ class DownloadManager extends ChangeNotifier {
     return (moved, match.ref);
   }
 
+  /// The sources still worth asking about [trackId], in preference order.
+  ///
+  /// Two filters, and they mean different things. [excluding] is this attempt's
+  /// own list — the providers that have just refused to serve the bytes, held
+  /// only for as long as the job runs. The other comes off disk: a source that
+  /// has already searched its catalogue for this song and found nothing is not
+  /// asked to search it again, however many times the track is retried.
+  ///
+  /// That second filter is the whole point of the memo. Without it, "retry all
+  /// failed" over a few hundred tracks re-runs every search that has ever been
+  /// run, against providers that started refusing because of the volume — and
+  /// the answers have not changed since the first time.
+  ///
+  /// Never returns empty while any source exists: everything being written off
+  /// means the track has genuinely been asked everywhere, and the matcher's own
+  /// verdict on that reads better than a silent nothing from here.
+  List<TrackSource> _sourcesWorthAsking(
+    String trackId, {
+    Set<String> excluding = const {},
+  }) {
+    final all = _sources.audioSources;
+    final writtenOff = _attempts?.providersToSkip(trackId) ?? const <String>{};
+
+    final asking = [
+      for (final source in all)
+        if (!excluding.contains(source.key) &&
+            !writtenOff.contains(source.key))
+          source,
+    ];
+    if (asking.isNotEmpty) return asking;
+
+    // Everything is written off. Fall back to whatever this attempt has not
+    // itself rejected, so the caller still gets a real refusal rather than a
+    // list of nothing it cannot explain.
+    return [
+      for (final source in all)
+        if (!excluding.contains(source.key)) source,
+    ];
+  }
+
+  /// Writes down what a source said about a track, so nothing asks it twice.
+  ///
+  /// Only for an answer that ended the job's road. A timeout on the first of
+  /// three attempts says nothing worth keeping, and recording it would write
+  /// off a source over one bad socket.
+  void _recordAttempt(
+    DownloadJob job,
+    XPlayFailure failure, {
+    String? provider,
+  }) {
+    final attempts = _attempts;
+    if (attempts == null || failure is CancelledFailure) return;
+
+    final now = DateTime.now().toUtc();
+
+    // The matcher's own verdict is about every source it asked, not about one
+    // of them. It is safe to read it that way precisely because the matcher
+    // refuses to give it otherwise: a source that was resting, or that refused
+    // every query, makes it throw a rate limit instead. So [NotFoundFailure]
+    // means every registered source was heard from and none had the song.
+    if (failure is NotFoundFailure) {
+      attempts.recordAll([
+        for (final source in _sources.audioSources)
+          SourceAttempt.from(
+            trackId: job.trackId,
+            provider: source.key,
+            label: source.displayName,
+            failure: failure,
+            at: now,
+          ),
+      ]);
+      return;
+    }
+
+    // Anything else happened at one provider. Which one is not always the one
+    // the job started against: a track can be moved to a second source
+    // mid-transfer and fail there, and attributing that to the first would
+    // write off a catalogue that never got the chance to refuse.
+    final key = provider ??
+        _jobCurrentProvider[job.id] ??
+        _jobSourceKeys[job.id]?.split(':').first;
+    final source = key == null ? null : _sources.audioSourceFor(key);
+    if (source == null) return;
+
+    attempts.record(
+      SourceAttempt.from(
+        trackId: job.trackId,
+        provider: source.key,
+        label: source.displayName,
+        failure: failure,
+        at: now,
+      ),
+    );
+  }
+
+  /// What every source has said about [trackId] so far.
+  ///
+  /// Read by the downloads screen, which is the reason any of it is written
+  /// down in a form a person can read.
+  List<SourceAttempt> attemptsFor(String trackId) =>
+      _attempts?.forTrack(trackId) ?? const [];
+
+  /// The same for a screenful of jobs, in one query.
+  Map<String, List<SourceAttempt>> attemptsForTracks(Iterable<String> ids) =>
+      _attempts?.forTracks(ids) ?? const {};
+
   Future<void> _downloadAndCommit(
     DownloadJob job,
     Track initialTrack,
@@ -1357,7 +1500,7 @@ class DownloadManager extends ChangeNotifier {
     if (_sources.audioSourceFor(source.provider) == null) {
       token.throwIfCancelled();
       final match = await TrackMatcher.across(
-        _sources.audioSources,
+        _sourcesWorthAsking(track.id),
         health: _health,
         pace: _searchPacer(job),
       ).findAudioFor(
@@ -1411,6 +1554,7 @@ class DownloadManager extends ChangeNotifier {
       // SoundCloud id gets an unhelpful nothing.
       final provider = _sources.audioSourceFor(source.provider) ??
           (throw SourceFailure.noAudioStream(title: track.title));
+      _jobCurrentProvider[job.id] = source.provider;
 
       try {
         // The pace is taken here rather than around the whole job: this is the
@@ -1491,6 +1635,12 @@ class DownloadManager extends ChangeNotifier {
         if (!_worthAnotherSource(failure)) rethrow;
 
         rejected.add(source.provider);
+        // Written down before moving on, not only when the whole job dies.
+        // This *is* the terminal answer as far as this provider is concerned —
+        // it has the track listed and will not hand it over — and it is the
+        // single most useful thing to remember: it is what stops the matcher
+        // sending the track straight back to the same refusal on the next run.
+        _recordAttempt(job, failure, provider: source.provider);
         log.info(
           _tag,
           '${track.title}: ${source.provider} will not serve it '
@@ -1993,6 +2143,30 @@ class DownloadManager extends ChangeNotifier {
   /// watched.
   static const Duration _artworkRetryDelay = Duration(milliseconds: 800);
 
+  /// The hint to store against a row, given whether anything will try again.
+  ///
+  /// Several failures are worded for the optimistic case, and the worst of
+  /// them is the one people actually see: [SourceFailure.signInRequired] says
+  /// the download "will be retried automatically. If it keeps happening, try
+  /// again in a few minutes". That is true for the first two attempts and a
+  /// lie on the third — which is the only one that stays on screen, because
+  /// the first two put the row back in the queue. So a track that has run out
+  /// of attempts against a bot check sat there promising a retry that was
+  /// never coming, and the honest reading of it — that this source is done and
+  /// the user has to do something — was available nowhere in the app.
+  ///
+  /// A hint is only rewritten when it would otherwise promise something. A
+  /// failure that was never retryable already says what it says, and its own
+  /// wording is better than anything generic: "no downloadable audio was
+  /// found" comes with "the source may be a live stream", and replacing that
+  /// with a sentence about attempts would lose the part worth reading.
+  static String? _hintFor(XPlayFailure failure, {required bool willRetry}) {
+    if (willRetry || !failure.isRetryable) return failure.hint;
+    return 'XPlay tried ${DownloadJob.maxAttempts} times and has stopped. '
+        'The sources it asked are listed below — pick one of them by hand, '
+        'or try again later.';
+  }
+
   void _fail(DownloadJob job, XPlayFailure failure) {
     // The manager was torn down while this job was in flight. [dispose]
     // cancels the running tokens, but a transfer already past its last
@@ -2078,6 +2252,9 @@ class DownloadManager extends ChangeNotifier {
     if (!canRetry) {
       final sourceKey = _jobSourceKeys[job.id];
       if (sourceKey != null) _rememberFailedSource(sourceKey, failure);
+      // Across restarts as well, and per track rather than per recording. See
+      // [_recordAttempt].
+      _recordAttempt(job, failure);
     }
 
     _dao.update(
@@ -2087,7 +2264,7 @@ class DownloadManager extends ChangeNotifier {
         failure: StoredFailure(
           code: failure.code,
           message: failure.message,
-          hint: failure.hint,
+          hint: _hintFor(failure, willRetry: canRetry),
         ),
       ),
     );

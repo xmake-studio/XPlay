@@ -15,6 +15,7 @@ import '../../providers.dart';
 import '../../ui/widgets/x_scrollbar.dart';
 import 'browser_extension_section.dart';
 import 'manual_sync_section.dart';
+import 'sources_section.dart';
 import 'sync_section.dart';
 import 'youtube_section.dart';
 
@@ -126,6 +127,10 @@ class SettingsScreen extends ConsumerWidget {
             ],
           ),
         ),
+
+        // ---- sources ------------------------------------------------------
+        const _SectionTitle('Sources'),
+        const _Card(child: SourcesSection()),
 
         // ---- YouTube ------------------------------------------------------
         const _SectionTitle('YouTube'),

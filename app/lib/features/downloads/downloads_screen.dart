@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/formatting.dart';
 import '../../core/theme.dart';
 import '../../domain/download_job.dart';
+import '../../domain/source_attempt.dart';
 import '../../providers.dart';
 import '../../ui/navigation.dart';
 import 'source_picker_sheet.dart';
@@ -22,6 +23,23 @@ final downloadQueueProvider = Provider<List<DownloadJob>>(
 final downloadSummaryProvider = Provider<DownloadQueueSummary>(
   (ref) => ref.watch(downloadManagerProvider).summary,
 );
+
+/// What every source said about each track that failed, for the whole visible
+/// queue at once.
+///
+/// One query per rebuild rather than one per row. The rows themselves are the
+/// obvious place to ask from, and it is the wrong one: the manager announces
+/// progress five times a second while a transfer runs, and a screen holding a
+/// few dozen failures would put a few dozen queries behind every one of those
+/// announcements to draw text that has not changed since the failure.
+final downloadAttemptsProvider =
+    Provider<Map<String, List<SourceAttempt>>>((ref) {
+  final manager = ref.watch(downloadManagerProvider);
+  return manager.attemptsForTracks([
+    for (final job in manager.jobs)
+      if (job.failure != null) job.trackId,
+  ]);
+});
 
 /// The Downloads section: the queue, and the review list for recordings that
 /// turned out to be the wrong song.
@@ -504,6 +522,7 @@ class _JobRow extends ConsumerWidget {
                 failure.hint!,
                 style: Theme.of(context).textTheme.bodySmall,
               ),
+            _SourcesTried(trackId: job.trackId),
             const SizedBox(height: XSpace.xs),
             Row(
               children: [
@@ -595,5 +614,71 @@ class _JobRow extends ConsumerWidget {
     await library.delete(job.trackId);
     if (!context.mounted) return;
     invalidateLibraryFrom(ref);
+  }
+}
+
+/// What each source said about a track that failed everywhere.
+///
+/// The gap this fills: a failed row used to show one sentence, and for the
+/// common case that sentence was "Nothing found for "X - Y"". That is the
+/// verdict of the *matcher*, which asked several catalogues, and it collapses
+/// four different situations a person would act on differently — the song is
+/// not on any of them, one of them is refusing this device, one is rate
+/// limited, one broke. The distinction between "does not exist" and "the one
+/// catalogue that has it would not talk to us today" is the whole difference
+/// between giving up and waiting, and it was recorded nowhere.
+///
+/// So the queue writes down what each source answered — see [SourceAttempt] —
+/// and this reads it back. Nothing is drawn when there is nothing on file,
+/// which is every failure that happened before this existed and every one that
+/// never reached a source at all.
+class _SourcesTried extends ConsumerWidget {
+  const _SourcesTried({required this.trackId});
+
+  final String trackId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final attempts = ref.watch(downloadAttemptsProvider)[trackId] ?? const [];
+    if (attempts.isEmpty) return const SizedBox.shrink();
+
+    final colors = context.colors;
+    return Padding(
+      padding: const EdgeInsets.only(top: XSpace.xs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final attempt in attempts)
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // A permanent verdict and a temporary one look different at a
+                  // glance, because they are different instructions: one means
+                  // stop looking here, the other means this may work later.
+                  Icon(
+                    attempt.permanent
+                        ? Icons.remove_circle_outline
+                        : Icons.schedule,
+                    size: 12,
+                    color: colors.textTertiary,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      attempt.summary,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: colors.textTertiary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
   }
 }

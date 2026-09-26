@@ -7,6 +7,7 @@ import 'package:xplay_core/xplay_core.dart';
 import 'core/app_log.dart';
 import 'core/ids.dart';
 import 'data/db/app_database.dart';
+import 'data/db/attempt_dao.dart';
 import 'data/db/download_dao.dart';
 import 'data/db/lyrics_dao.dart';
 import 'data/db/playlist_dao.dart';
@@ -230,11 +231,17 @@ class AppServices {
     // Downloads are built before the player so that pressing play on a track
     // that was never downloaded can queue it, rather than just complaining.
     final sources = SourceRegistry(settings: settings.value);
+    // Deliberately not awaited. Finding yt-dlp means running it, and the first
+    // frame must not wait on a source most installs do not have — see
+    // [SourceRegistry.discoverYtDlp]. It joins the registry a moment later, or
+    // never, and nothing above has to know which.
+    unawaited(sources.discoverYtDlp());
     final downloadManager = DownloadManager(
       dao: downloads,
       library: library,
       sources: sources,
       settings: settings,
+      attempts: SourceAttemptDao(database),
     );
 
     final player = PlayerController(

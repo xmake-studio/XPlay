@@ -5,6 +5,7 @@ import 'package:xplay/app_services.dart';
 import 'package:xplay/core/app_log.dart';
 import 'package:xplay/core/ids.dart';
 import 'package:xplay/data/db/app_database.dart';
+import 'package:xplay/data/db/attempt_dao.dart';
 import 'package:xplay/data/db/download_dao.dart';
 import 'package:xplay/data/db/lyrics_dao.dart';
 import 'package:xplay/data/db/playlist_dao.dart';
@@ -218,6 +219,9 @@ class TestEnv {
       library: library,
       sources: sources,
       settings: settings,
+      // Real, so the memo is exercised by every test that runs the queue
+      // rather than only by the ones written for it.
+      attempts: SourceAttemptDao(database),
       downloader: transfer,
       retryDelay: (attempts) => retryDelay * attempts,
       requeueDelay: requeueDelay,

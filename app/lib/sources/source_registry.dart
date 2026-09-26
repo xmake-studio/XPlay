@@ -1,6 +1,8 @@
 import 'package:xplay_core/xplay_core.dart';
 
 import '../data/settings/app_settings.dart';
+import 'audius_source.dart';
+import 'bandcamp_source.dart';
 import 'deezer_source.dart';
 import 'lrclib_source.dart';
 import 'proxy_client.dart';
@@ -11,6 +13,7 @@ import 'youtube_attestation.dart';
 import 'youtube_sabr.dart';
 import 'youtube_session.dart';
 import 'youtube_source.dart';
+import 'ytdlp_source.dart';
 
 /// What kind of thing a pasted string refers to.
 enum LinkKind {
@@ -62,7 +65,28 @@ class SourceRegistry {
         sabrSessions: playback,
       ),
       playbackSessions: playback,
-      fallbacks: [SoundcloudSource()],
+      // Order is preference, and it is deliberately "most likely to have the
+      // song" first rather than "most reliable" first — the matcher asks them
+      // all at once and a tie goes to the earlier one, so a source that is
+      // resting or refusing costs the others nothing.
+      //
+      // What the three of them are for is coverage of different quarters of a
+      // real library. SoundCloud has the remixes, edits and phonk that YouTube
+      // handles worst. Audius has electronic music and DJ sets. Bandcamp has
+      // the independent label releases none of the others carry — whole
+      // albums, metal, ambient, everything that was never put on a streaming
+      // service. The last two also have no bot check of any kind, which is the
+      // property that matters when the first two start refusing.
+      //
+      // Bandcamp is last of the three because its search states no length, so
+      // its candidates are scored on name alone and should lose a tie to one
+      // that could be checked against a duration. See [BandcampSource].
+      fallbacks: [SoundcloudSource(), AudiusSource(), BandcampSource()],
+      // Registered behind all of them, and only if yt-dlp is installed. See
+      // [discoverYtDlp].
+      ytDlpPath: settings.ytDlpPath,
+      ytDlpCookiesPath: settings.youtubeCookiesPath,
+      ytDlpProxy: settings.youtubeProxy,
       spotify: SpotifySource(
         clientId: settings.spotifyClientId,
         clientSecret: settings.spotifyClientSecret,
@@ -83,10 +107,17 @@ class SourceRegistry {
     required this.spotify,
     required this.lyrics,
     required this.metadata,
-    this.fallbacks = const [],
+    List<TrackSource> fallbacks = const [],
+    String? ytDlpPath,
+    String? ytDlpCookiesPath,
+    String? ytDlpProxy,
     YoutubeSessionStore? youtubeSessions,
     SabrSessionStore? playbackSessions,
-  })  : youtubeSessions = youtubeSessions ?? YoutubeSessionStore(),
+  })  : _fallbacks = [...fallbacks],
+        _ytDlpPath = ytDlpPath,
+        _ytDlpCookiesPath = ytDlpCookiesPath,
+        _ytDlpProxy = ytDlpProxy,
+        youtubeSessions = youtubeSessions ?? YoutubeSessionStore(),
         playbackSessions = playbackSessions ?? SabrSessionStore();
 
   /// Playback sessions handed over by the browser extension.
@@ -114,7 +145,24 @@ class SourceRegistry {
   /// starts refusing long before the queue drains — and it has no copy at all
   /// of a good deal of what people import. A second source turns both of those
   /// from a failed track into a slower one.
-  final List<TrackSource> fallbacks;
+  ///
+  /// Growable, because one of them cannot be built synchronously: the yt-dlp
+  /// sources exist only if there is a yt-dlp on this machine, and finding out
+  /// means running it. See [discoverYtDlp].
+  List<TrackSource> get fallbacks => List.unmodifiable(_fallbacks);
+  final List<TrackSource> _fallbacks;
+
+  /// A yt-dlp the user pointed at by hand, or null to look on `PATH`.
+  final String? _ytDlpPath;
+
+  /// Handed to yt-dlp when it is asked about YouTube: the same signed-in
+  /// session and the same proxy the built-in extractor uses.
+  ///
+  /// Shared rather than configured twice, because they are settings about
+  /// *YouTube* and not about either implementation of it — a user who has
+  /// exported cookies and set a proxy has already answered this question.
+  final String? _ytDlpCookiesPath;
+  final String? _ytDlpProxy;
 
   /// Track lists only. Spotify never serves audio, by design.
   final CollectionSource spotify;
@@ -128,7 +176,52 @@ class SourceRegistry {
   TrackSource get audioSource => audio;
 
   /// Every source that can serve audio, best first.
-  List<TrackSource> get audioSources => [audio, ...fallbacks];
+  List<TrackSource> get audioSources => [audio, ..._fallbacks];
+
+  /// Adds the yt-dlp-backed sources, if yt-dlp is installed.
+  ///
+  /// Separate from the constructor and deliberately not awaited into startup:
+  /// locating the binary means running it, which costs a fraction of a second
+  /// on a cold single-file build, and the app must not spend that before its
+  /// first frame for a source most installs will not have. Until it resolves,
+  /// the registry simply has one fewer fallback — which is exactly the state
+  /// of a machine with no yt-dlp, so nothing has to handle a third case.
+  ///
+  /// Safe to call twice: the second call finds the source already registered
+  /// and does nothing.
+  ///
+  /// [path] and [force] are what the settings screen uses. A yt-dlp the user
+  /// has just pointed at, or just installed, has to be picked up without
+  /// restarting — and this registry is not rebuilt when that setting changes,
+  /// so the new path is handed in rather than read off the copy taken at
+  /// construction. Whatever was registered before is dropped first, which is
+  /// also how "look again" correctly ends with no source when the binary has
+  /// been removed.
+  Future<void> discoverYtDlp({String? path, bool force = false}) async {
+    if (!force && _fallbacks.any((source) => source is YtDlpSource)) return;
+
+    final binary = await YtDlpBinary.locate(configured: path ?? _ytDlpPath);
+
+    _fallbacks.removeWhere((source) {
+      if (source is! YtDlpSource) return false;
+      source.close();
+      return true;
+    });
+    if (binary == null) return;
+
+    // A second route to YouTube, last in the order. Every other site yt-dlp
+    // knows is one const away — see [YtDlpSite] — and the reason to add them
+    // one at a time is that each one is a subprocess per search, so a registry
+    // full of them turns one match into a dozen process launches.
+    _fallbacks.add(
+      YtDlpSource(
+        site: YtDlpSite.youtube,
+        binary: binary,
+        cookiesPath: _ytDlpCookiesPath,
+        proxy: _ytDlpProxy,
+      ),
+    );
+  }
 
   /// The audio source registered under [provider], or null when the ref came
   /// from somewhere that does not serve audio — a Spotify id, or a track that
@@ -203,7 +296,7 @@ class SourceRegistry {
 
   void close() {
     audio.close();
-    for (final source in fallbacks) {
+    for (final source in _fallbacks) {
       source.close();
     }
     spotify.close();

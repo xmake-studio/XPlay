@@ -557,5 +557,51 @@ abstract final class Schema {
         WHERE issues != '' AND accepted = 0
       ''',
     ],
+
+    // ---- v9: what each source has already said about each track ------------
+    //
+    // The queue learns a lot in a run and used to forget all of it. Everything
+    // that remembered a refusal — the failed-recording map, the health ladder,
+    // the rejected matches — is per-process and bounded, so "retry all failed"
+    // on a library that has had a bad afternoon asks every source about every
+    // track again from nothing. On a real queue that was 52 tracks × 2 sources
+    // × up to 3 queries, against providers that were refusing precisely
+    // because they had been asked too much; with four sources registered the
+    // same button is twice the traffic for the same known answers.
+    //
+    // One row per track per source, holding what that source said. Two things
+    // read it:
+    //
+    //  * the matcher, which is not offered a source that has already said this
+    //    song is not in its catalogue — see `SourceAttempt.permanent` for
+    //    which answers count as that, and which expire instead;
+    //  * the downloads screen, which can finally say *why* a track failed
+    //    everywhere rather than "Nothing found".
+    //
+    // Local, and deliberately outside the sync payload: it describes what this
+    // device's connection was told, on this device's afternoon. Another device
+    // on another address gets different answers and should ask for itself.
+    [
+      '''
+      CREATE TABLE source_attempts (
+        track_id  TEXT NOT NULL REFERENCES tracks (id) ON DELETE CASCADE,
+        provider  TEXT NOT NULL,
+        label     TEXT NOT NULL,
+        code      TEXT NOT NULL,
+        message   TEXT NOT NULL DEFAULT '',
+        permanent INTEGER NOT NULL DEFAULT 0,
+        at        TEXT NOT NULL,
+        PRIMARY KEY (track_id, provider)
+      )
+      ''',
+      // The matcher's own question — "which sources are written off for this
+      // track" — asked once per track being matched. Partial, because a
+      // permanent verdict is the minority of the rows and the only kind this
+      // index is consulted for.
+      '''
+      CREATE INDEX idx_source_attempts_written_off
+        ON source_attempts (track_id) WHERE permanent = 1
+      ''',
+    ],
   ];
 }

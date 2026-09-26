@@ -110,6 +110,7 @@ class AppSettings {
     this.spotifyRefreshToken,
     this.youtubeCookiesPath,
     this.youtubeProxy,
+    this.ytDlpPath,
     this.browserBridgeEnabled = true,
     this.browserBridgePort = 47713,
     this.browserBridgeToken,
@@ -203,6 +204,15 @@ class AppSettings {
   /// Stored as typed rather than parsed, so a mistyped entry is still on the
   /// screen to be corrected. See [ProxyConfig.parse] for what is accepted.
   final String? youtubeProxy;
+
+  /// Where yt-dlp lives, or null to look for it on `PATH` and beside the app.
+  ///
+  /// Not bundled and not installed by XPlay: the whole reason to reach for
+  /// yt-dlp is that it is updated within days of a site changing, and a copy
+  /// shipped inside a release would be as stale as that release. So it is a
+  /// path to something the user keeps up to date themselves, and the sources
+  /// behind it are simply absent when there is nothing to point at.
+  final String? ytDlpPath;
 
   /// Whether the loopback endpoint the browser extension hands audio to is
   /// listening.
@@ -306,6 +316,7 @@ class AppSettings {
     Object? spotifyRefreshToken = _unset,
     Object? youtubeCookiesPath = _unset,
     Object? youtubeProxy = _unset,
+    Object? ytDlpPath = _unset,
     bool? browserBridgeEnabled,
     int? browserBridgePort,
     Object? browserBridgeToken = _unset,
@@ -357,6 +368,8 @@ class AppSettings {
         youtubeProxy: youtubeProxy == _unset
             ? this.youtubeProxy
             : youtubeProxy as String?,
+        ytDlpPath:
+            ytDlpPath == _unset ? this.ytDlpPath : ytDlpPath as String?,
         browserBridgeEnabled: browserBridgeEnabled ?? this.browserBridgeEnabled,
         browserBridgePort: browserBridgePort ?? this.browserBridgePort,
         browserBridgeToken: browserBridgeToken == _unset
@@ -398,6 +411,7 @@ class AppSettings {
         if (youtubeCookiesPath != null)
           'youtubeCookiesPath': youtubeCookiesPath,
         if (youtubeProxy != null) 'youtubeProxy': youtubeProxy,
+        if (ytDlpPath != null) 'ytDlpPath': ytDlpPath,
         'browserBridgeEnabled': browserBridgeEnabled,
         'browserBridgePort': browserBridgePort,
         if (browserBridgeToken != null)
@@ -449,6 +463,7 @@ class AppSettings {
         spotifyRefreshToken: json['spotifyRefreshToken'] as String?,
         youtubeCookiesPath: json['youtubeCookiesPath'] as String?,
         youtubeProxy: json['youtubeProxy'] as String?,
+        ytDlpPath: json['ytDlpPath'] as String?,
         browserBridgeEnabled: json['browserBridgeEnabled'] as bool? ?? true,
         browserBridgePort:
             (json['browserBridgePort'] as num?)?.toInt().clamp(1024, 65535) ??

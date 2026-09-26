@@ -265,6 +265,23 @@ class DownloadDao {
     return _raw.updatedRows;
   }
 
+  /// Track ids of every job currently in one of [states].
+  ///
+  /// Asked before a bulk requeue, because the rows are about to stop saying
+  /// what they said and something else needs to act on the same set — see
+  /// [DownloadManager.retryAllFailed], which forgets what the sources said
+  /// about exactly these tracks.
+  List<String> trackIdsIn(Iterable<DownloadState> states) {
+    final names = states.map((state) => "'${state.name}'").join(',');
+    if (names.isEmpty) return const [];
+    return [
+      for (final row in _raw.select(
+        'SELECT track_id FROM downloads WHERE state IN ($names)',
+      ))
+        row.string('track_id'),
+    ];
+  }
+
   /// Resets jobs that were mid-flight when the app was killed.
   ///
   /// Called once at startup: without this, a job stuck in `downloading` would
