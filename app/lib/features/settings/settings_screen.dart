@@ -128,10 +128,6 @@ class SettingsScreen extends ConsumerWidget {
           ),
         ),
 
-        // ---- sources ------------------------------------------------------
-        const _SectionTitle('Sources'),
-        const _Card(child: SourcesSection()),
-
         // ---- YouTube ------------------------------------------------------
         const _SectionTitle('YouTube'),
         const _Card(child: YoutubeSection()),
@@ -226,6 +222,10 @@ class SettingsScreen extends ConsumerWidget {
         // ---- Manual sync ----------------------------------------------------
         const _SectionTitle('Manual sync'),
         const _Card(child: ManualSyncSection()),
+
+        // ---- Sources --------------------------------------------------------
+        const _SectionTitle('Sources'),
+        const _Card(child: SourcesSection()),
 
         // ---- Imports --------------------------------------------------------
         const _SectionTitle('Imports'),

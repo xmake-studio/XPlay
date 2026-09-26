@@ -212,8 +212,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       controller: _input,
                       onSubmitted: (_) => _lookUp(),
                       decoration: const InputDecoration(
-                        hintText: 'Paste a YouTube or Spotify link, '
-                            'or search by name',
+                        hintText: 'Paste a link from YouTube, Spotify, '
+                            'SoundCloud, Bandcamp, Deezer and more, or '
+                            'search by name',
                         prefixIcon: Icon(Icons.link, size: 18),
                       ),
                     ),
@@ -437,6 +438,13 @@ class _PreviewPanel extends ConsumerWidget {
         if (library.trackBySource(track.ref) != null) track.ref.id,
     };
 
+    // Which service each row came from, once there is more than one of them
+    // to tell apart — a search asks every enabled source, and choosing
+    // between two uploads of the same song is partly choosing between the
+    // places they live.
+    final registry = ref.watch(sourceRegistryProvider);
+    final mixed = tracks.map((track) => track.ref.provider).toSet().length > 1;
+
     // One scroll view over the whole panel rather than a fixed header above a
     // small scrolling list. The header is tall — a size summary, a quality
     // picker, the chapter modes and a switch — and on a laptop it left the
@@ -573,6 +581,8 @@ class _PreviewPanel extends ConsumerWidget {
               onToggle: () => onToggleSelected(track.ref.id),
               liked: liked.contains(track.ref.id),
               onToggleLiked: () => onToggleLiked(track.ref.id),
+              sourceName:
+                  mixed ? registry.displayNameFor(track.ref.provider) : null,
             );
           },
         ),
@@ -735,9 +745,13 @@ class _ResultRow extends StatelessWidget {
     required this.onToggle,
     required this.liked,
     required this.onToggleLiked,
+    this.sourceName,
   });
 
   final SourceTrack track;
+
+  /// The service this row came from, when the list mixes several.
+  final String? sourceName;
   final int index;
   final bool selectable;
   final bool selected;
@@ -779,7 +793,9 @@ class _ResultRow extends StatelessWidget {
                       style: Theme.of(context).textTheme.labelLarge,
                     ),
                     Text(
-                      track.artist,
+                      sourceName == null
+                          ? track.artist
+                          : '${track.artist} · $sourceName',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.bodySmall,
@@ -842,16 +858,40 @@ class _SupportedSources extends StatelessWidget {
           'tracks, and the video is only downloaded once.',
     ),
     (
+      icon: Icons.graphic_eq,
+      title: 'SoundCloud, Bandcamp or Audius',
+      detail: 'A track, a set or album, or everything on a profile — its '
+          'uploads, or on SoundCloud its likes — in one link.',
+    ),
+    (
+      icon: Icons.account_balance_outlined,
+      title: 'Internet Archive',
+      detail: 'Any item with audio in it: a live concert, an album, an old '
+          'record. Often in FLAC, which Best available keeps.',
+    ),
+    (
       icon: Icons.playlist_add_check,
       title: 'Spotify playlist, album or track',
       detail: 'Reads the track list, then finds each song to download. Needs '
           'your own Spotify app credentials in Settings.',
     ),
     (
+      icon: Icons.queue_music,
+      title: 'Deezer playlist, album or artist',
+      detail: 'The same as Spotify, with nothing to set up: public playlists '
+          'are read straight from the link.',
+    ),
+    (
       icon: Icons.audio_file_outlined,
       title: 'Your own audio files',
       detail: 'mp3, m4a, flac, opus and more, with a title and artist you '
           'choose.',
+    ),
+    (
+      icon: Icons.search,
+      title: 'Anything else',
+      detail: 'Searches YouTube and every source switched on in Settings at '
+          'once, so you can pick the right upload of a song.',
     ),
   ];
 

@@ -8,6 +8,11 @@ enum PlaylistOrigin {
   youtube('Imported from YouTube'),
   chapters('Split from a single video'),
   folder('Imported from a folder'),
+  soundcloud('Imported from SoundCloud'),
+  bandcamp('Imported from Bandcamp'),
+  audius('Imported from Audius'),
+  archive('Imported from the Internet Archive'),
+  deezer('Imported from Deezer'),
 
   /// The one playlist the app owns rather than the user: everything starred,
   /// and nothing else. See [Playlist.likedId].
@@ -18,8 +23,15 @@ enum PlaylistOrigin {
   final String label;
 
   /// Whether re-running the original import can refresh this playlist.
-  bool get isRefreshable =>
-      this == PlaylistOrigin.spotify || this == PlaylistOrigin.youtube;
+  bool get isRefreshable => const {
+        PlaylistOrigin.spotify,
+        PlaylistOrigin.youtube,
+        PlaylistOrigin.soundcloud,
+        PlaylistOrigin.bandcamp,
+        PlaylistOrigin.audius,
+        PlaylistOrigin.archive,
+        PlaylistOrigin.deezer,
+      }.contains(this);
 
   static PlaylistOrigin fromName(String? name) =>
       PlaylistOrigin.values.firstWhere(

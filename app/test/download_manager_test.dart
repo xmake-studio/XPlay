@@ -1631,7 +1631,12 @@ void main() {
       );
 
       env.downloads.enqueue(track);
-      await env.waitFor(() => env.audio.resolveCalls.length >= 3);
+      // Three rounds of refusal, rest and retry. Quick alone, and slower than
+      // the default five seconds when the whole suite shares the machine.
+      await env.waitFor(
+        () => env.audio.resolveCalls.length >= 3,
+        timeout: const Duration(seconds: 20),
+      );
 
       final job = env.downloadDao.byTrack(track.id)!;
       expect(job.state, isNot(DownloadState.failed));

@@ -1,9 +1,10 @@
 # XPlay
 
 A music player for Windows and Android: everything stored locally, no
-subscriptions, no streaming, no telemetry. Import from YouTube and Spotify,
-download once at a quality you choose, and sync the library between your
-devices through a server you run yourself.
+subscriptions, no streaming, no telemetry. Import from YouTube, SoundCloud,
+Bandcamp, Audius, the Internet Archive, Spotify and Deezer, download once at a
+quality you choose, and sync the library between your devices through a server
+you run yourself.
 
 ---
 
@@ -380,13 +381,18 @@ server. Anything new arrives ready to download.
 
 ## Importing
 
-| Paste this                        | XPlay does                                            |
-|-----------------------------------|-------------------------------------------------------|
-| A YouTube video link              | Imports one track                                     |
-| A YouTube playlist link           | Imports the whole playlist, optionally as a playlist  |
-| A long video with a track list    | Offers three ways to treat it — see below             |
-| A Spotify playlist / album / track| Reads the track list, then finds each song to download|
-| Anything else                     | Searches, and you pick                                |
+| Paste this                                   | XPlay does                                                |
+|----------------------------------------------|-----------------------------------------------------------|
+| A YouTube video link                         | Imports one track                                         |
+| A YouTube playlist link                      | Imports the whole playlist, optionally as a playlist      |
+| A long video with a track list               | Offers three ways to treat it — see below                 |
+| A SoundCloud track, set, profile or likes    | Imports it, every track at once                           |
+| A Bandcamp track, album or artist page       | Imports it — an artist page is their whole discography    |
+| An Audius track, playlist, album or profile  | Imports it                                                |
+| An Internet Archive item                     | Imports every recording in it, FLAC where there is one    |
+| A Spotify playlist / album / track           | Reads the track list, then finds each song to download    |
+| A Deezer playlist / album / track / artist   | The same as Spotify, with no credentials needed           |
+| Anything else                                | Searches every enabled source at once, and you pick       |
 
 Or pick *Spotify export* to take playlists and Liked Songs straight out of the
 data zip Spotify sends you — no credentials needed. See below.
@@ -473,6 +479,59 @@ Spotify needs your own app credentials from
 [developer.spotify.com](https://developer.spotify.com) — free, and set in
 *Settings → Imports*. XPlay uses the Client Credentials flow: it reads public
 playlist contents and never signs in to your account.
+
+### More places to look
+
+YouTube and SoundCloud between them have most of what people import, and
+nothing at all of a good deal of the rest — which is where a track ends up on
+the wrong-matches list, or matched to the wrong upload. Three more sources
+serve audio, and each covers a different gap:
+
+| Source | Good for | Audio |
+|---|---|---|
+| **Bandcamp** | The artist's or label's own release, under its real title and running order. Independent, electronic, metal. | 128 kbps MP3, as the page's player streams it |
+| **Audius** | An open service with its own catalogue of electronic and hip-hop uploads, edits and remixes. | MP3, usually 320 kbps |
+| **Internet Archive** | Live concerts, netlabels, old records, radio. | The uploader's original — often FLAC — or the MP3 and Ogg made from it |
+
+None of them needs an account or a key. Bandcamp is read the way its own pages
+are: every track and album page carries its player data, including a stream
+per track, and that is what gets copied. Audius publishes an open API for
+third-party players and asks only that a client name itself. The Archive states
+the exact size of every file, so an import from it shows a real total rather
+than an estimate, and *Best available* keeps the lossless original.
+
+All of them are searched **at the same time** as YouTube, so a source costs
+only its own response time rather than adding to everyone else's. YouTube keeps
+its preference — the first source with a good enough match wins — and the
+others are what a track falls through to when YouTube has nothing convincing,
+refuses, or hands over something that will not download. The search box and
+the versions browser ask all of them too, and label each result with where it
+came from, because choosing between two uploads of a song is partly choosing
+between the places they live.
+
+*Settings → Sources* has a switch per source. A switch changes where XPlay
+*looks* — the matcher, the search box, the versions browser and the source
+picker — and nothing else: a link pasted from a source that is off still
+imports, and a track already matched to one still downloads. The Internet
+Archive starts off, because answering a search means opening several uploads to
+see what is inside them, which is slow to wait on for every song of a large
+import and rarely turns up current music. Its links work regardless.
+
+**Whole collections in one link.** A SoundCloud set, a profile's uploads or
+everything it has liked; a Bandcamp album or an artist's entire discography;
+an Audius playlist or profile; an Archive item — each imports in one paste,
+already pointing at the upload it came from. Deezer links read like Spotify
+ones — a track list, matched to audio as it downloads — but need no
+credentials at all: a public Deezer playlist is readable straight from the
+link, which makes it the easy route for moving a streaming library across.
+
+The offline suite pins every one of these adapters to the shapes the services
+answered with. Bandcamp is read off web pages rather than an API, and pages
+change without notice, so there is a live suite for all of them:
+
+```bash
+flutter test test/manual/more_sources_live_test.dart --run-skipped
+```
 
 ---
 

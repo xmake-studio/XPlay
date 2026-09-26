@@ -12,8 +12,24 @@ import '../core/app_log.dart';
 /// service's name in the message. Without it each provider grows its own
 /// slightly different error handling and the user sees inconsistent wording.
 class JsonHttp {
-  JsonHttp({required this.serviceName, http.Client? client})
-      : _client = client ?? http.Client();
+  JsonHttp({
+    required this.serviceName,
+    http.Client? client,
+    this.forbiddenRetries = 0,
+    this.retryPause = const Duration(milliseconds: 700),
+  }) : _client = client ?? http.Client();
+
+  /// How many more times a GET is sent after a 403, before the 403 is
+  /// believed.
+  ///
+  /// Zero, except for a service whose CDN refuses ordinary requests at
+  /// random. Deezer's does: its Akamai edge answers about one request in
+  /// eight from one address with an "Access Denied" page that is gone on the
+  /// next try, while the API itself reports its own refusals inside a 200.
+  final int forbiddenRetries;
+
+  /// Pause before a retry, multiplied by the attempt.
+  final Duration retryPause;
 
   /// Used in error messages, e.g. "LRCLIB is temporarily limiting requests."
   final String serviceName;
@@ -35,7 +51,7 @@ class JsonHttp {
     Uri url, {
     Map<String, String> headers = const {},
   }) async {
-    final body = await _send(() => _client.get(url, headers: _headers(headers)));
+    final body = await _get(url, headers);
     if (body == null) return null;
     final decoded = _decode(body);
     if (decoded is! Map) return null;
@@ -47,37 +63,27 @@ class JsonHttp {
     Uri url, {
     Map<String, String> headers = const {},
   }) async {
-    final body = await _send(() => _client.get(url, headers: _headers(headers)));
+    final body = await _get(url, headers);
     if (body == null) return const [];
     final decoded = _decode(body);
     if (decoded is! List) return const [];
     return decoded;
   }
 
-  /// POSTs a JSON body and decodes a JSON object.
-  ///
-  /// Separate from [postForm] because the two are not interchangeable at
-  /// either end: an OAuth token endpoint rejects a JSON body, and a site's own
-  /// search endpoint — which is what this is for — rejects a form-encoded one.
-  Future<Map<String, Object?>?> postJson(
-    Uri url,
-    Map<String, Object?> body, {
-    Map<String, String> headers = const {},
-  }) async {
-    final response = await _send(
-      () => _client.post(
-        url,
-        headers: {
-          ..._headers(headers),
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode(body),
-      ),
-    );
-    if (response == null) return null;
-    final decoded = _decode(response);
-    if (decoded is! Map) return null;
-    return decoded.cast<String, Object?>();
+  /// A GET, retried through the refusals [forbiddenRetries] allows for.
+  Future<String?> _get(Uri url, Map<String, String> headers) async {
+    for (var attempt = 1; ; attempt++) {
+      try {
+        return await _send(() => _client.get(url, headers: _headers(headers)));
+      } on NetworkFailure catch (failure) {
+        if (failure.code != 'network.server.403' ||
+            attempt > forbiddenRetries) {
+          rethrow;
+        }
+        log.debug('http', '$serviceName turned a request away, asking again');
+        await Future<void>.delayed(retryPause * attempt);
+      }
+    }
   }
 
   /// POSTs a form-encoded body and decodes a JSON object.
@@ -90,6 +96,28 @@ class JsonHttp {
   }) async {
     final body = await _send(
       () => _client.post(url, headers: _headers(headers), body: fields),
+    );
+    if (body == null) return null;
+    final decoded = _decode(body);
+    if (decoded is! Map) return null;
+    return decoded.cast<String, Object?>();
+  }
+
+  /// POSTs a JSON body and decodes a JSON object.
+  ///
+  /// For the handful of search endpoints that take their query as a document
+  /// rather than as parameters — Bandcamp's is one.
+  Future<Map<String, Object?>?> postJson(
+    Uri url,
+    Object? payload, {
+    Map<String, String> headers = const {},
+  }) async {
+    final body = await _send(
+      () => _client.post(
+        url,
+        headers: _headers({'Content-Type': 'application/json', ...headers}),
+        body: jsonEncode(payload),
+      ),
     );
     if (body == null) return null;
     final decoded = _decode(body);

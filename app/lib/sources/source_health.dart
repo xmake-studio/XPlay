@@ -60,6 +60,15 @@ class SourceHealth {
     return null;
   }
 
+  /// Whether [key] has refused on every rung of the ladder without recovering.
+  ///
+  /// A source in this state is not having a bad few minutes: it has been
+  /// asked after a thirty-second rest, a two-minute one, a five-minute one and
+  /// a quarter of an hour, and said no every time. That is what an endpoint
+  /// that moved, or a page that was redesigned, looks like from here. It stays
+  /// true until the source answers cleanly often enough to climb back down.
+  bool isDown(String key) => (_strikes[key] ?? 0) >= _ladder.length;
+
   /// Sources currently sitting out, for the downloads screen to name.
   List<String> get resting => [
         for (final key in _restingUntil.keys.toList())

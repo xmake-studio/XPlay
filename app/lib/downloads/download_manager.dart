@@ -651,9 +651,14 @@ class DownloadManager extends ChangeNotifier {
 
   SourceHealth get health => _health;
 
-  /// Names of the audio providers, for [_health] to key on.
+  /// Names of the audio providers the queue can turn to, for [_health] to key
+  /// on.
+  ///
+  /// The searched ones only. A source switched off in settings is never asked,
+  /// so it never rests either, and counting it would mean the queue could
+  /// never tell that every source it actually uses is refusing.
   Iterable<String> get _audioKeys =>
-      _sources.audioSources.map((source) => source.key);
+      _sources.searchSources.map((source) => source.key);
 
   /// True while every audio source is sitting out a refusal.
   bool get _inCooldown => _health.allResting(_audioKeys);
@@ -833,7 +838,7 @@ class DownloadManager extends ChangeNotifier {
   /// Rests the source that refused, and cancels only its transfers.
   void _enterCooldown(XPlayFailure failure) {
     final service = failure is RateLimitFailure
-        ? failure.service.toLowerCase()
+        ? _sources.providerKeyFor(failure.service)
         : _sources.audio.key;
 
     // Whether this call is what starts the rest, rather than one more job
@@ -879,7 +884,7 @@ class DownloadManager extends ChangeNotifier {
     if (!_pacingOn || !RateGovernor.isPressure(failure)) return;
 
     final provider = failure is RateLimitFailure
-        ? failure.service.toLowerCase()
+        ? _sources.providerKeyFor(failure.service)
         : _jobSourceKeys[job.id]?.split(':').first;
     if (provider == null) return;
 
@@ -1394,7 +1399,7 @@ class DownloadManager extends ChangeNotifier {
     String trackId, {
     Set<String> excluding = const {},
   }) {
-    final all = _sources.audioSources;
+    final all = _sources.searchSources;
     final writtenOff = _attempts?.providersToSkip(trackId) ?? const <String>{};
 
     final asking = [
@@ -2193,7 +2198,7 @@ class DownloadManager extends ChangeNotifier {
       // loop allows.
       _defer(
         job.id,
-        _health.remainingFor(failure.service.toLowerCase()) ??
+        _health.remainingFor(_sources.providerKeyFor(failure.service)) ??
             const Duration(seconds: 30),
       );
       // No error is written to the row: the row is fine, and a red "failed"
@@ -2300,7 +2305,11 @@ class DownloadManager extends ChangeNotifier {
     final container = stream.container.toLowerCase();
     if (container.contains('webm')) return 'webm';
     if (container.contains('mp4') || container.contains('m4a')) return 'm4a';
-    if (container.contains('ogg')) return 'opus';
+    // YouTube's Opus arrives in an Ogg container and is named for its codec,
+    // as players expect; an Ogg holding Vorbis is an `.ogg`.
+    if (container.contains('ogg')) {
+      return stream.codec == AudioCodec.vorbis ? 'ogg' : 'opus';
+    }
     if (container.isEmpty) return 'bin';
     return p.extension('x.$container').replaceFirst('.', '');
   }

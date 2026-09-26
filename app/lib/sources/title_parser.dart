@@ -103,19 +103,42 @@ abstract final class TitleParser {
     final lower = text.toLowerCase();
     if (lower.contains('instrumental')) return TrackVariant.instrumental;
     if (lower.contains('nightcore')) return TrackVariant.nightcore;
-    if (lower.contains('slowed') || lower.contains('slow + reverb')) {
+    // "Chopped and screwed" is the Houston slowed style, and is a slowed
+    // edit by any other name.
+    if (lower.contains('slowed') ||
+        lower.contains('slow + reverb') ||
+        RegExp(r'\bchopped\b|\bscrewed\b').hasMatch(lower)) {
       return TrackVariant.slowed;
     }
     if (lower.contains('sped up') || lower.contains('speed up')) {
       return TrackVariant.spedUp;
     }
     if (lower.contains('acoustic')) return TrackVariant.acoustic;
-    if (RegExp(r'\bcover\b').hasMatch(lower)) return TrackVariant.cover;
+    if (RegExp(r'\b(cover|rendition)\b').hasMatch(lower)) {
+      return TrackVariant.cover;
+    }
     if (RegExp(r'\bremix\b').hasMatch(lower)) return TrackVariant.remix;
+    // What a DJ calls their version of someone else's song, when they do not
+    // call it a remix. Found the hard way, matching a real chart without
+    // YouTube: "Janice STFU (SPOONE Flip)", "(AMAPIANO REFIX)" and "Be By You
+    // (Mister Diesel Edit)" were all read as the original and all accepted.
+    if (RegExp(r'\b(flip|refix|bootleg|rework|mashup|re-?edit)\b')
+        .hasMatch(lower)) {
+      return TrackVariant.remix;
+    }
     if (RegExp(r'\b(live|live at|live from)\b').hasMatch(lower)) {
       return TrackVariant.live;
     }
     if (lower.contains('extended')) return TrackVariant.extended;
+    // Somebody's edit is their version. A radio, single or album edit is the
+    // release's own shorter cut — the song as it is usually heard — and
+    // stays the original.
+    if (RegExp(r'\bedit\b').hasMatch(lower) &&
+        !RegExp(r'\b(radio|single|album|clean|explicit|short|original|video)'
+                r'\s+edit\b')
+            .hasMatch(lower)) {
+      return TrackVariant.remix;
+    }
     return TrackVariant.original;
   }
 

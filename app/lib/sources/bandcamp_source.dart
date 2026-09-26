@@ -1,67 +1,62 @@
-import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:http/http.dart' as http;
 import 'package:xplay_core/xplay_core.dart';
 
 import '../core/app_log.dart';
+import 'audio_fetch.dart';
 import 'http_json.dart';
 import 'source_models.dart';
 import 'title_parser.dart';
 import 'track_source.dart';
 
-/// Bandcamp, through the search its own site box uses and the data its own
-/// player reads.
+/// Bandcamp: the artist's own upload, and whole albums in one link.
 ///
-/// The third source with no bot check, and the one that covers what the other
-/// two miss: label-released independent music, whole albums, and the long tail
-/// of metal, ambient, drone and experimental releases that were never put on a
-/// streaming service at all. Nothing here needs a key, an account, a session
-/// or a signature.
+/// Worth having for the opposite reason SoundCloud is. SoundCloud is where a
+/// song's remixes and edits live; Bandcamp is where the release itself lives,
+/// put there by the artist or their label, under the title and the running
+/// order they chose. For independent and electronic music, and for a great
+/// deal of metal, it is the one place the canonical recording is guaranteed to
+/// be, and the place a whole album can be imported from a single link.
 ///
-/// Written by hand rather than driven through yt-dlp, which was the first
-/// plan. yt-dlp reads Bandcamp links perfectly well and has no Bandcamp
-/// *search* extractor at all — `bcsearch` is not a scheme it knows — so going
-/// that way would have bought a source the matcher could never ask a question
-/// of. The site's own search endpoint answers in one request and costs nothing
-/// to speak to, which also means this source works on Android, where yt-dlp
-/// cannot run.
+/// ## Where the audio comes from
 ///
-/// ## What it does not give
+/// Every track and album page carries its own player data in a `data-tralbum`
+/// attribute: the track list, each track's length, and a 128 kbps MP3 stream
+/// per track — the same stream the page's play button uses. That MP3 is copied
+/// as it is, like everything else XPlay downloads. Its URL carries a token
+/// that expires, so it is read from the page when a download starts rather
+/// than when the track was imported, and read again if it has lapsed anyway.
 ///
-/// The search result carries no length. Bandcamp only states one on the track
-/// page, and fetching a page per hit would turn one search into twenty. So
-/// candidates arrive with a duration of zero and are scored on title and
-/// artist alone — see [TrackMatcher.scoreCandidate], which treats an unknown
-/// length as unknown rather than as agreement. In practice that puts Bandcamp
-/// behind the sources that do state a length, which is the right place for a
-/// fallback. The real duration is read from the page when the track is
-/// actually fetched.
+/// A track the artist has not made streamable has no stream at all. That is
+/// reported as no audio, which is what sends the queue to the next source.
 ///
-/// Streams are 128 kbps MP3: that is what the site's player is given, and
-/// anything better is behind a purchase.
-class BandcampSource implements TrackSource {
-  BandcampSource({http.Client? httpClient})
-      : _injectedHttp = httpClient,
-        _json = JsonHttp(serviceName: 'Bandcamp', client: httpClient);
+/// ## Searching
+///
+/// The site's own search box asks a small JSON endpoint as you type. It is
+/// fast, keyless and answers in one request, but it does not report a length,
+/// so a Bandcamp candidate is judged on its title and artist alone — which, on
+/// the artist's own page, is exactly the evidence that matters.
+class BandcampSource implements AudioSource {
+  BandcampSource({http.Client? httpClient, JsonHttp? json})
+    : _injectedHttp = httpClient,
+      _json = json ?? JsonHttp(serviceName: 'Bandcamp', client: httpClient);
 
   static const String _tag = 'bandcamp';
-
-  /// The endpoint behind the search box on every Bandcamp page.
-  static final Uri _search = Uri.https(
-    'bandcamp.com',
-    '/api/bcsearch_public_api/1/autocomplete_elastic',
-  );
-
-  /// What the site's own player is served.
-  static const int _bitrateKbps = 128;
 
   final http.Client? _injectedHttp;
   http.Client? _ownHttp;
   final JsonHttp _json;
 
   http.Client get _http => _injectedHttp ?? (_ownHttp ??= http.Client());
+
+  /// The most releases one discography link imports.
+  ///
+  /// Every release is a page of its own, so an artist link costs one request
+  /// per album before the preview can appear. Sixty covers all but the most
+  /// prolific catalogues and keeps the wait to something a person will sit
+  /// through; anything past it is one album link away.
+  static const int _maxReleases = 60;
 
   @override
   String get key => 'bandcamp';
@@ -76,11 +71,14 @@ class BandcampSource implements TrackSource {
     if (query.trim().isEmpty) return const [];
 
     final json = await _json.postJson(
-      _search,
+      Uri.https(
+        'bandcamp.com',
+        '/api/bcsearch_public_api/1/autocomplete_elastic',
+      ),
       {
         'search_text': query,
-        // Tracks only. Without it the results are a mixture of artists, labels
-        // and albums, none of which is something to download.
+        // Tracks only. An album hit is not a song, and a band hit is not
+        // anything the matcher can score.
         'search_filter': 't',
         'full_page': false,
         'fan_id': null,
@@ -91,48 +89,81 @@ class BandcampSource implements TrackSource {
     if (results is! List) return const [];
 
     return [
-      for (final entry in results.take(limit))
-        if (entry is Map) ?_fromSearchHit(entry.cast<String, Object?>()),
-    ];
+      for (final entry in results)
+        if (entry is Map) ?_fromSearch(entry.cast<String, Object?>()),
+    ].take(limit).toList();
+  }
+
+  SourceTrack? _fromSearch(Map<String, Object?> json) {
+    if (json['type'] != 't') return null;
+    final url = json['item_url_path'] as String?;
+    final name = (json['name'] as String?)?.trim();
+    if (url == null || name == null || name.isEmpty) return null;
+
+    final link = parseLink(url);
+    if (link == null || link.kind != BandcampLinkKind.track) return null;
+
+    final band = (json['band_name'] as String?)?.trim();
+    final shaped = _shape(name, explicitArtist: null, pageArtist: band);
+
+    return SourceTrack(
+      ref: _refFor(link.host, link.path),
+      title: shaped.title,
+      artist: shaped.artist,
+      featuring: shaped.featuring,
+      album: json['album_name'] as String?,
+      // Not reported by search. Zero is what the matcher reads as "unknown",
+      // which is the truth.
+      duration: Duration.zero,
+      artworkUrl: _largeArtwork(json['img'] as String?),
+      variant: shaped.variant,
+      uploaderName: band,
+    );
   }
 
   @override
   Future<SourceTrack> details(SourceRef ref) async {
-    final page = await _tralbum(ref);
-    final track = _fromTralbum(page, ref);
-    if (track == null) throw SourceFailure.unavailable(title: ref.id);
-    return track;
+    final release = await _release(Uri.parse(_urlOf(ref)));
+    final track = release?.trackFor(ref) ?? release?.tracks.firstOrNull;
+    if (track == null) {
+      throw SourceFailure.unavailable(title: ref.url ?? ref.id);
+    }
+    return track.track;
   }
 
-  // --------------------------------------------------------------- streaming
+  // -------------------------------------------------------------- streaming
 
   @override
   Future<List<StreamCandidate>> resolveStreams(SourceRef ref) async {
-    final page = await _tralbum(ref);
-    final info = _firstTrack(page);
-    final title = (info?['title'] as String?) ?? ref.id;
-
-    final url = _mp3Of(info);
-    if (url == null) {
-      // The page loaded and the track is on it with no streamable file: an
-      // album-only track, or one the artist has withheld until purchase.
-      throw SourceFailure.noAudioStream(title: title);
+    final release = await _release(Uri.parse(_urlOf(ref)));
+    if (release == null) {
+      throw SourceFailure.unavailable(title: ref.url ?? ref.id);
     }
 
-    final duration = _durationOf(info);
+    final entry = release.trackFor(ref);
+    if (entry == null) {
+      throw SourceFailure.unavailable(title: ref.url ?? ref.id);
+    }
 
+    final stream = entry.streamUrl;
+    if (stream == null) {
+      // Listed, but not streamable to someone who has not bought it — or not
+      // released yet. Either way not from here, and the queue should look
+      // elsewhere rather than retry.
+      throw SourceFailure.noAudioStream(title: entry.track.title);
+    }
+
+    final seconds = entry.track.duration.inSeconds;
     return [
       StreamCandidate(
-        url: url,
+        url: stream,
         codec: AudioCodec.mp3,
-        bitrateKbps: _bitrateKbps,
-        sizeBytes: duration <= Duration.zero
-            ? 0
-            : (duration.inMilliseconds / 1000 * _bitrateKbps * 125).round(),
+        bitrateKbps: 128,
+        // Bandcamp does not say. Derived from the length, and marked derived,
+        // so the downloader does not treat a few percent of difference as a
+        // truncated file.
+        sizeBytes: seconds * 16000,
         container: 'mp3',
-        // Derived from the bitrate rather than reported, which is what keeps
-        // the import estimate honest and stops the downloader reading a file a
-        // few percent short as truncated.
         isSizeExact: false,
         providerTag: 'mp3-128',
       ),
@@ -141,193 +172,248 @@ class BandcampSource implements TrackSource {
 
   @override
   Stream<List<int>> download(SourceRef ref, StreamCandidate stream) async* {
-    // Re-read from the page rather than trusting the candidate. The file URL
-    // carries a timestamp and a token and stops working within hours, so a job
-    // that waited in a queue would start with a link that expired while it
-    // waited.
-    final page = await _tralbum(ref);
-    final url = _mp3Of(_firstTrack(page));
-    if (url == null) throw SourceFailure.noAudioStream(title: ref.id);
+    var url = stream.url;
+    if (url.isEmpty) url = (await resolveStreams(ref)).first.url;
 
-    final request = http.Request('GET', Uri.parse(url))
-      ..headers['User-Agent'] = JsonHttp.userAgent;
-
-    final http.StreamedResponse response;
+    Stream<List<int>> body;
     try {
-      response = await _http.send(request).timeout(const Duration(seconds: 30));
-    } on TimeoutException catch (error, stackTrace) {
-      throw NetworkFailure.timeout(
-        what: displayName,
-        cause: error,
-        stackTrace: stackTrace,
-      );
-    } on SocketException catch (error, stackTrace) {
-      throw NetworkFailure.offline(cause: error, stackTrace: stackTrace);
-    }
-
-    if (response.statusCode >= 400) {
-      await response.stream.drain<void>();
-      throw NetworkFailure.server(
+      body = await AudioFetch.open(_http, Uri.parse(url), service: displayName);
+    } on NetworkFailure catch (failure) {
+      // The token in a stream URL lapses. A job that waited in the queue can
+      // start with one that has, and the answer is a fresh page rather than a
+      // failed track. Safe to retry: a refusal arrives before any bytes, so
+      // there is nothing already handed on to duplicate.
+      if (!_isExpiredLink(failure)) rethrow;
+      log.debug(_tag, 'stream link lapsed, reading the page again');
+      final fresh = await resolveStreams(ref);
+      body = await AudioFetch.open(
+        _http,
+        Uri.parse(fresh.first.url),
         service: displayName,
-        statusCode: response.statusCode,
       );
     }
-
-    yield* response.stream;
+    yield* body;
   }
 
-  // ----------------------------------------------------------------- parsing
+  static bool _isExpiredLink(NetworkFailure failure) => const {
+    'network.server.403',
+    'network.server.404',
+    'network.server.410',
+  }.contains(failure.code);
 
-  SourceTrack? _fromSearchHit(Map<String, Object?> json) {
-    final id = json['id'];
-    final rawTitle = (json['name'] as String?)?.trim();
-    final url = json['item_url_path'] as String?;
-    if (id == null || rawTitle == null || rawTitle.isEmpty || url == null) {
+  // ------------------------------------------------------------- collections
+
+  @override
+  bool handles(String url) => parseLink(url) != null;
+
+  @override
+  Future<SourceCollection> collection(String url) async {
+    final link = parseLink(url);
+    if (link == null) throw ImportFailure.unrecognisedLink(input: url);
+
+    if (link.kind == BandcampLinkKind.artist) return _discography(link, url);
+
+    final release = await _release(Uri.https(link.host, link.path));
+    if (release == null || release.tracks.isEmpty) {
+      throw NotFoundFailure(
+        what: 'that Bandcamp ${link.kind.name}',
+        hint:
+            'Check the link opens in a browser. A release that is not out '
+            'yet has nothing to import.',
+      );
+    }
+
+    final tracks = [for (final entry in release.tracks) entry.track];
+    log.info(_tag, '${release.title}: ${tracks.length} tracks');
+    return SourceCollection(
+      title: release.title,
+      author: release.artist,
+      artworkUrl: release.artworkUrl,
+      sourceUrl: url,
+      tracks: tracks,
+      origin: PlaylistOrigin.bandcamp,
+    );
+  }
+
+  /// Every release on an artist's or label's page, as one list.
+  Future<SourceCollection> _discography(BandcampLink link, String url) async {
+    final page = await AudioFetch.text(
+      _http,
+      Uri.https(link.host, '/music'),
+      service: displayName,
+    );
+    if (page == null) {
+      throw NotFoundFailure(what: 'that Bandcamp page');
+    }
+
+    // An artist with one release has no grid: the root sends you straight to
+    // it, and what came back is that release's own page.
+    final single = _Release.parse(page, host: link.host);
+    if (single != null && single.tracks.isNotEmpty) {
+      return SourceCollection(
+        title: single.title,
+        author: single.artist,
+        artworkUrl: single.artworkUrl,
+        sourceUrl: url,
+        tracks: [for (final entry in single.tracks) entry.track],
+        origin: PlaylistOrigin.bandcamp,
+      );
+    }
+
+    final releases = releaseLinksIn(
+      page,
+      host: link.host,
+    ).take(_maxReleases).toList();
+    if (releases.isEmpty) {
+      throw NotFoundFailure(
+        what: 'any releases on that Bandcamp page',
+        hint: 'Paste the link to one album instead.',
+      );
+    }
+
+    final seen = <SourceRef>{};
+    final tracks = <SourceTrack>[];
+    String? artist;
+    String? artwork;
+
+    // One after another rather than all at once: this is a storefront, not
+    // an API, and sixty simultaneous page loads from one address is the
+    // traffic that gets an address a captcha.
+    for (final release in releases) {
+      final _Release? parsed;
+      try {
+        parsed = await _release(release);
+      } on RateLimitFailure {
+        rethrow;
+      } on XPlayFailure catch (failure) {
+        log.info(_tag, 'skipped $release (${failure.code})');
+        continue;
+      }
+      if (parsed == null) continue;
+      artist ??= parsed.artist;
+      artwork ??= parsed.artworkUrl;
+      for (final entry in parsed.tracks) {
+        if (seen.add(entry.track.ref)) tracks.add(entry.track);
+      }
+    }
+
+    if (tracks.isEmpty) {
+      throw NotFoundFailure(what: 'any playable tracks on that Bandcamp page');
+    }
+
+    log.info(
+      _tag,
+      '${link.host}: ${releases.length} releases, ${tracks.length} tracks',
+    );
+    return SourceCollection(
+      title: artist ?? link.host.split('.').first,
+      author: 'Discography',
+      artworkUrl: artwork,
+      sourceUrl: url,
+      tracks: tracks,
+      origin: PlaylistOrigin.bandcamp,
+    );
+  }
+
+  /// Links to releases on a discography page, in the order it lists them.
+  ///
+  /// Two places, because the page itself lays out only the first screenful:
+  /// the rest arrive in a `data-client-items` attribute the page's script
+  /// renders on scroll.
+  static List<Uri> releaseLinksIn(String page, {required String host}) {
+    final unescaped = unescapeHtml(page);
+    final found = <String>{};
+    final links = <Uri>[];
+
+    void add(String? absoluteHost, String path) {
+      final clean = path.split(RegExp('[?#]')).first;
+      final uri = Uri.https(absoluteHost ?? host, clean);
+      if (found.add(uri.toString())) links.add(uri);
+    }
+
+    for (final match in RegExp(
+      r'href="(?:https://([a-z0-9-]+\.bandcamp\.com))?(/(?:album|track)/[^"?#]+)',
+    ).allMatches(page)) {
+      add(match.group(1), match.group(2)!);
+    }
+    for (final match in RegExp(
+      r'"page_url"\s*:\s*"(?:https://([a-z0-9-]+\.bandcamp\.com))?(/(?:album|track)/[^"]+)"',
+    ).allMatches(unescaped)) {
+      add(match.group(1), match.group(2)!);
+    }
+    return links;
+  }
+
+  // ---------------------------------------------------------------- reading
+
+  Future<_Release?> _release(Uri url) async {
+    final page = await AudioFetch.text(_http, url, service: displayName);
+    if (page == null) return null;
+    final release = _Release.parse(page, host: url.host);
+    if (release == null) {
+      // The page loaded and the data is not where it has always been. That is
+      // the site changing, not the track going away.
+      throw SourceFailure.extractorBroken(
+        source: displayName,
+        cause: 'no player data on $url',
+      );
+    }
+    return release;
+  }
+
+  static SourceRef _refFor(String host, String path) => SourceRef(
+    provider: 'bandcamp',
+    id: '$host$path',
+    url: 'https://$host$path',
+  );
+
+  static String _urlOf(SourceRef ref) => ref.url ?? 'https://${ref.baseId}';
+
+  /// The same cover at a size worth keeping. Search hands out a thumbnail.
+  static String? _largeArtwork(String? url) =>
+      url?.replaceFirst(RegExp(r'_\d+\.(jpg|png)$'), '_10.jpg');
+
+  /// Recognises a Bandcamp link and says what it points at.
+  ///
+  /// Only `*.bandcamp.com`: artists on a custom domain are Bandcamp pages too,
+  /// but nothing about the address says so, and fetching every pasted URL to
+  /// find out is not a price worth paying for the few of them.
+  static BandcampLink? parseLink(String input) {
+    var text = input.trim();
+    if (!text.contains('bandcamp.com')) return null;
+    if (!text.startsWith('http')) text = 'https://$text';
+    final uri = Uri.tryParse(text);
+    if (uri == null) return null;
+
+    final host = uri.host.toLowerCase();
+    if (!host.endsWith('.bandcamp.com')) return null;
+    // The site's own pages, not an artist's.
+    if (const {
+      'www.bandcamp.com',
+      'daily.bandcamp.com',
+      'f4.bcbits.com',
+    }.contains(host)) {
       return null;
     }
 
-    // The band name is stated separately and is the artist far more reliably
-    // than anything in the title. The title is still parsed rather than taken
-    // as written, because Bandcamp titles carry the artist as often as not —
-    // "Lowercase Noises and Blurstem - Ochre" against a band field saying
-    // "Lowercase Noises and Blurstem" — and using both would put the name in
-    // twice and give the matcher a title no catalogue agrees with.
-    final band = (json['band_name'] as String?)?.trim();
-    final parsed = TitleParser.parse(rawTitle);
-
-    return SourceTrack(
-      ref: SourceRef(provider: key, id: '$id', url: url),
-      title: parsed.title,
-      artist: band == null || band.isEmpty ? parsed.artist : band,
-      featuring: parsed.featuring,
-      // Stated nowhere in a search result. See the class comment.
-      duration: Duration.zero,
-      album: json['album_name'] as String?,
-      artworkUrl: json['img'] as String?,
-      variant: parsed.variant,
-      uploaderName: band,
-    );
-  }
-
-  SourceTrack? _fromTralbum(Map<String, Object?> page, SourceRef ref) {
-    final info = _firstTrack(page);
-    final rawTitle = (info?['title'] as String?)?.trim();
-    if (info == null || rawTitle == null || rawTitle.isEmpty) return null;
-
-    final artist = (page['artist'] as String?)?.trim();
-    final parsed = TitleParser.parse(rawTitle);
-    final duration = _durationOf(info);
-
-    return SourceTrack(
-      ref: ref,
-      // Parsed, for the same reason as in [_fromSearchHit].
-      title: parsed.title,
-      artist: artist == null || artist.isEmpty ? parsed.artist : artist,
-      featuring: parsed.featuring,
-      duration: duration,
-      album: (page['current'] as Map?)?['title'] as String?,
-      variant: parsed.variant,
-      uploaderName: artist,
-    );
-  }
-
-  static Map<String, Object?>? _firstTrack(Map<String, Object?> page) {
-    final tracks = page['trackinfo'];
-    if (tracks is! List || tracks.isEmpty) return null;
-    final first = tracks.first;
-    return first is Map ? first.cast<String, Object?>() : null;
-  }
-
-  static String? _mp3Of(Map<String, Object?>? info) {
-    final files = info?['file'];
-    if (files is! Map) return null;
-    final url = files['mp3-128'];
-    return url is String && url.isNotEmpty ? url : null;
-  }
-
-  /// Bandcamp reports seconds as a decimal, so this rounds rather than casts.
-  static Duration _durationOf(Map<String, Object?>? info) {
-    final seconds = (info?['duration'] as num?)?.toDouble() ?? 0;
-    if (seconds <= 0) return Duration.zero;
-    return Duration(milliseconds: (seconds * 1000).round());
-  }
-
-  /// Reads a track page and pulls the player's own description of it out.
-  ///
-  /// Bandcamp has no read API. What it does have is a `data-tralbum` attribute
-  /// on the page body holding exactly the JSON its player runs on — titles,
-  /// lengths, the artist, and the stream URL — so this reads that rather than
-  /// scraping markup. It is HTML-escaped attribute text, hence the unescape.
-  Future<Map<String, Object?>> _tralbum(SourceRef ref) async {
-    final url = ref.url;
-    if (url == null || url.isEmpty) {
-      // A row written before URLs were recorded. There is no way back from a
-      // bare numeric id — Bandcamp's ids are not addressable on their own.
-      throw SourceFailure.unavailable(title: ref.id);
-    }
-
-    final http.Response response;
-    try {
-      response = await _http
-          .get(
-            Uri.parse(url),
-            headers: {'User-Agent': JsonHttp.userAgent},
-          )
-          .timeout(const Duration(seconds: 20));
-    } on TimeoutException catch (error, stackTrace) {
-      throw NetworkFailure.timeout(
-        what: displayName,
-        cause: error,
-        stackTrace: stackTrace,
-      );
-    } on SocketException catch (error, stackTrace) {
-      throw NetworkFailure.offline(cause: error, stackTrace: stackTrace);
-    }
-
-    if (response.statusCode == 404 || response.statusCode == 410) {
-      throw SourceFailure.unavailable(title: ref.id);
-    }
-    if (response.statusCode >= 400) {
-      throw NetworkFailure.server(
-        service: displayName,
-        statusCode: response.statusCode,
+    final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    if (segments.length >= 2 &&
+        (segments[0] == 'track' || segments[0] == 'album')) {
+      return BandcampLink(
+        host: host,
+        path: '/${segments[0]}/${segments[1]}',
+        kind: segments[0] == 'track'
+            ? BandcampLinkKind.track
+            : BandcampLinkKind.album,
       );
     }
-
-    final match = _tralbumAttribute.firstMatch(utf8.decode(response.bodyBytes));
-    if (match == null) {
-      log.debug(_tag, 'no player data on $url');
-      throw SourceFailure.extractorBroken(source: displayName);
+    if (segments.isEmpty ||
+        (segments.length == 1 &&
+            const {'music', 'releases'}.contains(segments[0]))) {
+      return BandcampLink(host: host, path: '/', kind: BandcampLinkKind.artist);
     }
-
-    try {
-      final decoded = jsonDecode(_unescape(match.group(1)!));
-      if (decoded is! Map) throw const FormatException('not an object');
-      return decoded.cast<String, Object?>();
-    } on FormatException catch (error, stackTrace) {
-      throw SourceFailure.extractorBroken(
-        source: displayName,
-        cause: error,
-        stackTrace: stackTrace,
-      );
-    }
+    return null;
   }
-
-  static final RegExp _tralbumAttribute = RegExp('data-tralbum="([^"]*)"');
-
-  /// Undoes the five entity escapes an HTML attribute can contain.
-  ///
-  /// Deliberately not a general HTML unescaper: the attribute is written by
-  /// Bandcamp's own serialiser, which emits exactly these, and pulling in a
-  /// parser to handle entities that cannot appear would be a dependency for
-  /// nothing. `&amp;` is undone last, or `&amp;quot;` would turn into a quote
-  /// and break the JSON around it.
-  static String _unescape(String value) => value
-      .replaceAll('&quot;', '"')
-      .replaceAll('&#39;', "'")
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
-      .replaceAll('&amp;', '&');
 
   @override
   void close() {
@@ -335,4 +421,206 @@ class BandcampSource implements TrackSource {
     _ownHttp?.close();
     _ownHttp = null;
   }
+}
+
+enum BandcampLinkKind { track, album, artist }
+
+/// What a pasted Bandcamp address points at.
+class BandcampLink {
+  const BandcampLink({
+    required this.host,
+    required this.path,
+    required this.kind,
+  });
+
+  final String host;
+  final String path;
+  final BandcampLinkKind kind;
+}
+
+/// One release page, read.
+class _Release {
+  const _Release({
+    required this.title,
+    required this.tracks,
+    this.artist,
+    this.artworkUrl,
+  });
+
+  final String title;
+  final String? artist;
+  final String? artworkUrl;
+  final List<_Entry> tracks;
+
+  _Entry? trackFor(SourceRef ref) {
+    for (final entry in tracks) {
+      if (entry.track.ref.baseId == ref.baseId) return entry;
+    }
+    // A single-track page lists exactly the track it is, whatever its link
+    // says — a track whose address changed is still the only one there.
+    return tracks.length == 1 ? tracks.single : null;
+  }
+
+  static _Release? parse(String page, {required String host}) {
+    final raw = RegExp(r'data-tralbum="([^"]*)"').firstMatch(page)?.group(1);
+    if (raw == null) return null;
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(unescapeHtml(raw));
+    } on FormatException {
+      return null;
+    }
+    if (decoded is! Map) return null;
+    final tralbum = decoded.cast<String, Object?>();
+
+    final current = (tralbum['current'] as Map?)?.cast<String, Object?>();
+    final isAlbum = tralbum['item_type'] == 'album';
+    final pageArtist = (tralbum['artist'] as String?)?.trim();
+    final releaseTitle = (current?['title'] as String?)?.trim() ?? 'Bandcamp';
+
+    // A track page does not name its album in the player data. The structured
+    // data every page carries for search engines does.
+    final album = isAlbum ? releaseTitle : _albumFromStructuredData(page);
+
+    final artId = tralbum['art_id'];
+    final artwork = artId is num
+        ? 'https://f4.bcbits.com/img/a${artId.toInt()}_10.jpg'
+        : null;
+    final year = _yearIn(
+      current?['release_date'] as String? ??
+          tralbum['album_release_date'] as String?,
+    );
+
+    // The link the page was served under, for a track that does not carry one
+    // of its own — which on a track page is the only track there is.
+    final pageUrl = tralbum['url'] as String?;
+    final pagePath = pageUrl == null ? null : Uri.tryParse(pageUrl)?.path;
+
+    final entries = <_Entry>[];
+    final info = tralbum['trackinfo'];
+    if (info is List) {
+      for (final item in info) {
+        if (item is! Map) continue;
+        final json = item.cast<String, Object?>();
+        final title = (json['title'] as String?)?.trim();
+        if (title == null || title.isEmpty) continue;
+
+        final path =
+            json['title_link'] as String? ?? (isAlbum ? null : pagePath);
+        if (path == null) continue;
+
+        final shaped = _shape(
+          title,
+          explicitArtist: (json['artist'] as String?)?.trim(),
+          pageArtist: pageArtist,
+        );
+        final file = json['file'];
+        final stream = file is Map ? file['mp3-128'] as String? : null;
+
+        entries.add(
+          _Entry(
+            track: SourceTrack(
+              ref: BandcampSource._refFor(host, path),
+              title: shaped.title,
+              artist: shaped.artist,
+              featuring: shaped.featuring,
+              album: album,
+              duration: Duration(
+                milliseconds: (((json['duration'] as num?) ?? 0) * 1000)
+                    .round(),
+              ),
+              artworkUrl: artwork,
+              year: year,
+              variant: shaped.variant,
+              uploaderName: pageArtist,
+            ),
+            streamUrl: stream,
+          ),
+        );
+      }
+    }
+
+    return _Release(
+      title: releaseTitle,
+      artist: pageArtist,
+      artworkUrl: artwork,
+      tracks: entries,
+    );
+  }
+
+  static String? _albumFromStructuredData(String page) {
+    for (final match in RegExp(
+      r'<script type="application/ld\+json"[^>]*>([\s\S]*?)</script>',
+    ).allMatches(page)) {
+      try {
+        final json = jsonDecode(match.group(1)!);
+        if (json is! Map) continue;
+        final album = json['inAlbum'];
+        if (album is Map && album['name'] is String) {
+          return (album['name']! as String).trim();
+        }
+      } on FormatException {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  static int? _yearIn(String? text) {
+    if (text == null) return null;
+    final match = RegExp(r'\b(19|20)\d{2}\b').firstMatch(text);
+    return match == null ? null : int.parse(match.group(0)!);
+  }
+}
+
+/// A track on a page, and the stream the page offers for it, if any.
+class _Entry {
+  const _Entry({required this.track, this.streamUrl});
+
+  final SourceTrack track;
+  final String? streamUrl;
+}
+
+/// Title, artist, featured names and variant for one Bandcamp track.
+///
+/// The page's artist is the authority: it is the account that uploaded the
+/// music, which on Bandcamp is the musician or their label. The title is left
+/// as the artist wrote it — "Intro - Reprise" is a song name, not an artist
+/// and a title — with one exception: a various-artists compilation, whose
+/// tracks are routinely listed as "Artist - Song" under the label's name.
+({String title, String artist, List<String> featuring, TrackVariant variant})
+_shape(
+  String rawTitle, {
+  required String? explicitArtist,
+  required String? pageArtist,
+}) {
+  final fallback = explicitArtist ?? pageArtist ?? 'Unknown artist';
+  // Parsed with no uploader to fall back on, so an artist in the answer can
+  // only have come out of the title itself.
+  final parsed = TitleParser.parse(rawTitle);
+  final split = parsed.artist != 'Unknown artist';
+
+  if (split && explicitArtist == null && _isVarious(pageArtist)) {
+    return (
+      title: parsed.title,
+      artist: parsed.artist,
+      featuring: parsed.featuring,
+      variant: parsed.variant,
+    );
+  }
+  return (
+    title: split ? rawTitle : parsed.title,
+    artist: fallback,
+    featuring: split ? const [] : parsed.featuring,
+    variant: parsed.variant,
+  );
+}
+
+bool _isVarious(String? artist) {
+  if (artist == null) return true;
+  final lower = artist.toLowerCase().trim();
+  return lower.isEmpty ||
+      lower.startsWith('various') ||
+      const {'va', 'v/a', 'v.a.', 'v.a'}.contains(lower);
 }

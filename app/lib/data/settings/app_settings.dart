@@ -118,6 +118,7 @@ class AppSettings {
     this.learnedSpacing = const {},
     this.railWidth = 216,
     this.normalizeLoudness = false,
+    this.disabledSources = defaultDisabledSources,
   });
 
   /// Stable per-install identifier used by the sync server.
@@ -265,6 +266,21 @@ class AppSettings {
   /// work — the Android backend has no filter that can.
   final bool normalizeLoudness;
 
+  /// Audio sources the user has switched off for searching, by key.
+  ///
+  /// Searching is all this switches: the matcher, the search box, the versions
+  /// browser and the source picker stop asking a source that is off, while a
+  /// link pasted from it still imports and a track already matched to it
+  /// still downloads. Stored as what is *off* so a source added in a later
+  /// version starts out on.
+  final Set<String> disabledSources;
+
+  /// Off until asked for: the Internet Archive answers a search by opening
+  /// several uploads to look inside them, which is slow to wait on for every
+  /// track of a large import and rarely finds a current song. Its links work
+  /// regardless.
+  static const Set<String> defaultDisabledSources = {'archive'};
+
   bool get hasYoutubeSession =>
       youtubeCookiesPath != null && youtubeCookiesPath!.trim().isNotEmpty;
 
@@ -324,6 +340,7 @@ class AppSettings {
     Map<String, int>? learnedSpacing,
     double? railWidth,
     bool? normalizeLoudness,
+    Set<String>? disabledSources,
   }) =>
       AppSettings(
         deviceId: deviceId,
@@ -379,6 +396,7 @@ class AppSettings {
         learnedSpacing: learnedSpacing ?? this.learnedSpacing,
         railWidth: railWidth ?? this.railWidth,
         normalizeLoudness: normalizeLoudness ?? this.normalizeLoudness,
+        disabledSources: disabledSources ?? this.disabledSources,
       );
 
   Map<String, Object?> toJson() => {
@@ -420,6 +438,7 @@ class AppSettings {
         if (learnedSpacing.isNotEmpty) 'learnedSpacing': learnedSpacing,
         'railWidth': railWidth,
         'normalizeLoudness': normalizeLoudness,
+        'disabledSources': [...disabledSources]..sort(),
       };
 
   static AppSettings fromJson(Map<String, Object?> json) => AppSettings(
@@ -481,6 +500,13 @@ class AppSettings {
         railWidth:
             (json['railWidth'] as num?)?.toDouble().clamp(150.0, 460.0) ?? 216,
         normalizeLoudness: json['normalizeLoudness'] as bool? ?? false,
+        disabledSources: switch (json['disabledSources']) {
+          final List<Object?> keys => {
+              for (final key in keys)
+                if (key is String) key,
+            },
+          _ => defaultDisabledSources,
+        },
       );
 
   /// Defaults for a fresh install.
