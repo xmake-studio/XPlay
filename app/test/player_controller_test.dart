@@ -98,6 +98,54 @@ void main() {
       expect(env.engine.seeks.last, Duration.zero);
     });
 
+    test('repeat-one ends when the user skips to another track', () async {
+      final env = await newTestEnv();
+      final tracks = [
+        env.addTrack(title: 'One', downloaded: true),
+        env.addTrack(title: 'Two', downloaded: true),
+      ];
+
+      await env.player.playAll(tracks);
+      env.player.cycleRepeat(); // all -> one
+      await env.player.next();
+
+      expect(env.player.repeat, RepeatMode.all);
+      expect(env.settings.value.repeat, RepeatMode.all);
+    });
+
+    test('repeat-one ends when another track is picked from a list', () async {
+      final env = await newTestEnv();
+      final tracks = [
+        env.addTrack(title: 'One', downloaded: true),
+        env.addTrack(title: 'Two', downloaded: true),
+      ];
+
+      await env.player.playAll(tracks);
+      env.player.cycleRepeat(); // all -> one
+      await env.player.playAll(tracks, startIndex: 1);
+
+      expect(env.player.currentTrack?.title, 'Two');
+      expect(env.player.repeat, RepeatMode.all);
+
+      env.engine.emitCompletion();
+      await pumpEventQueue();
+      expect(env.player.currentTrack?.title, 'One');
+    });
+
+    test('picking the track that is looping again keeps the loop', () async {
+      final env = await newTestEnv();
+      final tracks = [
+        env.addTrack(title: 'One', downloaded: true),
+        env.addTrack(title: 'Two', downloaded: true),
+      ];
+
+      await env.player.playAll(tracks);
+      env.player.cycleRepeat(); // all -> one
+      await env.player.playAll(tracks);
+
+      expect(env.player.repeat, RepeatMode.one);
+    });
+
     test('repeat-all wraps around at the end of the queue', () async {
       final env = await newTestEnv();
       final tracks = [

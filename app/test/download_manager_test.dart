@@ -1452,6 +1452,61 @@ void main() {
       expect(notifications, 1);
     });
 
+    test('finished rows are listed newest first, below the failures',
+        () async {
+      final env = await newTestEnv();
+      env.downloads.pause();
+      final tracks = exportTracks(env, 4);
+      env.downloads.enqueueAll(tracks);
+
+      // Queued in order 0..3, finished in the order 2, 0, 3, and 1 failed
+      // between them.
+      final base = DateTime.utc(2026, 1, 1);
+      void finish(int index, int minute, {bool failed = false}) {
+        final job = env.downloadDao.byTrack(tracks[index].id)!;
+        env.downloadDao.update(
+          job.copyWith(
+            state: failed ? DownloadState.failed : DownloadState.completed,
+            failure: failed
+                ? const StoredFailure(code: 'x', message: 'no')
+                : null,
+            updatedAt: base.add(Duration(minutes: minute)),
+          ),
+        );
+      }
+
+      finish(2, 1);
+      finish(1, 2, failed: true);
+      finish(0, 3);
+      finish(3, 4);
+
+      expect(
+        [
+          for (final job in env.downloadDao.all())
+            tracks.indexWhere((track) => track.id == job.trackId),
+        ],
+        [1, 3, 0, 2],
+      );
+    });
+
+    test('a finished row never shows an earlier attempt\'s error', () async {
+      final env = await newTestEnv();
+      env.downloads.pause();
+      final track = exportTracks(env, 1).single;
+      env.downloads.enqueueAll([track]);
+
+      // What older versions left behind: done, with the error still stored.
+      final job = env.downloadDao.byTrack(track.id)!;
+      env.downloadDao.update(
+        job.copyWith(
+          state: DownloadState.completed,
+          failure: const StoredFailure(code: 'timeout', message: 'slow'),
+        ),
+      );
+
+      expect(env.downloadDao.byTrack(track.id)!.failure, isNull);
+    });
+
     test('a track with no length costs one search, not three', () async {
       final env = await newTestEnv();
       final track = env.addTrack(

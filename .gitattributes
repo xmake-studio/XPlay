@@ -1,0 +1,4 @@
+# Batch files break in odd ways with bare LF line endings (labels that are
+# not found, lines run twice), so they are always checked out with CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf

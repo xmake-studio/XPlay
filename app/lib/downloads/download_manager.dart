@@ -1283,6 +1283,7 @@ class DownloadManager extends ChangeNotifier {
         state: DownloadState.completed,
         bytesDone: shared.sizeBytes,
         bytesTotal: shared.sizeBytes,
+        failure: null,
       ),
     );
     log.info(_tag, '${track.title}: attached to existing ${shared.relativePath}');
@@ -1709,6 +1710,10 @@ class DownloadManager extends ChangeNotifier {
         state: DownloadState.completed,
         bytesDone: stream.sizeBytes,
         bytesTotal: stream.sizeBytes,
+        // An earlier attempt's error is history once a later one succeeds.
+        // Kept, it drew a finished row with a red message and "Try again"
+        // under it, indistinguishable at a glance from a real failure.
+        failure: null,
       ),
     );
     log.info(_tag, 'completed ${track.artist} - ${track.title}');

@@ -151,6 +151,13 @@ class DownloadDao {
   /// Everything in the queue, ordered the way the downloads screen shows it:
   /// active first, then waiting, then failures, then finished.
   ///
+  /// Within the waiting groups the order is the queue's own — priority, then
+  /// arrival — because that is the order they will run in. Failures and
+  /// finished rows are newest first instead: their queue position means
+  /// nothing any more, and sorted by when they were queued a long import put
+  /// the track that just finished somewhere in the middle of hundreds of
+  /// older ones.
+  ///
   /// [limit] caps how many rows are built. The screen only ever draws a
   /// window's worth, and a queue holding a whole imported Spotify library is
   /// four figures long — rebuilding all of it several times a second while
@@ -170,6 +177,9 @@ class DownloadDao {
               WHEN 'failed'      THEN 3
               ELSE 4
             END,
+            CASE WHEN state IN ('failed', 'completed', 'cancelled')
+              THEN updated_at
+            END DESC,
             priority DESC,
             created_at
           ${limit == null ? '' : 'LIMIT ?'}
@@ -328,12 +338,18 @@ class DownloadDao {
   }
 
   static DownloadJob _fromRow(Row row) {
-    final code = row.stringOrNull('error_code');
+    final state = DownloadState.fromName(row.stringOrNull('state'));
+    // A finished row has no failure, whatever an earlier attempt left behind.
+    // Rows written before the manager started clearing it on success still
+    // carry one, and drew as "Done" with an error and "Try again" under it.
+    final code = state == DownloadState.completed
+        ? null
+        : row.stringOrNull('error_code');
     return DownloadJob(
       id: row.string('id'),
       trackId: row.string('track_id'),
       quality: AudioQuality.fromId(row.stringOrNull('quality')),
-      state: DownloadState.fromName(row.stringOrNull('state')),
+      state: state,
       priority: row.integer('priority'),
       bytesTotal: row.integer('bytes_total'),
       bytesDone: row.integer('bytes_done'),

@@ -242,6 +242,7 @@ class PlayerController extends ChangeNotifier {
   }) async {
     if (tracks.isEmpty) return;
 
+    final previousTrackId = _currentTrack?.id;
     _playingCollectionId = collectionId;
     // Every way of starting a playlist arrives here with its id, so this is the
     // one place that has to stamp it — and the lists of playlists sort on that
@@ -260,6 +261,13 @@ class PlayerController extends ChangeNotifier {
       repeat: _queue.repeat,
       shuffle: _queue.shuffle,
     );
+    // Picking a song from a list is moving to another track as much as the
+    // skip button is, and it is how most track changes happen. Without this
+    // the track repeat survived every one of them, and the new song simply
+    // looped forever. Clicking the song that is already looping is not a
+    // move, so that keeps it. Asked of the queue rather than of [startIndex]:
+    // with shuffle on, the queue does not necessarily start there.
+    if (_queue.currentTrackId != previousTrackId) _dropRepeatOne();
     _trackCache
       ..clear()
       ..addEntries(tracks.map((track) => MapEntry(track.id, track)));
@@ -376,10 +384,17 @@ class PlayerController extends ChangeNotifier {
 
   /// Like Spotify: repeating the track lasts only until the user moves to
   /// another one, then it falls back to repeating the queue.
+  ///
+  /// Every way of changing track goes through here: the skip buttons, the
+  /// media keys (which call [next] and [previous]), the queue and any list
+  /// ([playAll]).
   void _dropRepeatOne() {
     if (_queue.repeat != RepeatMode.one) return;
     _queue = _queue.withRepeat(RepeatMode.all);
     _settings.update((current) => current.copyWith(repeat: RepeatMode.all));
+    // The load that follows notifies too, but only once it gets its turn in
+    // the load chain; the button should change the moment it is pressed.
+    notifyListeners();
   }
 
   void setShuffle(ShuffleMode mode) {

@@ -182,8 +182,13 @@ also compiles that plugin's `<experimental/coroutine>` include as a hard error;
 
 ### Run it
 
-The quickest path is the packaging script, which builds and then copies the
-result somewhere you can actually find:
+The quickest path is `build-and-run.bat` in the repository root: double-click
+it, and it closes a running XPlay, builds the release, copies it to
+`dist\windows` and starts it. `build-and-run.bat debug` runs `flutter run`
+instead, with hot reload; `build-and-run.bat start` starts the last build
+without building.
+
+The packaging script does the same build and copy without starting anything:
 
 ```bash
 powershell -ExecutionPolicy Bypass -File tool/package-windows.ps1
