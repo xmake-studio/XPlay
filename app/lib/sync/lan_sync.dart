@@ -451,9 +451,10 @@ class LanSyncService extends ChangeNotifier {
           ).toJson(),
           'deviceName': _settings.value.deviceName,
           'protocol': lanProtocolVersion,
+          if (pages == 0) 'likedOrder': _playlists.likedOrder(),
           if (pages == 0 && _storage != null) 'covers': _tracks.artworkPaths().keys.toList(),
         };
-        final pull = await _exchange(peer, payload, covers);
+        final (pull, order) = await _exchange(peer, payload, covers);
 
         _db.transaction(() {
           for (final track in pull.tracks) {
@@ -464,6 +465,10 @@ class LanSyncService extends ChangeNotifier {
             if (_applyIncomingPlaylist(playlist)) appliedPlaylists++;
           }
           if (pull.tracks.isNotEmpty) _playlists.reconcileLiked();
+          if ((order != null || pull.tracks.isNotEmpty) &&
+              _playlists.mergeLikedOrder(order)) {
+            appliedPlaylists++;
+          }
         });
 
         cursor = int.tryParse(pull.cursor) ?? cursor;
@@ -524,7 +529,7 @@ class LanSyncService extends ChangeNotifier {
     return rows.where((playlist) => playlist.id != Playlist.likedId).toList();
   }
 
-  Future<SyncPull> _exchange(LanPeer peer, Map<String, Object?> payload, Set<String> covers) async {
+  Future<(SyncPull, Object?)> _exchange(LanPeer peer, Map<String, Object?> payload, Set<String> covers) async {
     final url = Uri.parse(
       'http://${lanHostForUrl(peer.host)}:${peer.port}$lanSyncPath',
     );
@@ -543,7 +548,7 @@ class LanSyncService extends ChangeNotifier {
     if (decoded['covers'] is List) {
       covers.addAll((decoded['covers'] as List).whereType<String>());
     }
-    return SyncPull.fromJson(decoded.cast<String, Object?>());
+    return (SyncPull.fromJson(decoded.cast<String, Object?>()), decoded['likedOrder']);
   }
 
   // ---------------------------------------------------------- inbound side
@@ -610,6 +615,8 @@ class LanSyncService extends ChangeNotifier {
       }
 
       final arrived = <String>{};
+      var reordered = false;
+      if (body.containsKey('likedOrder')) _playlists.likedOrder();
       _db.transaction(() {
         // Our own changes join the journal first, so the page we answer with
         // already includes them; the peer gets them whether or not it had
@@ -626,6 +633,9 @@ class LanSyncService extends ChangeNotifier {
         // Rebuild it before answering, so the list is right even if this
         // device is never the one to initiate an exchange of its own.
         if (push.tracks.isNotEmpty) _playlists.reconcileLiked();
+        if (body.containsKey('likedOrder') || push.tracks.isNotEmpty) {
+          reordered = _playlists.mergeLikedOrder(body['likedOrder']);
+        }
       });
 
       final requested = int.tryParse(push.cursor ?? '') ?? 0;
@@ -641,6 +651,7 @@ class LanSyncService extends ChangeNotifier {
             playlists: page.playlists,
             hasMore: page.hasMore,
           ).toJson(),
+          if (body.containsKey('likedOrder')) 'likedOrder': _playlists.likedOrder(),
           if (body.containsKey('covers') && _storage != null)
             'covers': _tracks.artworkPaths().keys.toList(),
         },
@@ -648,7 +659,9 @@ class LanSyncService extends ChangeNotifier {
 
       // This device just gained tracks with no local audio. Answer first (the
       // peer is waiting on the page), then pull the files from whoever has them.
-      if (push.tracks.isNotEmpty || push.playlists.isNotEmpty) _changed();
+      if (reordered || push.tracks.isNotEmpty || push.playlists.isNotEmpty) {
+        _changed();
+      }
       final covers = body['covers'];
       unawaited(_deliverAudio(arrived,
           covers is List ? covers.whereType<String>().toSet() : <String>{}));

@@ -331,9 +331,11 @@ class TrackDao {
         'WHERE id = ? AND favorite != ?',
       );
       try {
-        final now = sqlTime(DateTime.now().toUtc());
-        for (final id in ids) {
-          statement.execute([favorite ? 1 : 0, now, now, id, favorite ? 1 : 0]);
+        final now = DateTime.now().toUtc();
+        // Keep the order of a batch when peers sort by the star clock.
+        for (var i = 0; i < ids.length; i++) {
+          final changed = sqlTime(now.subtract(Duration(microseconds: i)));
+          statement.execute([favorite ? 1 : 0, changed, sqlTime(now), ids[i], favorite ? 1 : 0]);
         }
       } finally {
         statement.close();

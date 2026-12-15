@@ -497,6 +497,47 @@ void main() {
       expect(pair.storeA.peerState('device-b')!.pushedBefore, isNotNull);
     });
 
+    test('liked order converges without a metadata change or new stars', () async {
+      final pair = await _Pair.create();
+      for (final env in [pair.envA, pair.envB]) {
+        for (final id in ['old', 'new', 'middle']) {
+          env.addTrack(id: id, title: id, favorite: true);
+        }
+        env.playlists.reconcileLiked();
+      }
+      pair.envA.playlists.setLikedOrder(['middle', 'new', 'old']);
+      await pair.start();
+      await pair.serviceB.syncAllPeers();
+      for (final env in [pair.envA, pair.envB]) {
+        expect(env.playlists.byId(Playlist.likedId)!.trackIds,
+            ['middle', 'new', 'old']);
+      }
+      pair.envB.playlists.setLikedOrder(['new', 'middle', 'old']);
+      await pair.serviceB.syncAllPeers();
+      expect(pair.envA.playlists.byId(Playlist.likedId)!.trackIds,
+          ['new', 'middle', 'old']);
+    });
+
+    test('undated stars stay below the baseline, new batch stays above', () async {
+      final pair = await _Pair.create();
+      pair.envA.addTrack(id: 'pc', title: 'PC', favorite: true);
+      pair.envA.playlists.reconcileLiked();
+      pair.envA.playlists.setLikedOrder(['pc']);
+      pair.envB.addTrack(id: 'legacy', title: 'Laptop', favorite: true);
+      await pair.start();
+      await pair.serviceA.syncAllPeers();
+      for (final id in ['z', 'a']) {
+        pair.envB.addTrack(id: id, title: id);
+      }
+      pair.envB.library.setFavorites(['z', 'a'], favorite: true);
+      await pair.serviceB.syncAllPeers();
+      await pair.serviceA.syncAllPeers();
+      for (final env in [pair.envA, pair.envB]) {
+        expect(env.playlists.byId(Playlist.likedId)!.trackIds,
+            ['z', 'a', 'pc', 'legacy']);
+      }
+    });
+
     test('playlists travel, liked songs does not', () async {
       final pair = await _Pair.create();
       await pair.start();

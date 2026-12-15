@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:sqlite3/sqlite3.dart';
 import 'package:xplay_core/xplay_core.dart';
 
@@ -241,12 +243,95 @@ class PlaylistDao {
   /// and never adds or removes, so an id that is not starred is skipped
   /// rather than quietly starred by a reordering.
   void setLikedOrder(Iterable<String> orderedIds) => _db.transaction(() {
+        _writeLikedOrder(orderedIds);
+        _saveOrder({
+          'at': sqlTime(DateTime.now().toUtc()),
+          'ids': _trackIdsFor(Playlist.likedId),
+        });
+      });
+
+  // Preserve a baseline across journal pages. Only explicit reordering (e.g.
+  // Spotify import) advances its clock. Receiving a file or a star never does.
+  void _saveOrder(Map<String, Object?> value) {
+    _raw.execute(
+      "INSERT OR REPLACE INTO settings(key,value) VALUES ('lan.likedOrder',?)",
+      [jsonEncode(value)],
+    );
+  }
+
+  Map<String, Object?> likedOrder() {
+    final rows = _raw.select(
+      "SELECT value FROM settings WHERE key='lan.likedOrder'",
+    );
+    if (rows.isNotEmpty) {
+      return jsonDecode(rows.single.string('value')) as Map<String, Object?>;
+    }
+    final initial = {
+      'at': sqlTime(DateTime.utc(1970)),
+      'ids': _trackIdsFor(Playlist.likedId),
+    };
+    _saveOrder(initial);
+    return initial;
+  }
+
+  /// Resolve order independently of membership. Undated legacy stars that
+  /// are absent from the baseline go at the end, even on a later page.
+  bool mergeLikedOrder(Object? incoming) {
+    var base = likedOrder();
+    if (incoming is Map && incoming['at'] is String && incoming['ids'] is List) {
+      final time = DateTime.tryParse(incoming['at'] as String)?.toUtc();
+      final ids = (incoming['ids'] as List).whereType<String>().toSet().toList();
+      final localTime = DateTime.parse(base['at']! as String);
+      final localIds = base['ids']! as List;
+      if (time != null && (time.isAfter(localTime) ||
+          (time == localTime && (ids.length > localIds.length ||
+              (ids.length == localIds.length &&
+                  jsonEncode(ids).compareTo(jsonEncode(localIds)) > 0))))) {
+        base = {'at': sqlTime(time), 'ids': ids};
+        _saveOrder(base);
+      }
+    }
+    final aliases = {
+      for (final row in _raw.select('SELECT * FROM lan_track_aliases'))
+        row.string('remote_id'): row.string('local_id'),
+    };
+    final baseline = DateTime.parse(base['at']! as String);
+    final rank = <String, int>{};
+    for (final id in (base['ids']! as List).cast<String>()) {
+      rank[aliases[id] ?? id] = rank.length;
+    }
+    final recent = <String, DateTime>{};
+    for (final row in _raw.select(
+      'SELECT id, favorite_changed_at FROM tracks WHERE favorite = 1 '
+      'AND deleted = 0 AND favorite_changed_at IS NOT NULL',
+    )) {
+      final changed = row.dateTime('favorite_changed_at');
+      if (changed.isAfter(baseline)) recent[row.string('id')] = changed;
+    }
+    final held = _trackIdsFor(Playlist.likedId);
+    final ordered = [...held]..sort((a, b) {
+      final byTime = (recent[b] ?? baseline).compareTo(recent[a] ?? baseline);
+      if (byTime != 0) return byTime;
+      final byRank = (rank[a] ?? rank.length).compareTo(rank[b] ?? rank.length);
+      return byRank != 0 ? byRank : a.compareTo(b);
+    });
+    for (var i = 0; i < held.length; i++) {
+      if (ordered[i] != held[i]) {
+        _writeLikedOrder(ordered);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _writeLikedOrder(Iterable<String> orderedIds) => _db.transaction(() {
         final held = _trackIdsFor(Playlist.likedId);
         if (held.isEmpty) return;
 
+        final heldIds = held.toSet();
         final wanted = <String>[
           for (final id in orderedIds.toSet())
-            if (held.contains(id)) id,
+            if (heldIds.contains(id)) id,
         ];
         final known = wanted.toSet();
         final rest = [
