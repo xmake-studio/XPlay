@@ -36,6 +36,7 @@ goto fail
 :release
 call :close_running
 call :check_tools || goto fail
+call :msvc_check
 
 echo.
 echo ==^> Building release
@@ -63,6 +64,7 @@ goto launch
 :debug
 call :close_running
 call :check_tools || goto fail
+call :msvc_check
 
 echo.
 echo ==^> flutter run (r = hot reload, R = restart, q = quit)
@@ -110,6 +112,18 @@ if errorlevel 1 (
     echo nuget is missing. Install it with: winget install --id Microsoft.NuGet -e
     exit /b 1
 )
+exit /b 0
+
+:msvc_check
+rem Visual Studio updates replace the MSVC toolset and remove the old one; a
+rem build directory configured with the old toolset then fails to generate with
+rem "CMAKE_CXX_COMPILER ... is not a full path to an existing compiler tool".
+rem tool\ensure-msvc.ps1 finds the newest installed MSVC and clears the stale
+rem CMake state when the cache points at an older or removed toolset, so the
+rem build re-detects it. It never aborts the build: if detection fails, the
+rem cache is left alone and flutter proceeds as before.
+if not exist "%ROOT%tool\ensure-msvc.ps1" exit /b 0
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%tool\ensure-msvc.ps1" -BuildDir "%APP%\build\windows\x64"
 exit /b 0
 
 :fail

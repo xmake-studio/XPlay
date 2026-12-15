@@ -42,6 +42,11 @@ if (-not $SkipBuild) {
         throw 'nuget is missing. Install it with: winget install --id Microsoft.NuGet -e'
     }
 
+    # A Visual Studio update can leave the CMake cache pointing at a removed
+    # MSVC toolset, which makes the build fail to generate. Clear stale state so
+    # the build re-detects the newest toolset (see tool\ensure-msvc.ps1).
+    & (Join-Path $PSScriptRoot 'ensure-msvc.ps1') -BuildDir (Join-Path $appDir 'build\windows\x64')
+
     Write-Host '==> Building Windows release' -ForegroundColor Cyan
     Push-Location $appDir
     try {
