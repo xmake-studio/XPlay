@@ -392,6 +392,10 @@ server carries, merged by the same rules. There is nothing to set up: it is on
 by default, and *Settings → LAN sync* shows who is connected and offers a
 manual *Sync now*.
 
+Having a VPN running does not break it: announcements also go to the local
+network's own broadcast address, so a machine whose VPN has taken the general
+broadcast route still finds the devices next door.
+
 The exchange happens directly between the devices, so no third party sees your
 library on the way, and it never replaces server sync — run both and they
 converge on the same merge rules.

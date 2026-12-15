@@ -145,3 +145,33 @@ bool _isTrustedIPv6(String address) {
 /// Formats a host for use inside a URL: bare for IPv4, bracketed for IPv6.
 String lanHostForUrl(String host) =>
     host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
+
+/// The /24 directed broadcast addresses of the IPv4 addresses in [addresses],
+/// restricted to the 192.168.0.0/16 range, deduplicated, in stable order.
+///
+/// Discovery sends these alongside the limited broadcast. A VPN client
+/// usually owns the route for 255.255.255.255 — it registers its own
+/// broadcast route at a lower metric than the physical LAN — so the limited
+/// broadcast egresses the tunnel and the OS refuses the send. A directed
+/// broadcast like 192.168.1.255 has a more specific on-link route on the LAN
+/// adapter and reaches the peers regardless.
+///
+/// Only 192.168/16 is expanded: expanding VPN adapters or virtual switches
+/// would push announcements into tunnels where no XPlay peer should live,
+/// and 192.168.x.x covers essentially every home and small-office LAN.
+/// Machines on other private ranges still discover through the limited
+/// broadcast as long as no VPN hijacks it.
+List<String> lanDirectedBroadcasts(Iterable<String> addresses) {
+  final out = <String>[];
+  final seen = <String>{};
+  for (final address in addresses) {
+    final parts = address.split('.');
+    if (parts.length != 4) continue;
+    final octets = [for (final part in parts) int.tryParse(part)];
+    if (octets.any((o) => o == null || o < 0 || o > 255)) continue;
+    if (octets[0] != 192 || octets[1] != 168) continue;
+    final broadcast = '192.168.${octets[2]}.255';
+    if (seen.add(broadcast)) out.add(broadcast);
+  }
+  return out;
+}

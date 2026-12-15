@@ -162,6 +162,33 @@ void main() {
       expect(lanHostForUrl('::1'), '[::1]');
       expect(lanHostForUrl('[::1]'), '[::1]');
     });
+
+    test('directed broadcasts cover 192.168/16 interfaces only', () {
+      expect(lanDirectedBroadcasts(['192.168.1.46']), ['192.168.1.255']);
+      // Same /24 from two addresses: announced once.
+      expect(
+        lanDirectedBroadcasts(['192.168.1.46', '192.168.1.99']),
+        ['192.168.1.255'],
+      );
+      // VPN adapters, virtual switches, public addresses and malformed input
+      // are all left out — announcements must not leak into tunnels.
+      expect(
+        lanDirectedBroadcasts([
+          '10.77.40.11',
+          '172.23.160.1',
+          '26.90.217.244',
+          '8.8.8.8',
+          'garbage',
+          '',
+        ]),
+        isEmpty,
+      );
+      // One entry per /24, in input order.
+      expect(
+        lanDirectedBroadcasts(['192.168.5.7', '192.168.9.2', '192.168.5.200']),
+        ['192.168.5.255', '192.168.9.255'],
+      );
+    });
   });
 
   group('lan discovery', () {
@@ -199,6 +226,16 @@ void main() {
       expect(peer.deviceName, 'Alpha');
       expect(peer.port, 41001);
       expect(peer.host, '127.0.0.1');
+    });
+
+    test('announcing before start is a no-op', () async {
+      final env = await newTestEnv();
+      final discovery = _loopbackDiscovery(env, () => 41001);
+      addTearDown(discovery.dispose);
+
+      discovery.announceNow(); // No socket yet; must not throw or bind.
+      expect(discovery.isRunning, isFalse);
+      expect(discovery.boundPort, isNull);
     });
 
     test('a goodbye drops the peer at once', () async {
