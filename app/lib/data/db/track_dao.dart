@@ -53,7 +53,7 @@ class TrackDao {
         audio_clip_start_ms, audio_clip_end_ms,
         audio_loudness_lufs, audio_peak,
         artwork_path, artwork_url,
-        favorite, play_count, last_played_at,
+        favorite, favorite_changed_at, play_count, last_played_at,
         added_at, updated_at, deleted, dirty
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
@@ -64,7 +64,7 @@ class TrackDao {
         ?, ?,
         ?, ?,
         ?, ?,
-        ?, ?, ?,
+        ?, ?, ?, ?,
         ?, ?, ?, ?
       )
       ON CONFLICT (id) DO UPDATE SET
@@ -95,6 +95,7 @@ class TrackDao {
         artwork_path = excluded.artwork_path,
         artwork_url = excluded.artwork_url,
         favorite = excluded.favorite,
+        favorite_changed_at = excluded.favorite_changed_at,
         play_count = excluded.play_count,
         last_played_at = excluded.last_played_at,
         updated_at = excluded.updated_at,
@@ -130,6 +131,7 @@ class TrackDao {
         track.artworkPath,
         track.artworkUrl,
         track.favorite ? 1 : 0,
+        sqlTimeOrNull(track.favoriteChangedAt),
         track.playCount,
         sqlTimeOrNull(track.lastPlayedAt),
         sqlTime(track.addedAt),
@@ -289,6 +291,28 @@ class TrackDao {
     );
   }
 
+  // File availability is local. Preserve both the edit clock and pending push.
+  void attachLanFiles(Track track) {
+    final pending = _raw.select('SELECT dirty FROM tracks WHERE id = ?', [track.id]);
+    if (pending.isNotEmpty) upsert(track, dirty: pending.first['dirty'] == 1);
+  }
+
+  // The server can clear dirty before LAN sync sees an edit.
+  List<Track> pendingLanTracks(int limit) => _hydrate(_raw.select(
+    '''
+    SELECT t.* FROM tracks t LEFT JOIN lan_journal_tracks j ON t.id = j.id
+    WHERE j.id IS NULL OR t.updated_at != j.updated_at OR t.dirty = 1
+    ORDER BY j.id IS NULL DESC, t.updated_at LIMIT ?
+    ''', [limit],
+  ));
+
+  Map<String, String> artworkPaths() => {
+    for (final row in _raw.select(
+      'SELECT id, artwork_path FROM tracks WHERE deleted = 0 AND artwork_path IS NOT NULL',
+    ))
+      row['id'] as String: row['artwork_path'] as String,
+  };
+
   void setFavorite(String trackId, {required bool favorite}) =>
       setFavoriteAll([trackId], favorite: favorite);
 
@@ -303,13 +327,13 @@ class TrackDao {
 
     _db.transaction(() {
       final statement = _raw.prepare(
-        'UPDATE tracks SET favorite = ?, updated_at = ?, dirty = 1 '
+        'UPDATE tracks SET favorite = ?, favorite_changed_at = ?, updated_at = ?, dirty = 1 '
         'WHERE id = ? AND favorite != ?',
       );
       try {
         final now = sqlTime(DateTime.now().toUtc());
         for (final id in ids) {
-          statement.execute([favorite ? 1 : 0, now, id, favorite ? 1 : 0]);
+          statement.execute([favorite ? 1 : 0, now, now, id, favorite ? 1 : 0]);
         }
       } finally {
         statement.close();
@@ -810,7 +834,9 @@ class TrackDao {
     // the local side won and therefore still needs pushing.
     final localWon = merged.updatedAt.isAtSameMomentAs(local.updatedAt) &&
         !local.updatedAt.isAtSameMomentAs(remote.updatedAt);
-    upsert(withLocalFiles, dirty: pushBack || localWon);
+    upsert(withLocalFiles, dirty: pushBack || localWon ||
+        merged.favoriteChangedAt != remote.favoriteChangedAt ||
+        merged.favorite != remote.favorite);
     return true;
   }
 
@@ -819,6 +845,7 @@ class TrackDao {
       a.artist == b.artist &&
       a.album == b.album &&
       a.favorite == b.favorite &&
+      a.favoriteChangedAt == b.favoriteChangedAt &&
       a.playCount == b.playCount &&
       a.deleted == b.deleted &&
       a.updatedAt.isAtSameMomentAs(b.updatedAt);
@@ -932,6 +959,7 @@ class TrackDao {
       artworkPath: row.stringOrNull('artwork_path'),
       artworkUrl: row.stringOrNull('artwork_url'),
       favorite: row.boolean('favorite'),
+      favoriteChangedAt: row.dateTimeOrNull('favorite_changed_at'),
       playCount: row.integer('play_count'),
       lastPlayedAt: row.dateTimeOrNull('last_played_at'),
       addedAt: row.dateTime('added_at'),

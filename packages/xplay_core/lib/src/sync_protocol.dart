@@ -198,7 +198,15 @@ abstract final class SyncMerge {
       remoteDeleted: remote.deleted,
     );
 
+    // Only explicit star changes can undo a star. Legacy rows have no
+    // such clock, so keep a star on either side until an explicit edit.
+    final changed = _laterOf(local.favoriteChangedAt, remote.favoriteChangedAt);
+    final favorite =
+        (local.favoriteChangedAt == changed && local.favorite) ||
+        (remote.favoriteChangedAt == changed && remote.favorite);
     return winner.copyWith(
+      favorite: favorite,
+      favoriteChangedAt: changed,
       playCount: mergedPlayCount,
       lastPlayedAt: mergedLastPlayed,
       updatedAt: winner.updatedAt,

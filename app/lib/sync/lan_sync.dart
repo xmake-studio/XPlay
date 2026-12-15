@@ -33,6 +33,10 @@ class LanPeerView {
   final String lastError;
 }
 
+typedef LanTransfer = ({
+  String title, bool sending, int bytes, int total, int speed,
+});
+
 /// Everything the settings screen needs to know about LAN sync at a glance.
 @immutable
 class LanSyncStatus {
@@ -42,6 +46,7 @@ class LanSyncStatus {
     required this.degraded,
     required this.port,
     required this.syncing,
+    required this.transfers,
     required this.peers,
   });
 
@@ -59,6 +64,7 @@ class LanSyncStatus {
 
   /// An exchange is in progress right now.
   final bool syncing;
+  final List<LanTransfer> transfers;
 
   final List<LanPeerView> peers;
 }
@@ -164,6 +170,40 @@ class LanSyncService extends ChangeNotifier {
   int _inFlight = 0;
   bool _running = false;
   bool _disposed = false;
+  int libraryRevision = 0;
+  final _transfers = <Object, LanTransfer>{};
+  final _pending = <(String, bool)>{};
+
+  void _changed() {
+    libraryRevision++;
+    if (!_disposed) notifyListeners();
+  }
+
+  Stream<List<int>> _measure(Stream<List<int>> source, String title,
+      int total, {required bool sending}) async* {
+    final key = Object();
+    final clock = Stopwatch()..start();
+    var bytes = 0;
+    var last = -150;
+    try {
+      await for (final chunk in source) {
+        bytes += chunk.length;
+        final ms = clock.elapsedMilliseconds;
+        if (ms - last >= 150 || bytes == total) {
+          last = ms;
+          _transfers[key] = (
+            title: title, sending: sending, bytes: bytes, total: total,
+            speed: bytes * 1000 ~/ (ms + 1),
+          );
+          if (!_disposed) notifyListeners();
+        }
+        yield chunk;
+      }
+    } finally {
+      _transfers.remove(key);
+      if (!_disposed) notifyListeners();
+    }
+  }
 
   /// The exchange endpoint's port, zero until bound. Discovery reads this on
   /// every announcement, which is why the server is bound before discovery
@@ -182,7 +222,8 @@ class LanSyncService extends ChangeNotifier {
       running: _running,
       degraded: degraded,
       port: port,
-      syncing: _inFlight > 0,
+      syncing: _inFlight > 0 || _transfers.isNotEmpty,
+      transfers: List.unmodifiable(_transfers.values),
       peers: [
         for (final peer in peers)
           LanPeerView(
@@ -337,7 +378,8 @@ class LanSyncService extends ChangeNotifier {
     var appliedTracks = 0;
     var appliedPlaylists = 0;
     var pages = 0;
-    final arrivedIds = <String>[];
+    final arrivedIds = <String>{};
+    final covers = <String>{};
 
     try {
       while (true) {
@@ -370,8 +412,9 @@ class LanSyncService extends ChangeNotifier {
           ).toJson(),
           'deviceName': _settings.value.deviceName,
           'protocol': lanProtocolVersion,
+          if (pages == 0 && _storage != null) 'covers': _tracks.artworkPaths().keys.toList(),
         };
-        final pull = await _exchange(peer, payload);
+        final pull = await _exchange(peer, payload, covers);
 
         _db.transaction(() {
           for (final track in pull.tracks) {
@@ -407,7 +450,8 @@ class LanSyncService extends ChangeNotifier {
       // peer over the LAN first (far faster than re-downloading from the source
       // provider); whatever no peer can supply falls back to the download
       // manager. Fire-and-forget so the exchange itself stays fast.
-      if (arrivedIds.isNotEmpty) unawaited(_deliverAudio(arrivedIds));
+      if (appliedTracks + appliedPlaylists > 0) _changed();
+      unawaited(_deliverAudio(arrivedIds, covers));
 
       log.info(
         _tag,
@@ -446,7 +490,7 @@ class LanSyncService extends ChangeNotifier {
     return rows.where((playlist) => playlist.id != Playlist.likedId).toList();
   }
 
-  Future<SyncPull> _exchange(LanPeer peer, Map<String, Object?> payload) async {
+  Future<SyncPull> _exchange(LanPeer peer, Map<String, Object?> payload, Set<String> covers) async {
     final url = Uri.parse(
       'http://${lanHostForUrl(peer.host)}:${peer.port}$lanSyncPath',
     );
@@ -462,6 +506,9 @@ class LanSyncService extends ChangeNotifier {
     }
     final decoded = jsonDecode(response.body);
     if (decoded is! Map) throw StateError('unreadable exchange response');
+    if (decoded['covers'] is List) {
+      covers.addAll((decoded['covers'] as List).whereType<String>());
+    }
     return SyncPull.fromJson(decoded.cast<String, Object?>());
   }
 
@@ -536,7 +583,7 @@ class LanSyncService extends ChangeNotifier {
         _journalOwnDirty();
         for (final track in push.tracks) {
           final local = _tracks.byId(track.id);
-          if (local == null || local.audio == null) arrived.add(track.id);
+          if (!track.deleted && local?.audio == null) arrived.add(track.id);
           _applyIncomingTrack(track);
         }
         for (final playlist in push.playlists) {
@@ -554,18 +601,25 @@ class LanSyncService extends ChangeNotifier {
       _respondJson(
         request.response,
         200,
-        SyncPull(
-          cursor: '${page.cursor}',
-          serverTime: DateTime.now().toUtc(),
-          tracks: page.tracks,
-          playlists: page.playlists,
-          hasMore: page.hasMore,
-        ).toJson(),
+        {
+          ...SyncPull(
+            cursor: '${page.cursor}',
+            serverTime: DateTime.now().toUtc(),
+            tracks: page.tracks,
+            playlists: page.playlists,
+            hasMore: page.hasMore,
+          ).toJson(),
+          if (body.containsKey('covers') && _storage != null)
+            'covers': _tracks.artworkPaths().keys.toList(),
+        },
       );
 
       // This device just gained tracks with no local audio. Answer first (the
       // peer is waiting on the page), then pull the files from whoever has them.
-      if (arrived.isNotEmpty) unawaited(_deliverAudio(arrived));
+      if (push.tracks.isNotEmpty || push.playlists.isNotEmpty) _changed();
+      final covers = body['covers'];
+      unawaited(_deliverAudio(arrived,
+          covers is List ? covers.whereType<String>().toSet() : <String>{}));
     } on Object catch (error, stackTrace) {
       log.error(_tag, 'request handling failed', error, stackTrace);
       try {
@@ -595,7 +649,7 @@ class LanSyncService extends ChangeNotifier {
   }
 
   void _journalOwnDirty() {
-    for (final track in _tracks.dirty(limit: _maxJournalTracks)) {
+    for (final track in _tracks.pendingLanTracks(_maxJournalTracks)) {
       _store.journalTrack(track);
     }
     for (final playlist in _playlists.dirty(limit: _maxJournalPlaylists)) {
@@ -620,17 +674,51 @@ class LanSyncService extends ChangeNotifier {
   /// from a peer on the LAN — far faster than re-downloading from the source
   /// provider. Whatever no peer can supply is handed to [onTracksArrived] so
   /// the download manager queues it the normal way.
-  Future<void> _deliverAudio(List<String> trackIds) async {
+  Future<void> _deliverAudio(Iterable<String> trackIds, Set<String> covers) async {
     final storage = _storage;
     if (storage == null) {
-      onTracksArrived?.call(trackIds);
+      if (trackIds.isNotEmpty) onTracksArrived?.call(trackIds.toList());
       return;
     }
     final unresolved = <String>[];
-    for (final id in trackIds) {
+    final audioIds = trackIds.toSet();
+    // Avoid hydrating every track (including tags) on every heartbeat.
+    final paths = covers.isEmpty ? const <String, String>{} : _tracks.artworkPaths();
+    for (final id in {...audioIds, ...covers}) {
+      if (_disposed || !_running) return;
+      final existing = paths[id];
+      if (!audioIds.contains(id) && existing != null &&
+          await File(storage.absolutePath(existing)).exists()) {
+        continue;
+      }
+      if (_disposed || !_running) return;
       final track = _tracks.byId(id);
-      if (track == null || track.deleted || track.isDownloaded) continue;
-      if (!await fetchAudioFromPeers(track)) unresolved.add(id);
+      if (track == null || track.deleted) continue;
+      final path = track.artworkPath;
+      if (covers.contains(id) &&
+          (path == null || !File(storage.absolutePath(path)).existsSync()) &&
+          _pending.add((id, true))) {
+        try {
+          for (final peer in _discovery.peers) {
+            if (await _fetchFile(peer, track, cover: true)) break;
+          }
+        } finally {
+          _pending.remove((id, true));
+        }
+      }
+      if (_disposed || !_running) return;
+      if (audioIds.contains(id) && !track.isDownloaded &&
+          _pending.add((id, false))) {
+        try {
+          final current = _tracks.byId(id);
+          if (current != null && !current.deleted && !current.isDownloaded &&
+              !await fetchAudioFromPeers(current)) {
+            unresolved.add(id);
+          }
+        } finally {
+          _pending.remove((id, false));
+        }
+      }
     }
     if (unresolved.isNotEmpty) onTracksArrived?.call(unresolved);
   }
@@ -641,37 +729,55 @@ class LanSyncService extends ChangeNotifier {
     if (_storage == null || track.isDownloaded) return false;
     for (final peer in _discovery.peers) {
       if (peer.deviceId == _settings.value.deviceId) continue;
-      if (await _fetchAudioFromPeer(peer, track)) return true;
+      if (await _fetchFile(peer, track, cover: false)) return true;
     }
     return false;
   }
 
-  Future<bool> _fetchAudioFromPeer(LanPeer peer, Track track) async {
+  Future<bool> _fetchFile(LanPeer peer, Track track, {required bool cover}) async {
     final storage = _storage;
     if (storage == null) return false;
     try {
       final url = Uri.parse(
         'http://${lanHostForUrl(peer.host)}:${peer.port}$lanFilePath',
       );
-      final response = await _http
-          .post(
-            url,
-            headers: {lanProtocolHeader: lanProtocolVersion},
-            body: jsonEncode({'trackId': track.id}),
-          )
-          .timeout(_fileTimeout);
-      // Anything but 200 (missing track, no file, refused) means this peer
-      // cannot help — move on to the next one.
-      if (response.statusCode != 200) return false;
-      final bytes = response.bodyBytes;
-      if (bytes.isEmpty) return false;
+      final request = http.Request('POST', url)
+        ..headers[lanProtocolHeader] = lanProtocolVersion
+        ..body = jsonEncode({'trackId': track.id, 'cover': cover});
+      final response = await _http.send(request).timeout(_fileTimeout);
+      final total = response.contentLength ?? 0;
+      if (response.statusCode != 200 || total <= 0) {
+        await response.stream.drain<void>().timeout(_fileTimeout);
+        return false;
+      }
+      final data = BytesBuilder(copy: false);
+      final title = cover ? 'Cover · ${track.title}' : track.title;
+      await for (final chunk in _measure(response.stream.timeout(_fileTimeout),
+          title, total, sending: false)) {
+        data.add(chunk);
+      }
+      if (_disposed || data.length != total) return false;
+      final bytes = data.takeBytes();
+      if (cover) {
+        final path = storage.artworkPathFor(track);
+        await storage.writeBytes(path, bytes);
+        if (_disposed) return false;
+        final current = _tracks.byId(track.id);
+        if (current == null || current.deleted) return false;
+        _tracks.attachLanFiles(current.copyWith(
+          artworkPath: path, updatedAt: current.updatedAt,
+        ));
+        _changed();
+        return true;
+      }
 
       // package:http hands back response headers as a plain map with lower-cased
       // keys, so they are read by index rather than through an HttpHeaders.
       String? header(String name) => response.headers[name];
-      final ext = header(lanAudioExtHeader);
+      final ext = header(lanAudioExtHeader) ?? 'bin';
+      if (!RegExp(r'^[a-zA-Z0-9]{1,12}$').hasMatch(ext)) return false;
       final relativePath =
-          storage.audioPathFor(track, (ext == null || ext.isEmpty) ? 'bin' : ext);
+          storage.audioPathFor(track, ext);
       await storage.writeBytes(relativePath, bytes);
 
       final audio = LocalAudio(
@@ -686,11 +792,11 @@ class LanSyncService extends ChangeNotifier {
         clipStart: _durationFromHeader(header(lanAudioClipStartHeader)),
         clipEnd: _durationFromHeader(header(lanAudioClipEndHeader)),
       );
-      final current = _tracks.byId(track.id) ?? track;
-      // Audio never travels in the sync payload, so recording it must not mark
-      // the row dirty — otherwise every peer would be told about a change that
-      // never crosses the wire.
-      _tracks.upsert(current.copyWith(audio: audio), dirty: false);
+      if (_disposed) return false;
+      final current = _tracks.byId(track.id);
+      if (current == null || current.deleted) return false;
+      _tracks.attachLanFiles(current.copyWith(audio: audio, updatedAt: current.updatedAt));
+      _changed();
       log.info(
         _tag,
         'received audio for "${track.title}" from ${peer.deviceName} over LAN '
@@ -698,7 +804,7 @@ class LanSyncService extends ChangeNotifier {
       );
       return true;
     } on Object catch (error) {
-      log.warn(_tag, 'could not fetch audio from ${peer.deviceName}: $error');
+      log.warn(_tag, 'could not fetch file from ${peer.deviceName}: $error');
       return false;
     }
   }
@@ -738,6 +844,22 @@ class LanSyncService extends ChangeNotifier {
         return;
       }
       final track = _tracks.byId(trackId);
+      if (body['cover'] == true) {
+        final path = track?.artworkPath;
+        if (track == null || track.deleted || path == null ||
+            !File(storage.absolutePath(path)).existsSync()) {
+          _respondJson(request.response, 404, {'error': 'no cover'});
+          return;
+        }
+        final file = File(storage.absolutePath(path));
+        final length = await file.length();
+        request.response.contentLength = length;
+        committed = true;
+        await request.response.addStream(_measure(file.openRead(),
+            'Cover · ${track.title}', length, sending: true));
+        await request.response.close();
+        return;
+      }
       final audio = track?.audio;
       if (track == null || track.deleted || audio == null || !storage.exists(audio)) {
         _respondJson(request.response, 404, {'error': 'no local file for this track'});
@@ -763,7 +885,8 @@ class LanSyncService extends ChangeNotifier {
       }
       response.contentLength = await file.length();
       committed = true;
-      await response.addStream(file.openRead());
+      await response.addStream(_measure(file.openRead(), track.title,
+          response.contentLength, sending: true));
       await response.close();
     } on Object catch (error, stackTrace) {
       log.error(_tag, 'file request handling failed', error, stackTrace);

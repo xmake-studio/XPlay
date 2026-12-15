@@ -103,7 +103,8 @@ final libraryChangedProvider = Provider<(int, int, int, int)>(
     ref.watch(libraryRevisionProvider),
     ref.watch(downloadManagerProvider).completions,
     ref.watch(downloadManagerProvider).enrichments,
-    ref.watch(browserBridgeProvider).arrivals,
+    ref.watch(browserBridgeProvider).arrivals +
+        ref.watch(lanSyncProvider.select((service) => service.libraryRevision)),
   ),
 );
 

@@ -5,6 +5,7 @@ import '../../core/formatting.dart';
 import '../../core/theme.dart';
 import '../../providers.dart';
 import '../../sync/lan_sync.dart';
+import '../../ui/widgets/lan_transfers.dart';
 
 /// Automatic LAN sync: finds other XPlay instances on the same network and
 /// keeps the libraries in step without a server in between.
@@ -108,6 +109,7 @@ class _LanSyncSectionState extends ConsumerState<LanSyncSection> {
             ],
           ),
 
+          const LanTransfers(),
           if (status.peers.isNotEmpty) ...[
             const SizedBox(height: XSpace.sm),
             for (final peer in status.peers) _PeerRow(peer: peer),

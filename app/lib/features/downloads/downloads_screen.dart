@@ -9,6 +9,7 @@ import '../../domain/download_job.dart';
 import '../../domain/source_attempt.dart';
 import '../../providers.dart';
 import '../../ui/navigation.dart';
+import '../../ui/widgets/lan_transfers.dart';
 import 'source_picker_sheet.dart';
 import 'wrong_matches_view.dart';
 
@@ -82,6 +83,11 @@ class DownloadsScreen extends ConsumerWidget {
             ],
           ),
         ),
+        if (!reviewing)
+          const Padding(
+            padding: EdgeInsets.symmetric(horizontal: XSpace.lg),
+            child: LanTransfers(),
+          ),
         Expanded(
           child: reviewing ? const WrongMatchesView() : const _QueueView(),
         ),

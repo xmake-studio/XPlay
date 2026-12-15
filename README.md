@@ -400,6 +400,12 @@ The exchange happens directly between the devices, so no third party sees your
 library on the way, and it never replaces server sync — run both and they
 converge on the same merge rules.
 
+Update both devices for LAN protocol v2. Stars now follow the most recent
+explicit star or unstar action. When neither copy has a star timestamp, a
+star on either copy is retained. Playback and file transfers cannot undo it.
+Missing track covers are copied even for songs already on disk. Settings
+shows the current file, percentage, average speed and ETA during transfers.
+
 Audio travels too, but only between devices that already hold it. A song that
 arrives on a device with no file for it is pulled from a neighbour over the same
 trusted link — far quicker than fetching it from YouTube or SoundCloud again.

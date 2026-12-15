@@ -123,7 +123,7 @@ void main() {
       expect(
         LanAnnounce.tryParse(utf8.encode(jsonEncode({
           'app': 'xplay',
-          'v': '2',
+          'v': '1',
           'type': 'announce',
           'deviceId': 'x',
         }))),
@@ -302,6 +302,37 @@ void main() {
       final remote = pair.envB.tracks.byId('doomed');
       expect(remote, isNotNull);
       expect(remote!.deleted, isTrue);
+    });
+
+    test('a newer play cannot undo a star or an explicit unstar', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+      const id = 'star-test';
+      pair.envA.addTrack(id: id);
+      pair.envA.tracks.setFavorite(id, favorite: true);
+      pair.envB.addTrack(id: id);
+      pair.envB.tracks.recordPlay(id);
+      await pair.serviceB.syncAllPeers();
+      final liked = pair.envB.tracks.byId(id)!;
+      expect(liked.favorite, isTrue);
+      expect(liked.favoriteChangedAt, isNotNull);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      pair.envA.tracks.setFavorite(id, favorite: false);
+      pair.envB.tracks.recordPlay(id);
+      await pair.serviceB.syncAllPeers();
+      expect(pair.envA.tracks.byId(id)!.favorite, isFalse);
+      expect(pair.envB.tracks.byId(id)!.favorite, isFalse);
+      expect(SyncMerge.track(liked.copyWith(favoriteChangedAt: null),
+          pair.envA.tracks.byId(id)!).favorite, isFalse);
+    });
+
+    test('server-clean tracks still reach a new LAN peer', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+      final track = pair.envA.addTrack(id: 'clean-star', favorite: true);
+      pair.envA.tracks.upsert(track, dirty: false);
+      await pair.serviceB.syncAllPeers();
+      expect(pair.envB.tracks.byId(track.id)!.favorite, isTrue);
     });
 
     test('play counts merge to the maximum', () async {
@@ -564,7 +595,17 @@ void main() {
           pair.envB.addTrack(id: 'song-a-01', title: 'LAN Song', downloaded: false);
       expect(trackB.isDownloaded, isFalse);
 
+      final progress = <LanTransfer>[];
+      pair.serviceB.addListener(() {
+        progress.addAll(pair.serviceB.status.transfers);
+      });
       final got = await pair.serviceB.fetchAudioFromPeers(trackB);
+      expect(progress.last.total, 1024);
+      expect(progress.last.bytes, 1024);
+      expect(progress.last.speed, greaterThan(0));
+      expect(pair.serviceB.status.transfers, isEmpty);
+      expect(pair.envB.tracks.byId(trackB.id)!.updatedAt, trackB.updatedAt);
+      expect(pair.envB.tracks.dirty().map((t) => t.id), contains(trackB.id));
       expect(got, isTrue, reason: 'A should be able to serve the file');
 
       final stored = pair.envB.tracks.byId('song-a-01');
@@ -584,6 +625,32 @@ void main() {
       expect(audio.sizeBytes, 1024);
     });
 
+    test('a cover added after sync reaches an already downloaded track', () async {
+      final pair = await _Pair.create(withStorage: true);
+      await pair.start();
+      const id = 'cover-test';
+      pair.envA.addTrack(id: id, downloaded: true, favorite: true);
+      pair.envB.addTrack(id: id, downloaded: true);
+      await pair.serviceA.syncAllPeers();
+      final source = pair.envA.tracks.byId(id)!;
+      expect(source.favorite, isTrue);
+      final path = pair.envA.storage.artworkPathFor(source);
+      await pair.envA.storage.writeBytes(path, [1, 2, 3]);
+      pair.envA.tracks.upsert(source.copyWith(
+        artworkPath: path, updatedAt: source.updatedAt,
+      ), dirty: false);
+      await pair.serviceB.syncAllPeers();
+      await pair.envB.waitFor(
+        () => pair.envB.tracks.byId(id)?.artworkPath != null,
+        describe: 'B to receive a cover',
+      );
+      final target = pair.envB.tracks.byId(id)!;
+      expect(target.updatedAt, source.updatedAt);
+      expect(target.favorite, isTrue);
+      expect(await File(pair.envB.storage.absolutePath(target.artworkPath!))
+          .readAsBytes(), [1, 2, 3]);
+    });
+
     test('a track no peer has a file for stays undownloaded', () async {
       final pair = await _Pair.create(withStorage: true);
       await pair.start();
@@ -593,7 +660,12 @@ void main() {
       final trackB =
           pair.envB.addTrack(id: 'no-file-01', title: 'No File', downloaded: false);
 
+      final progress = <LanTransfer>[];
+      pair.serviceB.addListener(() {
+        progress.addAll(pair.serviceB.status.transfers);
+      });
       final got = await pair.serviceB.fetchAudioFromPeers(trackB);
+      expect(progress, isEmpty);
       expect(got, isFalse);
       expect(pair.envB.tracks.byId('no-file-01')!.isDownloaded, isFalse);
     });

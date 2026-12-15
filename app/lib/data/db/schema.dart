@@ -672,5 +672,9 @@ abstract final class Schema {
       )
       ''',
     ],
+    // v11: stars have their own clock, independent of plays and downloads.
+    [
+      'ALTER TABLE tracks ADD COLUMN favorite_changed_at TEXT',
+    ],
   ];
 }

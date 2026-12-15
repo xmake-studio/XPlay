@@ -265,6 +265,7 @@ class Track {
     this.artworkPath,
     this.artworkUrl,
     this.favorite = false,
+    this.favoriteChangedAt,
     this.playCount = 0,
     this.lastPlayedAt,
     this.deleted = false,
@@ -302,6 +303,7 @@ class Track {
   final String? artworkUrl;
 
   final bool favorite;
+  final DateTime? favoriteChangedAt;
   final int playCount;
   final DateTime? lastPlayedAt;
 
@@ -339,6 +341,7 @@ class Track {
     Object? artworkPath = _unset,
     Object? artworkUrl = _unset,
     bool? favorite,
+    DateTime? favoriteChangedAt,
     int? playCount,
     Object? lastPlayedAt = _unset,
     bool? deleted,
@@ -367,6 +370,7 @@ class Track {
         artworkUrl:
             artworkUrl == _unset ? this.artworkUrl : artworkUrl as String?,
         favorite: favorite ?? this.favorite,
+        favoriteChangedAt: favoriteChangedAt ?? this.favoriteChangedAt,
         playCount: playCount ?? this.playCount,
         lastPlayedAt: lastPlayedAt == _unset
             ? this.lastPlayedAt
@@ -395,6 +399,8 @@ class Track {
         if (source != null) 'source': source!.toJson(),
         if (artworkUrl != null) 'artworkUrl': artworkUrl,
         'favorite': favorite,
+        if (favoriteChangedAt != null)
+          'favoriteChangedAt': favoriteChangedAt!.toUtc().toIso8601String(),
         'playCount': playCount,
         if (lastPlayedAt != null)
           'lastPlayedAt': lastPlayedAt!.toUtc().toIso8601String(),
@@ -429,6 +435,9 @@ class Track {
                 (json['source']! as Map).cast<String, Object?>(),
               ),
         artworkUrl: json['artworkUrl'] as String?,
+        favoriteChangedAt: DateTime.tryParse(
+          json['favoriteChangedAt'] as String? ?? '',
+        )?.toUtc(),
         favorite: json['favorite'] as bool? ?? false,
         playCount: (json['playCount'] as num?)?.toInt() ?? 0,
         lastPlayedAt: json['lastPlayedAt'] == null
