@@ -104,6 +104,7 @@ class AppSettings {
     this.syncUsername,
     this.syncToken,
     this.allowInsecureSync = false,
+    this.lanSyncEnabled = true,
     this.deviceName = 'XPlay',
     this.spotifyClientId,
     this.spotifyClientSecret,
@@ -169,6 +170,15 @@ class AppSettings {
 
   /// Opt-in to sending credentials over plain http, for trusted LANs.
   final bool allowInsecureSync;
+
+  /// Whether XPlay announces itself on the local network and exchanges library
+  /// changes directly with other running XPlay instances.
+  ///
+  /// On by default: the exchange is metadata-only, restricted to private
+  /// addresses, and only ever happens between devices that announced each
+  /// other. The toggle is for the one situation where that is not wanted —
+  /// a shared or untrusted network.
+  final bool lanSyncEnabled;
 
   /// Spotify app credentials from the user's own developer dashboard.
   ///
@@ -326,6 +336,8 @@ class AppSettings {
     Object? syncUsername = _unset,
     Object? syncToken = _unset,
     bool? allowInsecureSync,
+    bool? lanSyncEnabled,
+    String? deviceId,
     String? deviceName,
     Object? spotifyClientId = _unset,
     Object? spotifyClientSecret = _unset,
@@ -343,7 +355,7 @@ class AppSettings {
     Set<String>? disabledSources,
   }) =>
       AppSettings(
-        deviceId: deviceId,
+        deviceId: deviceId ?? this.deviceId,
         deviceName: deviceName ?? this.deviceName,
         volume: volume ?? this.volume,
         volumeRangeDb: volumeRangeDb ?? this.volumeRangeDb,
@@ -370,6 +382,7 @@ class AppSettings {
             syncUsername == _unset ? this.syncUsername : syncUsername as String?,
         syncToken: syncToken == _unset ? this.syncToken : syncToken as String?,
         allowInsecureSync: allowInsecureSync ?? this.allowInsecureSync,
+        lanSyncEnabled: lanSyncEnabled ?? this.lanSyncEnabled,
         spotifyClientId: spotifyClientId == _unset
             ? this.spotifyClientId
             : spotifyClientId as String?,
@@ -421,6 +434,7 @@ class AppSettings {
         if (syncUsername != null) 'syncUsername': syncUsername,
         if (syncToken != null) 'syncToken': syncToken,
         'allowInsecureSync': allowInsecureSync,
+        'lanSyncEnabled': lanSyncEnabled,
         if (spotifyClientId != null) 'spotifyClientId': spotifyClientId,
         if (spotifyClientSecret != null)
           'spotifyClientSecret': spotifyClientSecret,
@@ -477,6 +491,7 @@ class AppSettings {
         syncUsername: json['syncUsername'] as String?,
         syncToken: json['syncToken'] as String?,
         allowInsecureSync: json['allowInsecureSync'] as bool? ?? false,
+        lanSyncEnabled: json['lanSyncEnabled'] as bool? ?? true,
         spotifyClientId: json['spotifyClientId'] as String?,
         spotifyClientSecret: json['spotifyClientSecret'] as String?,
         spotifyRefreshToken: json['spotifyRefreshToken'] as String?,

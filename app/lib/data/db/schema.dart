@@ -603,5 +603,74 @@ abstract final class Schema {
         ON source_attempts (track_id) WHERE permanent = 1
       ''',
     ],
+
+    // ---- v10: automatic syncing over the local network --------------------
+    //
+    // Two XPlay instances on the same network exchange library changes
+    // directly, with no server in between. That needs somewhere to keep what
+    // each peer has already been given and what it still owes, which the
+    // library tables cannot hold: the `dirty` flag belongs to the server sync,
+    // and a second device's changes must not mark this device's rows dirty.
+    //
+    // The journal mirrors the server's own journal: one row per track or
+    // playlist, holding the full sync payload plus a monotonically increasing
+    // `seq`. A peer sends its cursor (the highest seq it has consumed); this
+    // device answers with every journal row above it. Rows are journalled only
+    // when they actually change, so a peer re-sending an unchanged row never
+    // triggers a broadcast back — which is what keeps the exchange from
+    // echoing between devices forever.
+    //
+    // No foreign keys to `tracks`/`playlists`: the journal deliberately
+    // outlives the rows it describes, because tombstones have to reach peers
+    // even after this device has purged the row.
+    //
+    // Local, like everything else prefixed `lan_`: the journal, the peer
+    // cursors and the counters are this device's record of the exchanges it
+    // has had, and a fresh install starts empty and rebuilds from its peers.
+    [
+      '''
+      CREATE TABLE lan_journal_tracks (
+        id         TEXT PRIMARY KEY,
+        payload    TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        seq        INTEGER NOT NULL
+      )
+      ''',
+      // Every pull asks for "everything above seq N", in order.
+      'CREATE INDEX idx_lan_journal_tracks_seq ON lan_journal_tracks (seq)',
+      '''
+      CREATE TABLE lan_journal_playlists (
+        id         TEXT PRIMARY KEY,
+        payload    TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        seq        INTEGER NOT NULL
+      )
+      ''',
+      'CREATE INDEX idx_lan_journal_playlists_seq ON lan_journal_playlists (seq)',
+      // One shared counter, so a track and a playlist journaled in the same
+      // exchange come out in one ordered stream a single cursor can page
+      // through.
+      '''
+      CREATE TABLE lan_counter (
+        id  INTEGER PRIMARY KEY CHECK (id = 1),
+        seq INTEGER NOT NULL DEFAULT 0
+      )
+      ''',
+      // Per peer: where their journal left off for us (synced_seq), the point
+      // up to which we have already handed them our changes (pushed_before),
+      // and what the last exchange said. Persisted, because a device that
+      // restarts should not re-send its whole library to a peer it has
+      // already synced with.
+      '''
+      CREATE TABLE lan_peer_state (
+        device_id      TEXT PRIMARY KEY,
+        device_name    TEXT NOT NULL DEFAULT '',
+        synced_seq     INTEGER NOT NULL DEFAULT 0,
+        pushed_before  TEXT,
+        last_synced_at TEXT,
+        last_error     TEXT NOT NULL DEFAULT ''
+      )
+      ''',
+    ],
   ];
 }

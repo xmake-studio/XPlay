@@ -382,6 +382,33 @@ only ever matches on its id, because a guess is not enough to remove a song on.
 Audio files are not in the archive, for the same reason they never reach the
 server. Anything new arrives ready to download.
 
+### Auto-sync across the local network
+
+With no server in sight, XPlay can still keep several devices in step on its
+own. Every running instance announces itself on the local network and listens
+for the others; when it finds one, the two exchange everything that changed
+since they last met — the same tracks, stars, play counts and playlists the
+server carries, merged by the same rules. There is nothing to set up: it is on
+by default, and *Settings → LAN sync* shows who is connected and offers a
+manual *Sync now*.
+
+The exchange happens directly between the devices, so no third party sees your
+library on the way, and it never replaces server sync — run both and they
+converge on the same merge rules.
+
+Audio travels too, but only between devices that already hold it. A song that
+arrives on a device with no file for it is pulled from a neighbour over the same
+trusted link — far quicker than fetching it from YouTube or SoundCloud again.
+Only when no peer can supply the bytes does the song fall back to being ready to
+download, exactly as before.
+
+The trust is the network's, and that is the honest limit. Exchanges are refused
+unless they come from a private or loopback address, but anything on your local
+network that speaks the protocol can offer a library, and the connection is not
+encrypted or authenticated the way the server's is. Treat the LAN as a trusted
+zone — a home network, not a café. The protection is that devices outside your
+network cannot reach the port at all.
+
 ---
 
 ## Importing

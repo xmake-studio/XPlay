@@ -28,6 +28,7 @@ import 'playback/media_kit_engine.dart';
 import 'playback/player_controller.dart';
 import 'sources/match_audit.dart';
 import 'sources/source_registry.dart';
+import 'sync/lan_sync.dart';
 import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
 
@@ -55,6 +56,7 @@ class AppServices {
     required this.bridge,
     required this.sync,
     required this.archive,
+    required this.lanSync,
     required this.relocator,
   });
 
@@ -78,6 +80,7 @@ class AppServices {
     required SyncService sync,
     MediaControlsBinder? mediaControls,
     BrowserBridge? bridge,
+    LanSyncService? lanSync,
   }) {
     // The same wiring `boot` does, because a screen test that imports an
     // archive is testing exactly the path this callback completes.
@@ -124,6 +127,16 @@ class AppServices {
           ),
       sync: sync,
       archive: archive,
+      // Built but not started: a screen test must not open sockets by
+      // accident. A test that wants LAN sync injects its own instance, with
+      // discovery pointed at loopback.
+      lanSync: lanSync ??
+          LanSyncService(
+            database: database,
+            tracks: TrackDao(database),
+            playlists: PlaylistDao(database),
+            settings: settings,
+          ),
       relocator: LibraryRelocator(
         storage: storage,
         settings: settings,
@@ -167,6 +180,11 @@ class AppServices {
   /// The same library in a zip, for syncing by hand between two devices that
   /// share no server.
   final LibraryArchive archive;
+
+  /// Keeps the library in step with other XPlay instances on the local
+  /// network, without a server in between. Metadata only; audio never crosses
+  /// the wire.
+  final LanSyncService lanSync;
 
   /// Moves the library folder to another place on disk.
   final LibraryRelocator relocator;
@@ -305,6 +323,13 @@ class AppServices {
       playlists: playlists,
       settings: settings,
     );
+    final lanSync = LanSyncService(
+      database: database,
+      tracks: tracks,
+      playlists: playlists,
+      settings: settings,
+      storage: storage,
+    );
 
     // Neither a pull nor an archive carries audio, so both hand the queue the
     // songs they brought in. Without this the whole point of syncing a second
@@ -312,6 +337,12 @@ class AppServices {
     // file and nothing was going to fetch one.
     sync.onTracksArrived = downloadManager.queueMissing;
     archive.onTracksArrived = downloadManager.queueMissing;
+    lanSync.onTracksArrived = downloadManager.queueMissing;
+
+    // Announces on the LAN and answers peers. Not on the critical path past
+    // this point: a taken port or a refused bind is logged and LAN sync simply
+    // stays off, never a reason the app fails to open.
+    lanSync.start();
 
     // Startup housekeeping. None of it is allowed to prevent the app opening,
     // so failures are logged and swallowed.
@@ -377,6 +408,7 @@ class AppServices {
       bridge: bridge,
       sync: sync,
       archive: archive,
+      lanSync: lanSync,
       relocator: LibraryRelocator(
         storage: storage,
         settings: settings,
@@ -392,6 +424,7 @@ class AppServices {
     settings.flush();
     relocator.dispose();
     await mediaControls.stop();
+    lanSync.dispose();
     sync.dispose();
     bridge.dispose();
     imports.close();

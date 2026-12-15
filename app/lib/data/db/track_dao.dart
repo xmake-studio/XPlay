@@ -751,6 +751,21 @@ class TrackDao {
         ),
       );
 
+  /// Dirty tracks newer than [since], oldest first.
+  ///
+  /// The LAN sync's push counterpart to [dirty]: a peer keeps a watermark of
+  /// what it has already handed over, so this asks for "everything I changed
+  /// since that point" instead of re-sending the whole dirty set every round.
+  /// ISO-8601 UTC strings sort correctly as text, the same ordering [dirty]
+  /// relies on.
+  List<Track> dirtySince(DateTime since, {int limit = 500}) => _hydrate(
+        _raw.select(
+          'SELECT * FROM tracks WHERE dirty = 1 AND updated_at > ? '
+          'ORDER BY updated_at LIMIT ?',
+          [sqlTime(since), limit],
+        ),
+      );
+
   void clearDirty(Iterable<String> ids) {
     final list = ids.toList();
     if (list.isEmpty) return;

@@ -15,6 +15,7 @@ import 'playback/loudness_service.dart';
 import 'playback/player_controller.dart';
 import 'sources/match_audit.dart';
 import 'sources/source_registry.dart';
+import 'sync/lan_sync.dart';
 import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
 
@@ -301,6 +302,11 @@ final syncServiceProvider = ChangeNotifierProvider<SyncService>(
 /// Export and import of the library as a zip, for syncing by hand.
 final libraryArchiveProvider = Provider<LibraryArchive>(
   (ref) => ref.watch(servicesProvider).archive,
+);
+
+/// LAN sync: discovery plus the per-peer exchange endpoint.
+final lanSyncProvider = ChangeNotifierProvider<LanSyncService>(
+  (ref) => ref.watch(servicesProvider).lanSync,
 );
 
 /// The id of whatever is playing, and nothing else about it.

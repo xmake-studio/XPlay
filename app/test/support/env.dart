@@ -22,6 +22,7 @@ import 'package:xplay/imports/import_service.dart';
 import 'package:xplay/playback/player_controller.dart';
 import 'package:xplay/sources/source_registry.dart';
 import 'package:xplay/sources/track_source.dart';
+import 'package:xplay/sync/lan_sync.dart';
 import 'package:xplay/sync/sync_service.dart';
 import 'package:xplay_core/xplay_core.dart';
 
@@ -85,6 +86,7 @@ class TestEnv {
   PlayerController? _player;
   AppServices? _services;
   SyncService? _sync;
+  LanSyncService? _lanSync;
   ImportService? _imports;
 
   /// The service container the widget layer reads everything through.
@@ -103,9 +105,21 @@ class TestEnv {
         downloadManager: downloads,
         imports: imports,
         sync: sync,
+        lanSync: lanSync,
       );
 
   SyncService get sync => _sync ??= SyncService(
+        database: database,
+        tracks: tracks,
+        playlists: playlists,
+        settings: settings,
+      );
+
+  /// LAN sync, built lazily and never started by the getter alone, so a widget
+  /// test that never asks for it opens no sockets. A test that wants real LAN
+  /// exchange injects its own instance with discovery pointed at loopback — see
+  /// test/lan_sync_test.dart.
+  LanSyncService get lanSync => _lanSync ??= LanSyncService(
         database: database,
         tracks: tracks,
         playlists: playlists,
@@ -422,6 +436,7 @@ class TestEnv {
     downloads.pause();
     downloads.dispose();
     _sync?.dispose();
+    _lanSync?.dispose();
     _imports?.close();
     _player?.dispose();
     await _engine?.dispose();

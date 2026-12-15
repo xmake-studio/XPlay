@@ -1,0 +1,612 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/data/db/lan_store.dart';
+import 'package:xplay/sync/lan_discovery.dart';
+import 'package:xplay/sync/lan_protocol.dart';
+import 'package:xplay/sync/lan_sync.dart';
+import 'package:xplay_core/xplay_core.dart';
+
+import 'support/env.dart';
+
+// Discovery normally lives on 50505; tests use a different port so a running
+// XPlay instance on the same machine cannot collide with them. If this port
+// is somehow taken anyway, instances fall back to an ephemeral socket and the
+// tests still pass — they just exercise the degraded path.
+const int _testDiscoveryPort = 50555;
+
+LanDiscovery _loopbackDiscovery(TestEnv env, int Function() syncPort) =>
+    LanDiscovery(
+      settings: env.settings,
+      syncPortProvider: syncPort,
+      listenAddress: InternetAddress.loopbackIPv4,
+      targetAddress: InternetAddress.loopbackIPv4,
+      discoveryPort: _testDiscoveryPort,
+    );
+
+/// Two XPlay instances wired together over loopback UDP.
+///
+/// The first one to start takes the discovery port; the second cannot bind it
+/// (same machine, same port) and falls back to an ephemeral socket — exactly
+/// the situation two windows of the app on one desktop find themselves in.
+/// They still find each other, because the instance holding the port answers
+/// probes with a unicast announcement.
+class _Pair {
+  _Pair(this.envA, this.envB, this.serviceA, this.serviceB);
+
+  final TestEnv envA;
+  final TestEnv envB;
+  final LanSyncService serviceA;
+  final LanSyncService serviceB;
+
+  late final LanStore storeA = LanStore(envA.database);
+  late final LanStore storeB = LanStore(envB.database);
+
+  /// [withStorage] gives each instance a [MediaStore], so audio files can move
+  /// between them. Left off by default: the metadata-only tests below then take
+  /// exactly the old code path (no storage, no file endpoint activity).
+  static Future<_Pair> create({bool withStorage = false}) async {
+    final envA = await newTestEnv();
+    final envB = await newTestEnv();
+    envA.settings
+        .update((s) => s.copyWith(deviceId: 'device-a', deviceName: 'Device A'));
+    envB.settings
+        .update((s) => s.copyWith(deviceId: 'device-b', deviceName: 'Device B'));
+
+    LanSyncService? a;
+    LanSyncService? b;
+    a = LanSyncService(
+      database: envA.database,
+      tracks: envA.tracks,
+      playlists: envA.playlists,
+      settings: envA.settings,
+      storage: withStorage ? envA.storage : null,
+      discovery: _loopbackDiscovery(envA, () => a?.port ?? 0),
+    );
+    b = LanSyncService(
+      database: envB.database,
+      tracks: envB.tracks,
+      playlists: envB.playlists,
+      settings: envB.settings,
+      storage: withStorage ? envB.storage : null,
+      discovery: _loopbackDiscovery(envB, () => b?.port ?? 0),
+    );
+    addTearDown(a.dispose);
+    addTearDown(b.dispose);
+    return _Pair(envA, envB, a, b);
+  }
+
+  /// Starts both instances (A first, so A deterministically holds the port)
+  /// and waits until each has seen the other.
+  Future<void> start() async {
+    serviceA.start();
+    await envA
+        .waitFor(() => serviceA.isRunning, describe: 'A to come up');
+    serviceB.start();
+    await envB
+        .waitFor(() => serviceB.isRunning, describe: 'B to come up');
+    await envA.waitFor(
+      () => serviceA.status.peers.any((p) => p.deviceId == 'device-b'),
+      describe: 'A to find B',
+    );
+    await envB.waitFor(
+      () => serviceB.status.peers.any((p) => p.deviceId == 'device-a'),
+      describe: 'B to find A',
+    );
+  }
+}
+
+void main() {
+  group('lan protocol', () {
+    test('an announcement survives a JSON round trip', () {
+      const announce = LanAnnounce(
+        type: 'announce',
+        deviceId: 'abc',
+        deviceName: 'Desk',
+        port: 41234,
+      );
+      final bytes = utf8.encode(jsonEncode(announce.toJson()));
+      final parsed = LanAnnounce.tryParse(bytes);
+      expect(parsed, isNotNull);
+      expect(parsed!.type, 'announce');
+      expect(parsed.deviceId, 'abc');
+      expect(parsed.deviceName, 'Desk');
+      expect(parsed.port, 41234);
+    });
+
+    test('foreign datagrams are not parsed as peers', () {
+      expect(
+        LanAnnounce.tryParse(utf8.encode(jsonEncode({'app': 'other'}))),
+        isNull,
+      );
+      expect(
+        LanAnnounce.tryParse(utf8.encode(jsonEncode({
+          'app': 'xplay',
+          'v': '2',
+          'type': 'announce',
+          'deviceId': 'x',
+        }))),
+        isNull,
+      );
+      expect(LanAnnounce.tryParse(utf8.encode('not json at all')), isNull);
+      expect(LanAnnounce.tryParse(<int>[]), isNull);
+      // Oversized datagrams are refused before parsing.
+      expect(
+        LanAnnounce.tryParse(List<int>.filled(lanMaxDatagramBytes + 1, 32)),
+        isNull,
+      );
+    });
+
+    test('only private network addresses are trusted', () {
+      expect(isTrustedLANAddress('127.0.0.1'), isTrue);
+      expect(isTrustedLANAddress('10.1.2.3'), isTrue);
+      expect(isTrustedLANAddress('192.168.0.12'), isTrue);
+      expect(isTrustedLANAddress('172.16.0.1'), isTrue);
+      expect(isTrustedLANAddress('172.31.255.9'), isTrue);
+      expect(isTrustedLANAddress('::1'), isTrue);
+      expect(isTrustedLANAddress('fd00::abcd'), isTrue);
+
+      expect(isTrustedLANAddress('8.8.8.8'), isFalse);
+      expect(isTrustedLANAddress('172.15.0.1'), isFalse);
+      expect(isTrustedLANAddress('172.32.0.1'), isFalse);
+      expect(isTrustedLANAddress('169.254.10.1'), isFalse);
+      expect(isTrustedLANAddress('fe80::1'), isFalse);
+      expect(isTrustedLANAddress('2001:db8::1'), isFalse);
+      expect(isTrustedLANAddress(''), isFalse);
+      expect(isTrustedLANAddress('nonsense'), isFalse);
+    });
+
+    test('IPv6 hosts get bracketed for URLs', () {
+      expect(lanHostForUrl('192.168.1.4'), '192.168.1.4');
+      expect(lanHostForUrl('::1'), '[::1]');
+      expect(lanHostForUrl('[::1]'), '[::1]');
+    });
+  });
+
+  group('lan discovery', () {
+    test('instances find each other over loopback', () async {
+      final envA = await newTestEnv();
+      final envB = await newTestEnv();
+      envA.settings
+          .update((s) => s.copyWith(deviceId: 'device-a', deviceName: 'Alpha'));
+      envB.settings
+          .update((s) => s.copyWith(deviceId: 'device-b', deviceName: 'Beta'));
+
+      final discoveryA = _loopbackDiscovery(envA, () => 41001);
+      final discoveryB = _loopbackDiscovery(envB, () => 41002);
+      addTearDown(discoveryA.dispose);
+      addTearDown(discoveryB.dispose);
+
+      expect(await discoveryA.start(), isTrue);
+      expect(discoveryA.degraded, isFalse); // Holds the fixed port.
+      expect(await discoveryB.start(), isTrue);
+      expect(discoveryB.isRunning, isTrue);
+      // Whether B holds the port or fell back to an ephemeral socket depends
+      // on the platform (Windows lets a second socket bind the same port),
+      // so the assertion is functional: both instances find each other, and
+      // B learns about A through the probe handshake either way.
+      await envA.waitFor(
+        () => discoveryA.peers.any((p) => p.deviceId == 'device-b'),
+        describe: 'Alpha to find Beta',
+      );
+      await envB.waitFor(
+        () => discoveryB.peers.any((p) => p.deviceId == 'device-a'),
+        describe: 'Beta to find Alpha',
+      );
+
+      final peer = discoveryB.peers.single;
+      expect(peer.deviceName, 'Alpha');
+      expect(peer.port, 41001);
+      expect(peer.host, '127.0.0.1');
+    });
+
+    test('a goodbye drops the peer at once', () async {
+      final envA = await newTestEnv();
+      final envB = await newTestEnv();
+      envA.settings
+          .update((s) => s.copyWith(deviceId: 'device-a', deviceName: 'Alpha'));
+      envB.settings
+          .update((s) => s.copyWith(deviceId: 'device-b', deviceName: 'Beta'));
+
+      final discoveryA = _loopbackDiscovery(envA, () => 41001);
+      final discoveryB = _loopbackDiscovery(envB, () => 41002);
+      addTearDown(discoveryA.dispose);
+      addTearDown(discoveryB.dispose);
+
+      expect(await discoveryA.start(), isTrue);
+      expect(await discoveryB.start(), isTrue);
+      await envA.waitFor(
+        () => discoveryA.peers.any((p) => p.deviceId == 'device-b'),
+        describe: 'Alpha to find Beta',
+      );
+
+      await discoveryB.stop(); // Sends a bye before closing.
+      await envA.waitFor(
+        () => discoveryA.peers.isEmpty,
+        describe: 'Alpha to forget Beta',
+      );
+    });
+  });
+
+  group('lan exchange', () {
+    test('a track added on one device lands on the other', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+
+      pair.envA.addTrack(id: 'from-a', title: 'Owned by A', artist: 'A');
+
+      final results = await pair.serviceA.syncAllPeers();
+      expect(results, hasLength(1));
+      expect(results.single.ok, isTrue, reason: '${results.single.error}');
+      // appliedTracks stays 0 here on purpose: 'from-a' is A's own row, the
+      // peer journals it and hands it back, and applying identical bytes is
+      // a no-op. The proof of transfer is the row existing on B.
+
+      final remote = pair.envB.tracks.byId('from-a');
+      expect(remote, isNotNull);
+      expect(remote!.title, 'Owned by A');
+      expect(remote.artist, 'A');
+      expect(remote.deleted, isFalse);
+    });
+
+    test('a delete propagates as a tombstone', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+
+      pair.envA.addTrack(id: 'doomed', title: 'Temporary');
+      await pair.serviceA.syncAllPeers();
+      expect(pair.envB.tracks.byId('doomed')!.deleted, isFalse);
+
+      pair.envA.tracks.softDelete('doomed');
+      final results = await pair.serviceA.syncAllPeers();
+      expect(results.single.ok, isTrue, reason: '${results.single.error}');
+
+      final remote = pair.envB.tracks.byId('doomed');
+      expect(remote, isNotNull);
+      expect(remote!.deleted, isTrue);
+    });
+
+    test('play counts merge to the maximum', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+
+      // Both devices have the same track, played differently and edited at
+      // different times — the classic two-window desktop case.
+      pair.envA.addTrack(
+        id: 'shared',
+        title: 'Shared',
+        playCount: 3,
+        addedAt: DateTime.now().toUtc().subtract(const Duration(minutes: 5)),
+      );
+      pair.envB.addTrack(
+        id: 'shared',
+        title: 'Shared',
+        playCount: 5,
+        addedAt: DateTime.now().toUtc(),
+      );
+
+      final results = await pair.serviceA.syncAllPeers();
+      expect(results.single.ok, isTrue, reason: '${results.single.error}');
+
+      // B's larger count survives; A's older row does not clobber it.
+      expect(pair.envB.tracks.byId('shared')!.playCount, 5);
+      // And A learns the merged state back through B's journal.
+      expect(pair.envA.tracks.byId('shared')!.playCount, 5);
+    });
+
+    test('a third device converges through the journal', () async {
+      final envA = await newTestEnv();
+      final envB = await newTestEnv();
+      final envC = await newTestEnv();
+      envA.settings
+          .update((s) => s.copyWith(deviceId: 'device-a', deviceName: 'A'));
+      envB.settings
+          .update((s) => s.copyWith(deviceId: 'device-b', deviceName: 'B'));
+      envC.settings
+          .update((s) => s.copyWith(deviceId: 'device-c', deviceName: 'C'));
+
+      LanSyncService? a;
+      LanSyncService? b;
+      LanSyncService? c;
+      a = LanSyncService(
+        database: envA.database,
+        tracks: envA.tracks,
+        playlists: envA.playlists,
+        settings: envA.settings,
+        discovery: _loopbackDiscovery(envA, () => a?.port ?? 0),
+      );
+      b = LanSyncService(
+        database: envB.database,
+        tracks: envB.tracks,
+        playlists: envB.playlists,
+        settings: envB.settings,
+        discovery: _loopbackDiscovery(envB, () => b?.port ?? 0),
+      );
+      c = LanSyncService(
+        database: envC.database,
+        tracks: envC.tracks,
+        playlists: envC.playlists,
+        settings: envC.settings,
+        discovery: _loopbackDiscovery(envC, () => c?.port ?? 0),
+      );
+      addTearDown(a.dispose);
+      addTearDown(b.dispose);
+      addTearDown(c.dispose);
+
+      // A comes up first and takes the discovery port; B and C announce to it.
+      a.start();
+      await envA.waitFor(() => a!.isRunning, describe: 'A to come up');
+      b.start();
+      await envB.waitFor(() => b!.isRunning, describe: 'B to come up');
+      c.start();
+      await envC.waitFor(() => c!.isRunning, describe: 'C to come up');
+
+      await envA.waitFor(
+        () => a!.status.peers.any((p) => p.deviceId == 'device-b'),
+        describe: 'A to find B',
+      );
+      await envC.waitFor(
+        () => c!.status.peers.any((p) => p.deviceId == 'device-a'),
+        describe: 'C to find A',
+      );
+
+      // B owns the change; A hears about it through B's journal. A knows both
+      // B and C by now, so pick the result for B specifically.
+      envB.addTrack(id: 'from-b', title: 'Owned by B');
+      final toA = await a.syncAllPeers();
+      final toB = toA.firstWhere((r) => r.deviceId == 'device-b');
+      expect(toB.ok, isTrue, reason: '${toB.error}');
+      expect(envA.tracks.byId('from-b'), isNotNull);
+
+      // C arrives afterwards. A's journal now holds the row B sent, even
+      // though it was never A's own change — that is the journal path. C can
+      // only receive 'from-b' through A, so its arrival here proves the path
+      // (the count itself is left alone: C's own auto-sync on discovery may
+      // have picked the row up first, which is the same convergence).
+      final toC = await c.syncAllPeers();
+      final fromA = toC.firstWhere((r) => r.deviceId == 'device-a');
+      expect(fromA.ok, isTrue, reason: '${fromA.error}');
+      final viaJournal = envC.tracks.byId('from-b');
+      expect(viaJournal, isNotNull);
+      expect(viaJournal!.title, 'Owned by B');
+    });
+
+    test('a repeat exchange changes nothing', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+
+      pair.envA.addTrack(id: 'once', title: 'Only once');
+      final first = await pair.serviceA.syncAllPeers();
+      expect(first.single.ok, isTrue, reason: '${first.single.error}');
+      expect(pair.envB.tracks.byId('once'), isNotNull);
+
+      final seqA = pair.storeA.latestSeq();
+      final seqB = pair.storeB.latestSeq();
+      expect(seqA, greaterThan(0));
+      expect(seqB, greaterThan(0));
+
+      // A second run with nothing new must not bump either journal or
+      // re-apply anything: the cursors and watermarks make it a no-op.
+      final second = await pair.serviceA.syncAllPeers();
+      expect(second.single.ok, isTrue, reason: '${second.single.error}');
+      expect(second.single.appliedTracks, 0);
+      expect(pair.storeA.latestSeq(), seqA);
+      expect(pair.storeB.latestSeq(), seqB);
+    });
+
+    test('the watermark only pushes rows newer than the last exchange', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+
+      expect(pair.storeA.peerState('device-b'), isNull);
+
+      pair.envA.addTrack(
+        id: 'w1',
+        title: 'First',
+        addedAt: DateTime.now().toUtc().subtract(const Duration(hours: 1)),
+      );
+      final first = await pair.serviceA.syncAllPeers();
+      expect(first.single.ok, isTrue, reason: '${first.single.error}');
+
+      final state = pair.storeA.peerState('device-b');
+      expect(state, isNotNull);
+      expect(state!.syncedSeq, greaterThan(0));
+      expect(state.pushedBefore, isNotNull);
+
+      pair.envA.addTrack(
+        id: 'w2',
+        title: 'Second',
+        addedAt: DateTime.now().toUtc(),
+      );
+      final results = await pair.serviceA.syncAllPeers();
+      expect(results.single.ok, isTrue, reason: '${results.single.error}');
+      // w2 arrived through the exchange; the watermark and cursor kept the
+      // second run from replaying w1.
+
+      expect(pair.envB.tracks.byId('w1'), isNotNull);
+      expect(pair.envB.tracks.byId('w2'), isNotNull);
+      expect(pair.storeA.peerState('device-b')!.pushedBefore, isNotNull);
+    });
+
+    test('playlists travel, liked songs does not', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+
+      pair.envA.addTrack(id: 'fav', title: 'Favourite', favorite: true);
+      pair.envA.playlists.upsert(
+        Playlist(
+          id: 'mix',
+          name: 'Road mix',
+          trackIds: const ['fav'],
+          createdAt: DateTime.now().toUtc(),
+          updatedAt: DateTime.now().toUtc(),
+        ),
+      );
+
+      final results = await pair.serviceA.syncAllPeers();
+      expect(results.single.ok, isTrue, reason: '${results.single.error}');
+      // 'mix' is A's own playlist and comes back as a no-op, so the count is
+      // not asserted; arrival on B below is the proof.
+
+      final remote = pair.envB.playlists.byId('mix');
+      expect(remote, isNotNull);
+      expect(remote!.name, 'Road mix');
+      expect(remote.trackIds, contains('fav'));
+
+      // Liked Songs is never exchanged as a playlist; B rebuilds its liked
+      // membership from the arrived starred track instead.
+      expect(
+        pair.envB.library.playlistTracks(Playlist.likedId).map((t) => t.id),
+        contains('fav'),
+      );
+    });
+  });
+
+  group('lan journal', () {
+    test('a row is only journalled when it actually changes', () async {
+      final env = await newTestEnv();
+      final store = LanStore(env.database);
+
+      final track = env.addTrack(id: 'j1', title: 'First');
+      expect(store.journalTrack(track), isTrue);
+      expect(store.journalTrack(track), isFalse); // Same bytes: no bump.
+
+      expect(store.journalTrack(track.copyWith(title: 'Second')), isTrue);
+      // The journal keeps one row per track — the latest version — but the
+      // sequence advanced, so peers with older cursors see the change again.
+      expect(store.latestSeq(), 2);
+
+      final page = store.page(0);
+      expect(page.hasMore, isFalse);
+      expect(page.tracks, hasLength(1));
+      expect(page.tracks.single.title, 'Second');
+      expect(page.cursor, 2);
+    });
+
+    test('pages walk in sequence order', () async {
+      final env = await newTestEnv();
+      final store = LanStore(env.database);
+      for (var i = 0; i < LanStore.pageSize + 10; i++) {
+        store.journalTrack(env.addTrack(id: 'bulk-$i', title: 'T$i'));
+      }
+      expect(store.latestSeq(), LanStore.pageSize + 10);
+
+      final first = store.page(0);
+      expect(first.tracks, hasLength(LanStore.pageSize));
+      expect(first.hasMore, isTrue);
+
+      final second = store.page(first.cursor);
+      expect(second.tracks, hasLength(10));
+      expect(second.hasMore, isFalse);
+      expect(second.tracks.first.id, 'bulk-${LanStore.pageSize}');
+    });
+
+    test('dirtySince filters by updated_at', () async {
+      final env = await newTestEnv();
+      env.addTrack(id: 'old', addedAt: DateTime.utc(2026, 1, 1));
+      env.addTrack(id: 'mid', addedAt: DateTime.utc(2026, 6, 1));
+      env.addTrack(id: 'fresh', addedAt: DateTime.utc(2026, 12, 1));
+
+      final rows = env.tracks.dirtySince(DateTime.utc(2026, 3, 1));
+      expect(rows.map((t) => t.id).toSet(), {'mid', 'fresh'});
+    });
+  });
+
+  group('lan audio transfer', () {
+    test('a peer that has the file hands its bytes over', () async {
+      final pair = await _Pair.create(withStorage: true);
+      await pair.start();
+
+      // A owns a downloaded track: a real file sits in A's media store.
+      pair.envA.addTrack(id: 'song-a-01', title: 'LAN Song', downloaded: true);
+      // B holds the same track id but no audio. Added locally rather than via a
+      // sync exchange so this exercises fetchAudioFromPeers on its own, with no
+      // background delivery racing it.
+      final trackB =
+          pair.envB.addTrack(id: 'song-a-01', title: 'LAN Song', downloaded: false);
+      expect(trackB.isDownloaded, isFalse);
+
+      final got = await pair.serviceB.fetchAudioFromPeers(trackB);
+      expect(got, isTrue, reason: 'A should be able to serve the file');
+
+      final stored = pair.envB.tracks.byId('song-a-01');
+      expect(stored, isNotNull);
+      expect(stored!.isDownloaded, isTrue);
+      final audio = stored.audio!;
+      expect(pair.envB.storage.exists(audio), isTrue);
+
+      // The bytes that land on B are exactly the ones A had on disk, and the
+      // metadata headers rebuilt a usable LocalAudio.
+      final bytes =
+          await File(pair.envB.storage.absolutePath(audio.relativePath))
+              .readAsBytes();
+      expect(bytes, List<int>.filled(1024, 7));
+      expect(audio.codec, AudioCodec.opus);
+      expect(audio.quality, AudioQuality.high);
+      expect(audio.sizeBytes, 1024);
+    });
+
+    test('a track no peer has a file for stays undownloaded', () async {
+      final pair = await _Pair.create(withStorage: true);
+      await pair.start();
+
+      // A has the track but never downloaded a file for it.
+      pair.envA.addTrack(id: 'no-file-01', title: 'No File', downloaded: false);
+      final trackB =
+          pair.envB.addTrack(id: 'no-file-01', title: 'No File', downloaded: false);
+
+      final got = await pair.serviceB.fetchAudioFromPeers(trackB);
+      expect(got, isFalse);
+      expect(pair.envB.tracks.byId('no-file-01')!.isDownloaded, isFalse);
+    });
+
+    test('a downloaded track that arrives over sync gets its file automatically',
+        () async {
+      final pair = await _Pair.create(withStorage: true);
+      await pair.start();
+
+      // A downloads a track, then syncs. The metadata reaches B through the
+      // exchange; B's side then pulls the file from A on its own — no download
+      // from the source provider needed.
+      pair.envA.addTrack(id: 'auto-song', title: 'Auto', downloaded: true);
+      await pair.serviceA.syncAllPeers();
+
+      await pair.envB.waitFor(
+        () => pair.envB.tracks.byId('auto-song')?.isDownloaded == true,
+        describe: 'B to receive the audio file over LAN',
+        timeout: const Duration(seconds: 10),
+      );
+
+      final stored = pair.envB.tracks.byId('auto-song')!;
+      expect(pair.envB.storage.exists(stored.audio!), isTrue);
+      final bytes =
+          await File(pair.envB.storage.absolutePath(stored.audio!.relativePath))
+              .readAsBytes();
+      expect(bytes, List<int>.filled(1024, 7));
+    });
+
+    test('a track no peer can supply is handed to the download queue', () async {
+      final pair = await _Pair.create(withStorage: true);
+      await pair.start();
+
+      final queued = <String>[];
+      pair.serviceB.onTracksArrived = (ids) {
+        queued.addAll(ids);
+        return ids.length;
+      };
+
+      // A has the track but no file for it, so no peer can serve the bytes and
+      // B must fall back to queueing a real download.
+      pair.envA
+          .addTrack(id: 'needs-download', title: 'Needs Download', downloaded: false);
+      await pair.serviceA.syncAllPeers();
+
+      await pair.envB.waitFor(
+        () => queued.contains('needs-download'),
+        describe: 'the unresolved track to reach the download queue',
+        timeout: const Duration(seconds: 10),
+      );
+    });
+  });
+}

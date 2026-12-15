@@ -395,6 +395,25 @@ class PlaylistDao {
     ];
   }
 
+  /// Dirty playlists newer than [since], oldest first.
+  ///
+  /// The LAN sync's push counterpart to [dirty]: a peer keeps a watermark of
+  /// what it has already handed over, so a second device asks for "everything
+  /// I changed since that point" instead of re-sending the same rows every
+  /// round. The timestamps are ISO-8601 UTC strings, which sort correctly as
+  /// text — the same comparison [dirty]'s ordering relies on.
+  List<Playlist> dirtySince(DateTime since, {int limit = 200}) {
+    final rows = _raw.select(
+      'SELECT * FROM playlists WHERE dirty = 1 AND updated_at > ? '
+      'ORDER BY updated_at LIMIT ?',
+      [sqlTime(since), limit],
+    );
+    return [
+      for (final row in rows)
+        _fromRow(row, _trackIdsFor(row.string('id'))),
+    ];
+  }
+
   void clearDirty(Iterable<String> ids) {
     final list = ids.toList();
     if (list.isEmpty) return;

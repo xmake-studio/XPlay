@@ -14,6 +14,7 @@ import '../../data/storage/media_store.dart';
 import '../../providers.dart';
 import '../../ui/widgets/x_scrollbar.dart';
 import 'browser_extension_section.dart';
+import 'lan_sync_section.dart';
 import 'manual_sync_section.dart';
 import 'sources_section.dart';
 import 'sync_section.dart';
@@ -218,6 +219,10 @@ class SettingsScreen extends ConsumerWidget {
         // ---- Sync -----------------------------------------------------------
         const _SectionTitle('Sync'),
         const _Card(child: SyncSection()),
+
+        // ---- LAN sync -------------------------------------------------------
+        const _SectionTitle('LAN sync'),
+        const _Card(child: LanSyncSection()),
 
         // ---- Manual sync ----------------------------------------------------
         const _SectionTitle('Manual sync'),
