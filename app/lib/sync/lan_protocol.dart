@@ -6,7 +6,7 @@ import 'dart:convert';
 /// incompatibly. A peer running a different version is ignored rather than
 /// answered, so two app versions on one network cannot corrupt each other's
 /// libraries.
-const String lanProtocolVersion = '2';
+const String lanProtocolVersion = '3';
 
 /// The UDP port XPlay instances announce themselves on.
 ///

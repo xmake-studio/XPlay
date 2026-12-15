@@ -386,9 +386,9 @@ class TrackDao {
       '''
       SELECT t.* FROM tracks AS t
       WHERE (t.source_provider = ?1 AND t.source_id = ?2)
-         OR EXISTS (
-           SELECT 1 FROM track_sources AS s
-           WHERE s.track_id = t.id AND s.provider = ?1 AND s.id = ?2
+         OR t.id IN (
+           SELECT s.track_id FROM track_sources AS s
+           WHERE s.provider = ?1 AND s.id = ?2
          )
       ORDER BY
         t.deleted,

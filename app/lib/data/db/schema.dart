@@ -676,5 +676,10 @@ abstract final class Schema {
     [
       'ALTER TABLE tracks ADD COLUMN favorite_changed_at TEXT',
     ],
+    // v12: independent imports can give one recording different UUIDs.
+    [
+      'CREATE TABLE lan_track_aliases (remote_id TEXT PRIMARY KEY, '
+      'local_id TEXT NOT NULL)',
+    ],
   ];
 }

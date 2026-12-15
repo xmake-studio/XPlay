@@ -33,6 +33,10 @@ class LanPeerView {
   final String lastError;
 }
 
+typedef LanBatch = ({
+  int done, int count, int bytes, int elapsedMs, int failed, double fraction,
+});
+
 typedef LanTransfer = ({
   String title, bool sending, int bytes, int total, int speed,
 });
@@ -47,6 +51,7 @@ class LanSyncStatus {
     required this.port,
     required this.syncing,
     required this.transfers,
+    required this.batches,
     required this.peers,
   });
 
@@ -65,6 +70,7 @@ class LanSyncStatus {
   /// An exchange is in progress right now.
   final bool syncing;
   final List<LanTransfer> transfers;
+  final Map<String, LanBatch> batches;
 
   final List<LanPeerView> peers;
 }
@@ -172,7 +178,35 @@ class LanSyncService extends ChangeNotifier {
   bool _disposed = false;
   int libraryRevision = 0;
   final _transfers = <Object, LanTransfer>{};
-  final _pending = <(String, bool)>{};
+  final _pending = <(String, bool), String>{};
+  final _batches = <String, LanBatch>{};
+  final _expiry = <String, Timer>{};
+  final _batchClock = Stopwatch();
+  int _completed = 0;
+  int _failed = 0;
+  int _received = 0;
+  double _fraction = 0;
+  bool _draining = false;
+
+  void _report(String key, LanBatch value) {
+    if (_disposed) return;
+    _batches[key] = value;
+    _expiry.remove(key)?.cancel();
+    if (value.done == value.count || key != 'Receiving') {
+      _expiry[key] = Timer(Duration(seconds: value.done == value.count ? 5 : 30), () {
+        _expiry.remove(key);
+        _batches.remove(key);
+        if (!_disposed) notifyListeners();
+      });
+    }
+    notifyListeners();
+  }
+
+  LanBatch get _progress => (
+    done: _completed, count: _completed + _pending.length,
+    bytes: _received, elapsedMs: _batchClock.elapsedMilliseconds,
+    failed: _failed, fraction: _fraction,
+  );
 
   void _changed() {
     libraryRevision++;
@@ -180,7 +214,7 @@ class LanSyncService extends ChangeNotifier {
   }
 
   Stream<List<int>> _measure(Stream<List<int>> source, String title,
-      int total, {required bool sending}) async* {
+      int total, {required bool sending, void Function(int, int)? report}) async* {
     final key = Object();
     final clock = Stopwatch()..start();
     var bytes = 0;
@@ -191,6 +225,7 @@ class LanSyncService extends ChangeNotifier {
         final ms = clock.elapsedMilliseconds;
         if (ms - last >= 150 || bytes == total) {
           last = ms;
+          report?.call(bytes, total);
           _transfers[key] = (
             title: title, sending: sending, bytes: bytes, total: total,
             speed: bytes * 1000 ~/ (ms + 1),
@@ -222,7 +257,8 @@ class LanSyncService extends ChangeNotifier {
       running: _running,
       degraded: degraded,
       port: port,
-      syncing: _inFlight > 0 || _transfers.isNotEmpty,
+      syncing: _inFlight > 0 || _transfers.isNotEmpty || _draining,
+      batches: Map.unmodifiable(_batches),
       transfers: List.unmodifiable(_transfers.values),
       peers: [
         for (final peer in peers)
@@ -259,6 +295,9 @@ class LanSyncService extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    for (final timer in _expiry.values) {
+      timer.cancel();
+    }
     _settings.removeListener(_onSettingsChanged);
     _periodic?.cancel();
     _periodic = null;
@@ -418,16 +457,11 @@ class LanSyncService extends ChangeNotifier {
 
         _db.transaction(() {
           for (final track in pull.tracks) {
-            _journalIncomingTrack(track);
-            if (_tracks.applyRemote(track)) {
-              appliedTracks++;
-              if (!track.deleted && track.audio == null) arrivedIds.add(track.id);
-            }
+            if (_applyIncomingTrack(track, arrivedIds)) appliedTracks++;
           }
           for (final playlist in pull.playlists) {
             if (playlist.id == Playlist.likedId) continue;
-            _journalIncomingPlaylist(playlist);
-            if (_playlists.applyRemote(playlist)) appliedPlaylists++;
+            if (_applyIncomingPlaylist(playlist)) appliedPlaylists++;
           }
           if (pull.tracks.isNotEmpty) _playlists.reconcileLiked();
         });
@@ -575,16 +609,14 @@ class LanSyncService extends ChangeNotifier {
         return;
       }
 
-      final arrived = <String>[];
+      final arrived = <String>{};
       _db.transaction(() {
         // Our own changes join the journal first, so the page we answer with
         // already includes them; the peer gets them whether or not it had
         // asked for them specifically.
         _journalOwnDirty();
         for (final track in push.tracks) {
-          final local = _tracks.byId(track.id);
-          if (!track.deleted && local?.audio == null) arrived.add(track.id);
-          _applyIncomingTrack(track);
+          _applyIncomingTrack(track, arrived);
         }
         for (final playlist in push.playlists) {
           if (playlist.id == Playlist.likedId) continue;
@@ -630,22 +662,70 @@ class LanSyncService extends ChangeNotifier {
     }
   }
 
-  /// Applies a track that arrived from a peer: merge into the local row and
-  /// journal the merged result, so every other peer hears about it later.
-  /// The merge happens before the journal write on purpose — journalling the
-  /// post-merge state is what keeps a third device consistent.
-  void _applyIncomingTrack(Track remote) {
+  String _localId(String remoteId) {
+    final rows = _db.raw.select(
+      'SELECT local_id FROM lan_track_aliases WHERE remote_id = ?', [remoteId],
+    );
+    return rows.isEmpty ? remoteId : rows.first['local_id'] as String;
+  }
+
+  Track _resolveTrack(Track remote) {
+    var id = _localId(remote.id);
+    if (id == remote.id) {
+      if (remote.deleted || _tracks.byId(id) != null) return remote;
+      final source = remote.source;
+      Track? match;
+      if (source != null && !source.isLocal && !source.needsMatching) {
+        match = _tracks.bySource(source);
+        if (match?.deleted == true || match?.variant != remote.variant) match = null;
+      }
+      if (match == null && remote.artist.trim().isNotEmpty &&
+          remote.title.trim().isNotEmpty && remote.duration > Duration.zero) {
+        final named = _tracks.byName(title: remote.title, artist: remote.artist,
+            variant: remote.variant);
+        if (named != null && named.duration > Duration.zero &&
+            (named.duration - remote.duration).abs() <= const Duration(seconds: 2)) {
+          match = named;
+        }
+      }
+      if (match == null) return remote;
+      id = match.id;
+      _db.raw.execute(
+        'INSERT INTO lan_track_aliases(remote_id, local_id) VALUES (?, ?)',
+        [remote.id, id],
+      );
+      // A playlist can precede its tracks on a different journal page.
+      _db.raw.execute('UPDATE playlist_tracks SET track_id = ? WHERE track_id = ?',
+          [id, remote.id]);
+      if (source != null && !source.isLocal && !source.needsMatching) {
+        _tracks.claimSource(id, source);
+      }
+    }
+    return Track.fromSyncJson({...remote.toSyncJson(), 'id': id});
+  }
+
+  bool _applyIncomingTrack(Track incoming, Set<String> arrived) {
+    final remote = _resolveTrack(incoming);
     final local = _tracks.byId(remote.id);
     final merged = local == null ? remote : SyncMerge.track(local, remote);
     _store.journalTrack(merged);
-    _tracks.applyRemote(remote);
+    final changed = _tracks.applyRemote(remote);
+    if (!merged.deleted && local?.audio == null &&
+        (changed || incoming.id != remote.id)) {
+      arrived.add(incoming.id);
+    }
+    return changed;
   }
 
-  void _applyIncomingPlaylist(Playlist remote) {
+  bool _applyIncomingPlaylist(Playlist incoming) {
+    final remote = incoming.copyWith(
+      trackIds: incoming.trackIds.map(_localId).toList(),
+      updatedAt: incoming.updatedAt,
+    );
     final local = _playlists.byId(remote.id);
     final merged = local == null ? remote : SyncMerge.playlist(local, remote);
     _store.journalPlaylist(merged);
-    _playlists.applyRemote(remote);
+    return _playlists.applyRemote(remote);
   }
 
   void _journalOwnDirty() {
@@ -658,16 +738,6 @@ class LanSyncService extends ChangeNotifier {
     }
   }
 
-  void _journalIncomingTrack(Track remote) {
-    final local = _tracks.byId(remote.id);
-    _store.journalTrack(local == null ? remote : SyncMerge.track(local, remote));
-  }
-
-  void _journalIncomingPlaylist(Playlist remote) {
-    final local = _playlists.byId(remote.id);
-    _store.journalPlaylist(local == null ? remote : SyncMerge.playlist(local, remote));
-  }
-
   // ------------------------------------------------------ audio file transfer
 
   /// For tracks that arrived without local audio, try to pull the file itself
@@ -677,50 +747,88 @@ class LanSyncService extends ChangeNotifier {
   Future<void> _deliverAudio(Iterable<String> trackIds, Set<String> covers) async {
     final storage = _storage;
     if (storage == null) {
-      if (trackIds.isNotEmpty) onTracksArrived?.call(trackIds.toList());
+      if (trackIds.isNotEmpty) onTracksArrived?.call(trackIds.map(_localId).toList());
       return;
     }
-    final unresolved = <String>[];
-    final audioIds = trackIds.toSet();
-    // Avoid hydrating every track (including tags) on every heartbeat.
-    final paths = covers.isEmpty ? const <String, String>{} : _tracks.artworkPaths();
-    for (final id in {...audioIds, ...covers}) {
-      if (_disposed || !_running) return;
-      final existing = paths[id];
-      if (!audioIds.contains(id) && existing != null &&
-          await File(storage.absolutePath(existing)).exists()) {
-        continue;
-      }
-      if (_disposed || !_running) return;
-      final track = _tracks.byId(id);
-      if (track == null || track.deleted) continue;
-      final path = track.artworkPath;
-      if (covers.contains(id) &&
-          (path == null || !File(storage.absolutePath(path)).existsSync()) &&
-          _pending.add((id, true))) {
-        try {
-          for (final peer in _discovery.peers) {
-            if (await _fetchFile(peer, track, cover: true)) break;
-          }
-        } finally {
-          _pending.remove((id, true));
-        }
-      }
-      if (_disposed || !_running) return;
-      if (audioIds.contains(id) && !track.isDownloaded &&
-          _pending.add((id, false))) {
-        try {
-          final current = _tracks.byId(id);
-          if (current != null && !current.deleted && !current.isDownloaded &&
-              !await fetchAudioFromPeers(current)) {
-            unresolved.add(id);
-          }
-        } finally {
-          _pending.remove((id, false));
+    // Reserve all missing files before starting the first one. Simultaneous
+    // pushes and pulls share this queue, including the currently active item.
+    final jobs = <(String, bool), String>{};
+    for (final remote in trackIds) {
+      final id = _localId(remote);
+      if (_tracks.byId(id)?.audio == null) jobs[(id, false)] = remote;
+    }
+    if (covers.isNotEmpty) {
+      final paths = _tracks.artworkPaths();
+      for (final remote in covers) {
+        if (_disposed || !_running) return;
+        final id = _localId(remote);
+        final path = paths[id];
+        if (path == null || !await File(storage.absolutePath(path)).exists()) {
+          jobs[(id, true)] = remote;
         }
       }
     }
-    if (unresolved.isNotEmpty) onTracksArrived?.call(unresolved);
+    if (_disposed || !_running) return;
+    for (final entry in jobs.entries) {
+      if (_pending.containsKey(entry.key)) continue;
+      final (id, cover) = entry.key;
+      final track = _tracks.byId(id);
+      if (track == null || track.deleted || (!cover && track.isDownloaded)) continue;
+      if (cover && track.artworkPath != null &&
+          File(storage.absolutePath(track.artworkPath!)).existsSync()) {
+        continue;
+      }
+      _pending[entry.key] = entry.value;
+    }
+    if (_pending.isEmpty) return;
+    if (_draining) {
+      _report('Receiving', _progress);
+      return;
+    }
+    _draining = true;
+    _completed = _failed = _received = 0;
+    _fraction = 0;
+    _batchClock..reset()..start();
+    _report('Receiving', _progress);
+    final unresolved = <String>[];
+    try {
+      while (_pending.isNotEmpty && !_disposed && _running) {
+        final job = _pending.entries.first;
+        final (id, cover) = job.key;
+        final track = _tracks.byId(id);
+        if (track != null && !track.deleted &&
+            (cover ? track.artworkPath == null ||
+                !File(storage.absolutePath(track.artworkPath!)).existsSync()
+                : !track.isDownloaded)) {
+          var got = false;
+          for (final peer in _discovery.peers) {
+            if (await _fetchFile(peer, track, cover: cover, remoteId: job.value)) {
+              got = true;
+              break;
+            }
+          }
+          if (!got) {
+            _failed++;
+            if (!cover) unresolved.add(id);
+          }
+        }
+        _pending.remove(job.key);
+        _fraction = 0;
+        _completed++;
+        _report('Receiving', _progress);
+      }
+    } finally {
+      _batchClock.stop();
+      _draining = false;
+      _pending.clear();
+      if (!_disposed) {
+        if (!_running) _batches.remove('Receiving');
+        notifyListeners();
+      }
+    }
+    if (!_disposed && _running && unresolved.isNotEmpty) {
+      onTracksArrived?.call(unresolved);
+    }
   }
 
   /// Asks every known peer for [track]'s audio bytes. Returns true as soon as
@@ -734,7 +842,7 @@ class LanSyncService extends ChangeNotifier {
     return false;
   }
 
-  Future<bool> _fetchFile(LanPeer peer, Track track, {required bool cover}) async {
+  Future<bool> _fetchFile(LanPeer peer, Track track, {required bool cover, String? remoteId}) async {
     final storage = _storage;
     if (storage == null) return false;
     try {
@@ -743,7 +851,14 @@ class LanSyncService extends ChangeNotifier {
       );
       final request = http.Request('POST', url)
         ..headers[lanProtocolHeader] = lanProtocolVersion
-        ..body = jsonEncode({'trackId': track.id, 'cover': cover});
+        ..body = jsonEncode({
+          'trackId': remoteId ?? track.id, 'cover': cover,
+          if (remoteId != null) ...{
+            'deviceId': _settings.value.deviceId,
+            'done': _completed, 'count': _progress.count,
+            'bytes': _received, 'elapsed': _progress.elapsedMs, 'failed': _failed,
+          },
+        });
       final response = await _http.send(request).timeout(_fileTimeout);
       final total = response.contentLength ?? 0;
       if (response.statusCode != 200 || total <= 0) {
@@ -755,6 +870,13 @@ class LanSyncService extends ChangeNotifier {
       await for (final chunk in _measure(response.stream.timeout(_fileTimeout),
           title, total, sending: false)) {
         data.add(chunk);
+        if (remoteId != null) {
+          _received += chunk.length;
+          _fraction = data.length / total;
+          if (_progress.elapsedMs - (_batches['Receiving']?.elapsedMs ?? 0) >= 200) {
+            _report('Receiving', _progress);
+          }
+        }
       }
       if (_disposed || data.length != total) return false;
       final bytes = data.takeBytes();
@@ -843,7 +965,20 @@ class LanSyncService extends ChangeNotifier {
         _respondJson(request.response, 400, {'error': 'missing trackId'});
         return;
       }
-      final track = _tracks.byId(trackId);
+      final track = _tracks.byId(_localId(trackId));
+      final done = body['done'];
+      final count = body['count'];
+      final key = 'Sending · ${body['deviceId']}';
+      final timer = Stopwatch()..start();
+      void sent(int size, int total) {
+        if (done is! int || count is! int || done < 0 || count <= done) return;
+        _report(key, (
+          fraction: size == total ? 0 : size / total,
+          done: size == total ? done + 1 : done,
+          count: count, bytes: (body['bytes'] as int) + size,
+          elapsedMs: (body['elapsed'] as int) + timer.elapsedMilliseconds, failed: body['failed'] as int,
+        ));
+      }
       if (body['cover'] == true) {
         final path = track?.artworkPath;
         if (track == null || track.deleted || path == null ||
@@ -856,7 +991,7 @@ class LanSyncService extends ChangeNotifier {
         request.response.contentLength = length;
         committed = true;
         await request.response.addStream(_measure(file.openRead(),
-            'Cover · ${track.title}', length, sending: true));
+            'Cover · ${track.title}', length, sending: true, report: sent));
         await request.response.close();
         return;
       }
@@ -886,7 +1021,7 @@ class LanSyncService extends ChangeNotifier {
       response.contentLength = await file.length();
       committed = true;
       await response.addStream(_measure(file.openRead(), track.title,
-          response.contentLength, sending: true));
+          response.contentLength, sending: true, report: sent));
       await response.close();
     } on Object catch (error, stackTrace) {
       log.error(_tag, 'file request handling failed', error, stackTrace);

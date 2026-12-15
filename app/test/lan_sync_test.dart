@@ -582,6 +582,84 @@ void main() {
   });
 
   group('lan audio transfer', () {
+    test('separate imports keep local files and translate playlist IDs', () async {
+      final pair = await _Pair.create(withStorage: true);
+      await pair.start();
+      final a = pair.envA.addTrack(id: 'desktop-01', title: 'It Hates Me So Much',
+          artist: 'Valve Studio Orchestra', downloaded: true, favorite: true);
+      final b = pair.envB.addTrack(id: 'notebook-02', title: a.title,
+          artist: a.artist, downloaded: true);
+      final now = DateTime.now().toUtc();
+      pair.envA.playlists.upsert(Playlist(id: 'mix', name: 'Mix',
+          trackIds: [a.id], createdAt: now, updatedAt: now));
+      final transfers = <LanTransfer>[];
+      pair.serviceB.addListener(() => transfers.addAll(pair.serviceB.status.transfers));
+      await pair.serviceA.syncAllPeers();
+      await pair.serviceB.syncAllPeers();
+      expect(pair.envA.tracks.all().single.id, a.id);
+      expect(pair.envB.tracks.all().single.id, b.id);
+      expect(pair.envB.tracks.byId(b.id)!.favorite, isTrue);
+      expect(pair.envB.playlists.byId('mix')!.trackIds, [b.id]);
+      expect(pair.envB.tracks.byId(b.id)!.audio!.relativePath, b.audio!.relativePath);
+      expect(transfers, isEmpty);
+      expect(pair.serviceB.status.batches, isEmpty);
+    });
+
+    test('same source with different IDs downloads only the missing file', () async {
+      final pair = await _Pair.create(withStorage: true);
+      const source = SourceRef(provider: 'youtube', id: 'source-01');
+      pair.envA.addTrack(id: 'device-A-01', source: source,
+          title: 'Original title', downloaded: true);
+      pair.envB.addTrack(id: 'device-B-01', source: source, title: 'Renamed');
+      await pair.start();
+      await pair.serviceA.syncAllPeers();
+      await pair.envB.waitFor(
+        () => pair.envB.tracks.byId('device-B-01')!.isDownloaded,
+        describe: 'audio on the existing local row',
+      );
+      expect(pair.envB.tracks.all().single.id, 'device-B-01');
+      expect(pair.serviceB.status.batches['Receiving']!.count, 1);
+    });
+
+    test('different durations and variants are not aliases', () async {
+      final pair = await _Pair.create();
+      pair.envA.addTrack(id: 'long-song', duration: const Duration(minutes: 5));
+      pair.envB.addTrack(id: 'short-song');
+      pair.envB.addTrack(id: 'cover-song', variant: TrackVariant.cover,
+          duration: const Duration(minutes: 5));
+      await pair.start();
+      await pair.serviceA.syncAllPeers();
+      expect(pair.envB.tracks.all(), hasLength(3));
+    });
+
+    test('one batch spans audio and covers, repeat sync skips both', () async {
+      final pair = await _Pair.create(withStorage: true);
+      for (final id in ['song-0001', 'song-0002']) {
+        final t = pair.envA.addTrack(id: id, title: id, downloaded: true);
+        final path = pair.envA.storage.artworkPathFor(t);
+        await pair.envA.storage.writeBytes(path, [1, 2, 3]);
+        pair.envA.tracks.upsert(t.copyWith(artworkPath: path));
+      }
+      final history = <LanBatch>[];
+      pair.serviceB.addListener(() {
+        final batch = pair.serviceB.status.batches['Receiving'];
+        if (batch != null) history.add(batch);
+      });
+      await pair.start();
+      await pair.serviceA.syncAllPeers();
+      await pair.envB.waitFor(() => history.isNotEmpty && history.last.done == 4,
+          describe: 'all audio and covers');
+      expect(history.map((b) => b.count).toSet(), {4});
+      expect(history.map((b) => b.done).toSet(), {0, 1, 2, 3, 4});
+      expect(history.last.bytes, 2054);
+      expect(history.last.failed, 0);
+      expect(pair.serviceA.status.batches.values.single.done, 4);
+      history.clear();
+      await pair.serviceB.syncAllPeers();
+      await pair.serviceA.syncAllPeers();
+      expect(history.every((b) => b.done == 4), isTrue);
+    });
+
     test('a peer that has the file hands its bytes over', () async {
       final pair = await _Pair.create(withStorage: true);
       await pair.start();

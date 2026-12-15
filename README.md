@@ -400,11 +400,14 @@ The exchange happens directly between the devices, so no third party sees your
 library on the way, and it never replaces server sync — run both and they
 converge on the same merge rules.
 
-Update both devices for LAN protocol v2. Stars now follow the most recent
+Update both devices for LAN protocol v3. Stars now follow the most recent
 explicit star or unstar action. When neither copy has a star timestamp, a
 star on either copy is retained. Playback and file transfers cannot undo it.
-Missing track covers are copied even for songs already on disk. Settings
-shows the current file, percentage, average speed and ETA during transfers.
+Missing track covers are copied even for songs already on disk. Settings and
+Downloads show overall file count, percentage, average speed and estimated
+time left. Independent imports are matched by source or by artist, title,
+variant and duration (within two seconds). Each device keeps its local IDs
+and files. Existing duplicate rows are left intact.
 
 Audio travels too, but only between devices that already hold it. A song that
 arrives on a device with no file for it is pulled from a neighbour over the same
