@@ -70,6 +70,19 @@ class ProtoWriter {
 
   void message(int field, ProtoWriter inner) => bytes(field, inner.toBytes());
 
+  /// Re-emits a field exactly as [protoFields] read it.
+  void field(ProtoField f) {
+    switch (f.wire) {
+      case 0:
+        varint(f.number, f.varint ?? 0);
+      case 2:
+        bytes(f.number, f.bytes ?? Uint8List(0));
+      default:
+        _varint((f.number << 3) | f.wire);
+        _out.add(f.bytes ?? Uint8List(0));
+    }
+  }
+
   Uint8List toBytes() => _out.toBytes();
 }
 
@@ -186,6 +199,22 @@ class UmpPart {
 
   /// Carries the reason when the server declines to serve.
   static const int sabrError = 44;
+
+  /// How long to wait before the next request, among other pacing hints.
+  static const int nextRequestPolicy = 35;
+
+  /// The server asking for a fresh player response: this session, on this
+  /// host, will not be served again.
+  static const int reloadPlayerResponse = 46;
+
+  /// A piece of state the next requests have to carry back.
+  ///
+  /// Observed on 2026-12-18 as `{1: type, 2: scope, 3: value, 4: send by
+  /// default, 5: write policy}`, and echoed by the web player in the next
+  /// request's streamer context as field 5, `{1: type, 2: value}`. A walk that
+  /// keeps sending the context it was captured with is served a few segments
+  /// and then nothing.
+  static const int sabrContextUpdate = 57;
 
   /// Whether the proof of origin this request carried is being accepted.
   ///
@@ -380,7 +409,15 @@ class SabrSessionStore {
   /// are worth offering depends on it: a build that can mint reaches the
   /// adaptive formats whole, and one that cannot is held to whatever the
   /// ordinary connection will still serve.
-  bool get canMint => _mint != null;
+  bool get canMint => _mint != null && !(suppressMint?.call() ?? false);
+
+  /// When true, the built-in engine is not asked to make sessions.
+  ///
+  /// Set by the app to "a browser extension is connected": the extension's
+  /// route works on connections where the built-in engine's sessions are cut
+  /// short, and a refusal that falls through quickly reaches it in seconds
+  /// rather than after the engine has spent a minute or two finding out.
+  bool Function()? suppressMint;
 
   /// The session for [videoId], making one if it can.
   ///
@@ -392,7 +429,7 @@ class SabrSessionStore {
     if (held != null) return held;
 
     final mint = _mint;
-    if (mint == null) return null;
+    if (mint == null || !canMint) return null;
 
     final minted = await mint(videoId);
     if (minted != null) put(videoId, minted);
@@ -458,6 +495,7 @@ Uint8List buildSabrRequest({
   required SabrSession session,
   required SabrFormat format,
   required int atMs,
+  Map<int, Uint8List> contexts = const {},
 }) {
   final state = ProtoWriter()
     ..varint(_ClientAbrState.playerTimeMs, atMs)
@@ -468,8 +506,51 @@ Uint8List buildSabrRequest({
         ..message(_Request.selectedFormats, format._write())
         ..message(_Request.preferredAudioFormat, format._write())
         ..bytes(_Request.ustreamerConfig, session.ustreamerConfig)
-        ..bytes(_Request.streamerContext, session.streamerContext))
+        ..bytes(
+          _Request.streamerContext,
+          contexts.isEmpty
+              ? session.streamerContext
+              : withSabrContexts(session.streamerContext, contexts),
+        ))
       .toBytes();
+}
+
+/// Field number of a context entry inside the streamer context.
+const int _streamerContextSabrContext = 5;
+
+
+/// [streamerContext] with its context entries replaced by [contexts], one
+/// entry per type, keeping every other field exactly as captured.
+///
+/// Entries already present whose type [contexts] does not mention are kept:
+/// the page may have been told about a context before the capture that the
+/// walk is never told about again.
+Uint8List withSabrContexts(
+  Uint8List streamerContext,
+  Map<int, Uint8List> contexts,
+) {
+  final merged = <int, Uint8List>{};
+  final out = ProtoWriter();
+  for (final f in protoFields(streamerContext)) {
+    if (f.number == _streamerContextSabrContext && f.wire == 2) {
+      final inner = protoFields(f.bytes!);
+      final type = protoVarint(inner, 1);
+      final value = protoBytes(inner, 2);
+      if (type != null && value != null) merged[type] = value;
+      continue;
+    }
+    out.field(f);
+  }
+  merged.addAll(contexts);
+  for (final entry in merged.entries) {
+    out.message(
+      _streamerContextSabrContext,
+      ProtoWriter()
+        ..varint(1, entry.key)
+        ..bytes(2, entry.value),
+    );
+  }
+  return out.toBytes();
 }
 
 // ------------------------------------------------------------------ response
@@ -534,9 +615,26 @@ class SabrResponse {
     this.servedUntilMs,
     this.error,
     this.protection,
+    this.contextUpdates = const {},
+    this.backoffMs,
+    this.reload = false,
+    this.partTypes = const [],
   });
 
   final List<SabrChunk> chunks;
+
+  /// Contexts the server asked to have carried on later requests, by type.
+  final Map<int, Uint8List> contextUpdates;
+
+  /// How long the server asked the client to wait before asking again.
+  final int? backoffMs;
+
+  /// Whether the server asked for a fresh player response instead.
+  final bool reload;
+
+  /// Every part type in the answer, in order, for a log line when it held
+  /// nothing useful.
+  final List<int> partTypes;
 
   /// The stream's runtime, when the response declared it.
   final int? durationMs;
@@ -580,9 +678,31 @@ SabrResponse readSabrResponse(Uint8List body, {required int itag}) {
   SabrFormat? format;
   String? error;
   SabrProtection? protection;
+  final contextUpdates = <int, Uint8List>{};
+  int? backoffMs;
+  var reload = false;
+  final partTypes = <int>[];
 
   for (final part in umpParts(body)) {
+    partTypes.add(part.type);
     switch (part.type) {
+      case UmpPart.sabrContextUpdate:
+        final fields = protoFields(part.payload);
+        final type = protoVarint(fields, 1);
+        final value = protoBytes(fields, 3);
+        // "Send by default" unset means the context is held back until the
+        // server asks for it, which this walk has never been seen to do.
+        if (type != null && value != null && protoVarint(fields, 4) != 0) {
+          contextUpdates[type] = Uint8List.fromList(value);
+        }
+
+      case UmpPart.nextRequestPolicy:
+        final wait = protoVarint(protoFields(part.payload), 4);
+        if (wait != null && wait > 0) backoffMs = wait;
+
+      case UmpPart.reloadPlayerResponse:
+        reload = true;
+
       case UmpPart.formatInitialisation:
         final fields = protoFields(part.payload);
         final id = protoBytes(fields, _FormatInit.formatId);
@@ -658,6 +778,10 @@ SabrResponse readSabrResponse(Uint8List body, {required int itag}) {
     servedUntilMs: servedUntilMs,
     error: error,
     protection: protection,
+    contextUpdates: contextUpdates,
+    backoffMs: backoffMs,
+    reload: reload,
+    partTypes: partTypes,
   );
 }
 

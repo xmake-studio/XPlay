@@ -1,177 +1,163 @@
-// The button, and the only part of the extension the user ever sees.
+// The button, and the relay between the page and the extension's worker.
 //
-// It draws itself next to Like, asks the page (through page.js) what the player
-// knows, and hands that to the service worker, which does the fetching and the
-// talking to XPlay. Everything slow happens over there on purpose: YouTube is a
-// single-page app, and a content script is torn down and rebuilt as the user
-// moves between videos, so a transfer driven from here would die the moment
-// somebody clicked something else.
+// page.js lives in the page's own world, where it can watch the player; the
+// worker lives in the extension, where it can talk to XPlay. This sits between
+// them: it asks the page to collect a video's audio, and streams the result to
+// the worker in pieces the extension's messaging can carry.
 
 (() => {
-  const CHANNEL = 'xplay-bridge';
+  const CHANNEL = 'xplay';
   const BUTTON_ID = 'xplay-save-button';
 
-  let asking = 0;
-  const pending = new Map();
+  // ------------------------------------------------------- talking to the page
+
+  let nextId = 0;
+  const waiting = new Map();
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || data.channel !== CHANNEL || data.direction !== 'answer') return;
-    const settle = pending.get(data.id);
-    if (!settle) return;
-    pending.delete(data.id);
-    settle(data.answer);
+    if (!data || data.channel !== CHANNEL || data.from !== 'page') return;
+    const handler = waiting.get(data.id);
+    if (handler) handler(data);
   });
 
-  /// Asks page.js what the player is holding.
-  const askPage = () =>
+  const askPage = (kind, body, onEvent, timeoutMs) =>
     new Promise((resolve) => {
-      const id = ++asking;
-      pending.set(id, resolve);
-      window.postMessage(
-        { channel: CHANNEL, direction: 'ask', id },
-        location.origin,
+      const id = `c${++nextId}`;
+      const finish = (value) => {
+        waiting.delete(id);
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(
+        () => finish({ ok: false, message: 'The page did not answer.' }),
+        timeoutMs,
       );
-      // A page that never answers must not leave the button spinning forever.
-      setTimeout(() => {
-        if (pending.delete(id)) {
-          resolve({ ok: false, reason: 'no-answer', message: 'The player did not answer.' });
+      waiting.set(id, (data) => {
+        if (data.kind === 'progress') {
+          if (onEvent) onEvent(data.progress);
+          return;
         }
-      }, 4000);
+        finish(data);
+      });
+      window.postMessage({ channel: CHANNEL, from: 'content', id, kind, ...body }, location.origin);
     });
 
-  // ------------------------------------------------- lending the session
-  //
-  // The worker cannot talk to the page, and the page is the only thing holding
-  // a playback session. This relays one request per video the app is waiting
-  // on. See the long note in page.js for what a session is and why the app
-  // cannot make one itself.
+  const describe = async () => {
+    const data = await askPage('describe', {}, null, 4000);
+    return data.answer || data;
+  };
 
-  const sessionPending = new Map();
+  const harvest = (videoId, onProgress, quiet) =>
+    askPage('harvest', { videoId, quiet: Boolean(quiet) }, onProgress, 25 * 60 * 1000);
 
-  window.addEventListener('message', (event) => {
-    if (event.source !== window) return;
-    const data = event.data;
-    if (!data || data.channel !== CHANNEL || data.direction !== 'sessionAnswer') {
-      return;
+  // ----------------------------------------------------- talking to the worker
+
+  const send = (message) =>
+    new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(message, (answer) => {
+          // A reloaded extension leaves this script talking to nobody.
+          void chrome.runtime.lastError;
+          resolve(answer || null);
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+
+  /** Bytes as base64, which is what extension messaging can carry. */
+  const toBase64 = (bytes) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).slice(String(reader.result).indexOf(',') + 1));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([bytes]));
+    });
+
+  const PIECE = 4 * 1024 * 1024;
+
+  /** Streams a finished file to the worker, which hands it to XPlay. */
+  const upload = (target, bytes, format, meta) =>
+    new Promise((resolve) => {
+      const port = chrome.runtime.connect({ name: 'xplay-upload' });
+      let settled = false;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        try {
+          port.disconnect();
+        } catch {
+          // Already gone.
+        }
+        resolve(value);
+      };
+      port.onMessage.addListener((message) => {
+        if (message && message.kind === 'result') done(message);
+      });
+      port.onDisconnect.addListener(() =>
+        done({ ok: false, message: 'The extension stopped while handing the audio over.' }),
+      );
+      (async () => {
+        port.postMessage({ kind: 'begin', target, format, meta, size: bytes.length });
+        for (let at = 0; at < bytes.length; at += PIECE) {
+          port.postMessage({ kind: 'piece', data: await toBase64(bytes.subarray(at, at + PIECE)) });
+        }
+        port.postMessage({ kind: 'end' });
+      })().catch((error) => done({ ok: false, message: String(error) }));
+    });
+
+  // --------------------------------------------- work the worker hands this tab
+
+  // The worker opens a YouTube tab of its own to fetch what XPlay's queue is
+  // missing, and drives it from here.
+  chrome.runtime.onMessage.addListener((message, _sender, respond) => {
+    if (!message) return undefined;
+    if (message.type === 'xplay.ping') {
+      respond({ ok: true, videoId: new URL(location.href).searchParams.get('v') });
+      return undefined;
     }
-    const settle = sessionPending.get(data.id);
-    if (!settle) return;
-    sessionPending.delete(data.id);
-    settle(data.answer);
-  });
+    if (message.type !== 'xplay.fetchJob') return undefined;
 
-  const askPageForSession = (videoId) =>
-    new Promise((resolve) => {
-      const id = ++asking;
-      sessionPending.set(id, resolve);
-      window.postMessage(
-        { channel: CHANNEL, direction: 'session', id, videoId },
-        location.origin,
+    (async () => {
+      let lastReport = 0;
+      const result = await harvest(message.videoId, (progress) => {
+        const now = Date.now();
+        // Ads count too: XPlay gives up on a tab that goes quiet, and an ad
+        // break is not quiet, only slow.
+        if (now - lastReport < 1000) return;
+        lastReport = now;
+        send({ type: 'xplay.jobProgress', jobId: message.jobId, done: progress.done || 0, total: progress.total || 0 });
+      }, true);
+      if (!result.ok) return { ok: false, message: result.message };
+      return upload(
+        { type: 'job', jobId: message.jobId },
+        new Uint8Array(result.buffer),
+        result.format,
+        result.meta,
       );
-      setTimeout(() => {
-        if (sessionPending.delete(id)) {
-          resolve({
-            ok: false,
-            reason: 'no-answer',
-            message: 'The page did not answer in time.',
-          });
-        }
-      }, 8000);
-    });
-
-  chrome.runtime.onMessage.addListener((message, _sender, reply) => {
-    if (!message || message.type !== 'xplay-session') return undefined;
-    askPageForSession(String(message.videoId || '')).then(reply);
-    // Keeps the channel open for the asynchronous reply.
+    })()
+      .catch((error) => ({ ok: false, message: String((error && error.message) || error) }))
+      .then(respond);
     return true;
   });
 
-  // ------------------------------------------------ answering the queue
-  //
-  // Done from here rather than from the service worker because only a page can
-  // produce a session, and because the app answers this page's origin: the
-  // bridge allows the YouTube hosts by name, and the token header forces a
-  // preflight that a random site could not get past. The worker would have to
-  // message a tab to reach the page anyway.
-  //
-  // The point is that one open YouTube tab drains a queue of any length. The
-  // app asks for what it is missing, this hands over a session per video, and
-  // the app fetches every file itself at full speed.
+  // ---------------------------------------------------------------- the button
 
-  /** How many sessions to hand over in one pass. */
-  const PER_PASS = 5;
-
-  /** How often to ask what the app is waiting for. */
-  const PASS_INTERVAL_MS = 15000;
-
-  const appConfig = () =>
-    new Promise((resolve) =>
-      chrome.storage.local.get({ port: 47713, token: '' }, resolve),
-    );
-
-  const callApp = async (config, path, options = {}) => {
-    const headers = { 'X-XPlay-Token': config.token };
-    if (options.body) headers['Content-Type'] = 'application/json';
-    const response = await fetch(`http://127.0.0.1:${config.port}${path}`, {
-      method: options.body ? 'POST' : 'GET',
-      headers,
-      body: options.body,
-    });
-    if (!response.ok) throw new Error(`XPlay answered ${response.status}`);
-    const text = await response.text();
-    return text ? JSON.parse(text) : {};
-  };
-
-  let supplying = false;
-
-  const supplySessions = async () => {
-    if (supplying) return;
-    supplying = true;
-    try {
-      const config = await appConfig();
-      if (!config.token) return;
-
-      const wanted = await callApp(config, '/wanted');
-      const ids = (wanted && wanted.videoIds) || [];
-      if (!ids.length) return;
-
-      for (const videoId of ids.slice(0, PER_PASS)) {
-        const answer = await askPageForSession(videoId);
-        if (!answer || !answer.ok) continue;
-        try {
-          await callApp(config, '/playback', {
-            body: JSON.stringify(answer.session),
-          });
-        } catch (error) {
-          // The app going away mid-pass is ordinary; the next pass retries.
-          break;
-        }
-      }
-    } catch {
-      // Not reachable, not paired, or nothing wanted. Either way there is
-      // nothing to say and the next pass will try again.
-    } finally {
-      supplying = false;
-    }
-  };
-
-  // A tab that is torn down by YouTube's own navigation takes its timer with
-  // it, and the freshly built one starts another.
-  setTimeout(supplySessions, 2000);
-  setInterval(supplySessions, PASS_INTERVAL_MS);
-
-  const videoIdOf = () => {
-    const url = new URL(location.href);
-    return url.searchParams.get('v');
-  };
-
-  // ------------------------------------------------------------------ the button
+  const videoIdOf = () => new URL(location.href).searchParams.get('v');
 
   const ICON =
     '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">' +
     '<path fill="currentColor" d="M12 3v10.55A4 4 0 1014 17V7h4V3h-6z"/></svg>';
+
+  const setState = (button, state, label, title) => {
+    if (!button) return;
+    button.dataset.state = state;
+    button.querySelector('.xplay-save-label').textContent = label;
+    button.title = title || '';
+    button.disabled = state === 'working';
+  };
 
   const makeButton = () => {
     const button = document.createElement('button');
@@ -183,20 +169,10 @@
     return button;
   };
 
-  const setState = (button, state, label, title) => {
-    if (!button) return;
-    button.dataset.state = state;
-    button.querySelector('.xplay-save-label').textContent = label;
-    button.title = title || '';
-    button.disabled = state === 'working';
-  };
-
-  /// Where the button goes, most specific host first.
+  /** Where the button goes, most specific first. */
   const HOSTS = [
-    // youtube.com watch page: the row holding Like, Share and the rest.
+    'ytd-watch-metadata #top-level-buttons-computed',
     '#top-level-buttons-computed',
-    'ytd-watch-metadata #actions #menu ytd-menu-renderer #top-level-buttons-computed',
-    // YouTube Music: the transport bar's right-hand controls.
     'ytmusic-player-bar .middle-controls-buttons',
     'ytmusic-player-bar .right-controls-buttons',
   ];
@@ -214,152 +190,117 @@
     if (!videoId && location.hostname !== 'music.youtube.com') return;
     const host = findHost();
     if (!host) return;
-
     const existing = document.getElementById(BUTTON_ID);
-    // The toolbar often survives a navigation intact, button and all, and a
-    // button left saying "In XPlay" from the previous video is worse than no
-    // button at all. What decides is which video it was last asked about.
-    if (
-      existing &&
-      existing.parentElement === host &&
-      existing.dataset.videoId === String(videoId)
-    ) {
+    // The toolbar often survives a navigation, button and all; a button still
+    // saying "In XPlay" about the previous video is worse than none.
+    if (existing && existing.parentElement === host && existing.dataset.videoId === String(videoId)) {
       return;
     }
     if (existing) existing.remove();
-
     const button = makeButton();
     button.dataset.videoId = String(videoId);
     host.appendChild(button);
     refresh(button);
   };
 
-  /// Asks XPlay whether this video is already in the library.
+  /** Asks XPlay whether this video is already in the library. */
   const refresh = async (button) => {
-    const videoId = videoIdOf();
-    if (!videoId) {
-      setState(button, 'idle', 'Save to XPlay');
-      return;
-    }
     setState(button, 'idle', 'Save to XPlay');
-    const reply = await send({ type: 'xplay.status', videoId });
-    if (!reply || !reply.ok) {
-      if (reply && reply.reason === 'unpaired') {
-        setState(button, 'error', 'Pair XPlay', reply.message);
+    const videoId = videoIdOf();
+    if (!videoId) return;
+    const answer = await send({ type: 'xplay.status', videoId });
+    if (!answer) return;
+    if (!answer.ok) {
+      if (answer.reason === 'unpaired' || answer.reason === 'pending') {
+        setState(button, 'error', 'Connect XPlay', answer.message);
+      } else if (answer.reason === 'offline') {
+        button.title = answer.message;
       }
       return;
     }
-    if (reply.downloaded) {
+    if (answer.downloaded) {
       setState(button, 'done', 'In XPlay', 'Already in your library. Click to fetch it again.');
-    } else if (reply.present) {
-      setState(button, 'idle', 'Save to XPlay', 'In your library, but with no audio yet.');
     }
   };
 
-  const send = (message) =>
-    new Promise((resolve) => {
-      try {
-        chrome.runtime.sendMessage(message, (reply) => {
-          // A reload of the extension leaves the old content script talking to
-          // nobody; reading the error is what stops that logging as unhandled.
-          void chrome.runtime.lastError;
-          resolve(reply);
-        });
-      } catch {
-        resolve(null);
-      }
-    });
-
-  // --------------------------------------------------------------------- saving
-
   const save = async (button) => {
-    const already = button.dataset.state === 'done';
+    const again = button.dataset.state === 'done';
+    if (button.dataset.state === 'error' && button.querySelector('.xplay-save-label').textContent === 'Connect XPlay') {
+      send({ type: 'xplay.openOptions' });
+      return;
+    }
     setState(button, 'working', 'Reading…');
 
-    const page = await askPage();
+    const page = await describe();
     if (!page.ok) {
-      setState(button, 'error', 'Cannot read', page.message);
+      setState(button, 'error', 'Cannot save', page.message);
       return;
     }
     if (page.meta.isLive) {
-      setState(button, 'error', 'Live', 'A live stream has no finished file to fetch.');
+      setState(button, 'error', 'Live', 'A live stream has no finished file to save.');
       return;
     }
 
-    setState(button, 'working', 'Starting…');
-    const reply = await send({
-      type: 'xplay.save',
-      meta: page.meta,
-      formats: page.formats,
-      captured: page.captured,
-      // Which client's list this is, and what the others said. Carried so a
-      // failure names the thing that refused rather than the symptom.
-      formatSource: page.formatSource,
-      tried: page.tried,
-      proofToken: page.proofToken,
-      page: page.config,
-      force: already,
+    const offer = await send({ type: 'xplay.offer', meta: page.meta, force: again });
+    if (!offer || !offer.ok) {
+      setState(button, 'error', 'Failed', (offer && offer.message) || 'The extension did not answer. Reload the page.');
+      return;
+    }
+    if (!offer.needsAudio) {
+      setState(
+        button,
+        'done',
+        'In XPlay',
+        offer.split ? `Split into ${offer.split} tracks in XPlay.` : 'Already in your library.',
+      );
+      return;
+    }
+
+    setState(button, 'working', 'Fetching…', 'Collecting the audio from the player.');
+    const result = await harvest(page.meta.videoId, (progress) => {
+      if (progress.phase === 'ad') setState(button, 'working', 'After the ad…');
+      else if (progress.total) {
+        setState(button, 'working', `${Math.floor((progress.done / progress.total) * 100)}%`);
+      }
     });
-
-    if (!reply) {
-      setState(button, 'error', 'No answer', 'The extension did not answer. Reload the page.');
+    if (!result.ok) {
+      console.error('[XPlay]', result.message);
+      setState(button, 'error', 'Failed', result.message);
+      send({ type: 'xplay.cancelOffer', uploadId: offer.uploadId });
       return;
     }
-    if (!reply.ok) {
-      console.error('[XPlay]', reply.message);
-      setState(button, 'error', 'Failed', reply.message);
+
+    setState(button, 'working', 'Handing over…');
+    const handed = await upload(
+      { type: 'offer', uploadId: offer.uploadId },
+      new Uint8Array(result.buffer),
+      result.format,
+      result.meta,
+    );
+    if (handed.ok) {
+      setState(button, 'done', 'In XPlay', handed.message || 'Saved.');
+    } else {
+      console.error('[XPlay]', handed.message);
+      setState(button, 'error', 'Failed', handed.message);
     }
   };
 
-  // Progress arrives from the service worker, which is the only thing that
-  // knows how far along a transfer is.
-  chrome.runtime.onMessage.addListener((message) => {
-    if (!message || message.type !== 'xplay.progress') return;
-    const button = document.getElementById(BUTTON_ID);
-    if (!button || message.videoId !== videoIdOf()) return;
-
-    switch (message.phase) {
-      case 'known':
-        setState(button, 'done', 'In XPlay', 'Already in your library.');
-        break;
-      case 'fetching':
-        setState(button, 'working', `${message.percent}%`, 'Fetching the audio.');
-        break;
-      case 'uploading':
-        setState(button, 'working', 'Handing over…', 'Sending it to XPlay.');
-        break;
-      case 'done':
-        setState(button, 'done', 'In XPlay', message.message || 'Saved.');
-        break;
-      case 'failed':
-        // Also to the page's console: the tooltip holds the whole sentence but
-        // only for as long as the pointer is on the button, and this is the
-        // thing worth copying into a bug report.
-        console.error('[XPlay]', message.message);
-        setState(button, 'error', 'Failed', message.message);
-        break;
-    }
-  });
-
-  // YouTube replaces the page around the button on every navigation, and does
-  // it without a page load, so both hooks are needed: the event for the common
-  // case and the observer for the times the toolbar is rebuilt on its own.
+  // YouTube replaces the page around the button without a page load, so both
+  // the navigation event and an observer are needed.
   window.addEventListener('yt-navigate-finish', () => setTimeout(place, 300));
   window.addEventListener('yt-page-data-updated', () => setTimeout(place, 300));
 
-  // YouTube mutates the document more or less continuously, so the observer
-  // does the cheapest possible test and never runs the real work more than
-  // twice a second. Without the throttle this is a querySelector storm on a
-  // page that is already busy.
   let placing = 0;
-  const observer = new MutationObserver(() => {
-    if (document.getElementById(BUTTON_ID)) return;
+  new MutationObserver(() => {
+    const existing = document.getElementById(BUTTON_ID);
+    if (existing && existing.dataset.videoId === String(videoIdOf())) return;
     const now = Date.now();
     if (now - placing < 500) return;
     placing = now;
     place();
-  });
-  observer.observe(document.documentElement, { childList: true, subtree: true });
+  }).observe(document.documentElement, { childList: true, subtree: true });
 
   place();
+  // Lets the worker know a tab it opened is ready for work.
+  send({ type: 'xplay.tabReady', videoId: videoIdOf() });
 })();

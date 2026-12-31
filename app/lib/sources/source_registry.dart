@@ -34,6 +34,11 @@ enum LinkKind {
   audius('Audius'),
   archive('Internet Archive'),
   deezer('Deezer'),
+
+  // Read by the browser extension on the service's own page and handed over as
+  // a track list; nothing here can read such a link by itself.
+  yandexMusic('Yandex Music'),
+  zvuk('Zvuk'),
   searchQuery('Search'),
   unknown('Unrecognised');
 

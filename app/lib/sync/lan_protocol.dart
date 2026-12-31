@@ -6,7 +6,7 @@ import 'dart:convert';
 /// incompatibly. A peer running a different version is ignored rather than
 /// answered, so two app versions on one network cannot corrupt each other's
 /// libraries.
-const String lanProtocolVersion = '3';
+const String lanProtocolVersion = '4';
 
 /// The UDP port XPlay instances announce themselves on.
 ///
@@ -21,7 +21,23 @@ const String lanProtocolHeader = 'x-xplay-lan';
 
 /// The endpoint paths, relative to the instance's ephemeral HTTP port.
 const String lanSyncPath = '/v1/lane/sync';
-const String lanWhoamiPath = '/v1/lane/whoami';
+
+/// Opens a conversation with a paired device: proves it holds the shared
+/// secret and hands over the session id later requests are signed with.
+const String lanHelloPath = '/v1/lane/hello';
+
+/// Pairing. The only endpoints an unpaired device may use.
+const String lanPairStartPath = '/v1/lane/pair/start';
+const String lanPairFinishPath = '/v1/lane/pair/finish';
+const String lanPairCancelPath = '/v1/lane/pair/cancel';
+
+/// Sent, signed, by a device that has just unpaired.
+const String lanUnpairPath = '/v1/lane/unpair';
+
+/// Who is asking, a random value used once, and the signature over both.
+const String lanDeviceHeader = 'x-xplay-device';
+const String lanNonceHeader = 'x-xplay-nonce';
+const String lanSignatureHeader = 'x-xplay-signature';
 
 /// The endpoint a peer asks for the audio bytes of one of its downloaded
 /// tracks. The response body is the raw file; its audio metadata rides along
@@ -47,6 +63,9 @@ const String lanAudioClipEndHeader = 'x-xplay-audio-clip-end-ms';
 /// large library can still be a few megabytes of JSON. Anything above this is
 /// refused rather than buffered.
 const int lanMaxBodyBytes = 64 * 1024 * 1024;
+
+/// The same limit for pairing requests, which come from strangers.
+const int lanMaxPairingBytes = 4096;
 
 /// Largest announcement datagram we will send or parse.
 const int lanMaxDatagramBytes = 2048;

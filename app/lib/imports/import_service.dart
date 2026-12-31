@@ -18,7 +18,9 @@ import '../sources/spotify_account.dart';
 import '../sources/title_parser.dart';
 import '../sources/track_matcher.dart';
 import '../sources/track_source.dart';
+import 'page_list.dart';
 import 'spotify_export.dart';
+import 'spotify_liked_list.dart';
 
 /// What to do with a long video that has a track list in its description.
 enum ChapterMode {
@@ -285,6 +287,8 @@ class ImportService {
       LinkKind.deezer =>
         _previewCollection(trimmed, kind),
       LinkKind.searchQuery => _previewSearch(trimmed),
+      LinkKind.yandexMusic ||
+      LinkKind.zvuk ||
       LinkKind.unknown => throw ImportFailure.unrecognisedLink(input: trimmed),
     };
   }
@@ -739,6 +743,62 @@ class ImportService {
       queued: queued,
       starred: starred.length,
       playlist: playlist,
+    );
+  }
+
+  // ------------------------------------------------- from the browser's button
+
+  /// Imports what the browser extension's button sent: a link this app reads
+  /// itself, a track list the extension read off the page, or Liked Songs.
+  ///
+  /// A playlist sent a second time gains what is new in it rather than
+  /// becoming a second playlist.
+  Future<ImportResult> importFromBrowser(
+    Map<String, Object?> request, {
+    required AudioQuality quality,
+  }) async {
+    if (request['liked'] == true) {
+      return importLikedFromAccount(
+        SpotifyLikedList.parseEntries(request['tracks']),
+        quality: quality,
+      );
+    }
+
+    final ImportPreview found;
+    var isCollection = true;
+    if (request['tracks'] == null) {
+      final url = '${request['url'] ?? ''}';
+      if (_sources.classify(url) != LinkKind.deezer) {
+        throw ImportFailure.unrecognisedLink(input: url);
+      }
+      found = await _previewCollection(url, LinkKind.deezer);
+    } else {
+      final list = PageList.parse(request);
+      isCollection = list.isCollection;
+      found = ImportPreview(
+        title: list.title,
+        kind: list.kind,
+        origin: list.origin,
+        sourceUrl: list.url,
+        author: list.author,
+        artworkUrl: list.artworkUrl,
+        tracks: list.tracks,
+        alreadyInLibrary: _countExisting(list.tracks),
+      );
+    }
+
+    final url = found.sourceUrl ?? '';
+    final existing = url.isEmpty
+        ? null
+        : _library
+            .playlists()
+            .where((playlist) => !playlist.deleted && playlist.sourceUrl == url)
+            .firstOrNull;
+    return commit(
+      found,
+      quality: quality,
+      createPlaylist: isCollection && existing == null,
+      addToPlaylistId: existing?.id,
     );
   }
 

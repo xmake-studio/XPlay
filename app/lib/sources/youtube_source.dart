@@ -149,7 +149,7 @@ class YoutubeSource implements AudioSource, UploadIndex {
   http.Client? _extractorHttp;
 
   yt.YoutubeExplode get _yt => _client ??= yt.YoutubeExplode(
-        httpClient: yt.YoutubeHttpClient(
+        httpClient: _NoMediaGateClient(
           _extractorHttp = proxiedClient(_proxy),
         ),
       );
@@ -1261,9 +1261,37 @@ class YoutubeSource implements AudioSource, UploadIndex {
   /// different version string, and duplicate itags were being discarded by the
   /// merge anyway — so what the extra calls contributed to a successful
   /// resolve was, precisely, latency.
+  ///
+  /// ## Why a refused manifest is still returned
+  ///
+  /// The extractor used to decide, on our behalf, whether a manifest was worth
+  /// having: it sent a `HEAD` to the first stream in it — a *video* stream —
+  /// and threw on 403, retrying five times per client before moving on. That
+  /// was harmless while a refused address still got its first megabyte, and
+  /// it became the whole bug once YouTube started refusing every stream URL
+  /// from byte zero (measured 2026-12-18: every format of every client, 403 on
+  /// `bytes=0-65535`, and no HLS offered by the phone client either). Every
+  /// resolve then failed after about a hundred seconds of retries, reported
+  /// as "sign in to confirm you're not a bot" because that is what the last
+  /// rung of the ladder — the TV client — happened to say.
+  ///
+  /// It also meant the playback-session route in [download], which is the
+  /// only one that reaches the media from such an address, was never reached:
+  /// it needs nothing from the manifest but the itags and their sizes, and it
+  /// never got them.
+  ///
+  /// So the extractor's check is switched off (see [_NoMediaGateClient]) and
+  /// made here instead, against the audio stream this app actually takes. A
+  /// client whose URLs answer wins outright, as before. One whose URLs are
+  /// refused is kept and the ladder carries on; if nothing better turns up,
+  /// the refused manifest is returned and [resolveStreams] routes around the
+  /// refusal exactly as it already does for the one-megabyte budget. Minting
+  /// fresh visitor ids is skipped for that case: a refused *URL* is a verdict
+  /// on the address, not on the id, and the player call already succeeded.
   Future<yt.StreamManifest> _manifest(String videoId) async {
     Object? lastError;
     StackTrace? lastStack;
+    yt.StreamManifest? refused;
 
     for (var attempt = 0; attempt < 3; attempt++) {
       // Attempt 0 uses whatever is cached; every attempt after it insists on an
@@ -1285,20 +1313,79 @@ class YoutubeSource implements AudioSource, UploadIndex {
       ];
 
       for (final client in clients) {
+        final yt.StreamManifest manifest;
         try {
-          return await _yt.videos.streamsClient.getManifest(
+          manifest = await _yt.videos.streamsClient.getManifest(
             videoId,
             ytClients: [client],
             requireWatchPage: false,
           );
         } catch (error, stackTrace) {
+          log.debug(
+            _tag,
+            'player call for $videoId as ${_clientName(client)} '
+            'failed: $error',
+          );
           lastError = error;
           lastStack = stackTrace;
+          continue;
         }
+
+        if (!await _mediaRefused(manifest)) return manifest;
+        log.debug(
+          _tag,
+          'stream URLs for $videoId from ${_clientName(client)} are refused',
+        );
+        refused ??= manifest;
       }
+
+      // The player answered and the media did not: a fresh visitor id does
+      // not change that, and two more rounds would only cost time.
+      if (refused != null) break;
+    }
+
+    if (refused != null) {
+      log.info(
+        _tag,
+        'every stream URL for $videoId is refused from this address; '
+        'keeping the manifest for the playback-session route',
+      );
+      return refused;
     }
 
     Error.throwWithStackTrace(lastError!, lastStack!);
+  }
+
+  static String _clientName(yt.YoutubeApiClient client) {
+    final context = client.payload['context'] as Map?;
+    final info = context?['client'] as Map?;
+    return '${info?['clientName']} ${info?['clientVersion']}';
+  }
+
+  /// Whether YouTube refuses the stream this app would take from [manifest].
+  ///
+  /// The check the extractor used to make for us — see [_manifest] — but
+  /// asked of the best audio stream rather than of whatever happened to be
+  /// listed first, which is a video stream XPlay never downloads. Only a 403
+  /// counts: anything else, a timeout included, is a fact about the network
+  /// and is left for the transfer to discover.
+  Future<bool> _mediaRefused(yt.StreamManifest manifest) async {
+    final audio = manifest.audioOnly.toList();
+    if (audio.isEmpty) return false;
+    audio.sort((a, b) => b.bitrate.compareTo(a.bitrate));
+    final best = audio.firstWhere(
+      (s) => s.audioCodec.toLowerCase().contains('opus'),
+      orElse: () => audio.first,
+    );
+    try {
+      final response = await _http
+          .head(best.url, headers: {'User-Agent': _headsetUserAgent})
+          .timeout(const Duration(seconds: 15));
+      return response.statusCode == 403;
+    } on Object catch (error) {
+      log.debug(_tag, 'stream check failed: $error');
+      return false;
+    }
   }
 
   // ------------------------------------------------------------- api clients
@@ -2019,7 +2106,20 @@ class YoutubeSource implements AudioSource, UploadIndex {
     final total = stream.sizeBytes;
     final assembler = SabrAssembler();
 
+    // State the server hands out and expects back on every later request —
+    // see [UmpPart.sabrContextUpdate]. Sending the captured context unchanged
+    // was served a few segments and then nothing.
+    final contexts = <int, Uint8List>{};
+    // The pause the server last asked for, honoured before the next request.
+    var backoffMs = 0;
+
     Future<SabrResponse> ask(SabrFormat format, int atMs) async {
+      if (backoffMs > 0) {
+        await Future<void>.delayed(
+          Duration(milliseconds: math.min(backoffMs, 15000)),
+        );
+        backoffMs = 0;
+      }
       final response = await _http
           .post(
             Uri.parse(session.playbackUrl),
@@ -2028,10 +2128,23 @@ class YoutubeSource implements AudioSource, UploadIndex {
               session: session,
               format: format,
               atMs: atMs,
+              contexts: contexts,
             ),
           )
           .timeout(const Duration(seconds: 60));
-      return readSabrResponse(response.bodyBytes, itag: itag);
+      final answer = readSabrResponse(response.bodyBytes, itag: itag);
+      contexts.addAll(answer.contextUpdates);
+      backoffMs = answer.backoffMs ?? 0;
+      if (answer.chunks.isEmpty) {
+        log.debug(
+          _tag,
+          'session answer for ${ref.baseId} at ${atMs}ms held no media: '
+          'parts ${answer.partTypes}'
+          '${answer.backoffMs == null ? '' : ', back off ${answer.backoffMs}ms'}'
+          '${answer.reload ? ', reload asked' : ''}',
+        );
+      }
+      return answer;
     }
 
     // The opening answer names the format properly and carries the
@@ -2044,6 +2157,19 @@ class YoutubeSource implements AudioSource, UploadIndex {
     );
 
     final format = opening.format;
+
+    // Told to fetch a new player response: this capture will not be served,
+    // here or on a retry. Dropped so the retry captures afresh, and reported
+    // as something the queue retries — falling through to the ranged reader
+    // instead would end in the direct route's refusal, which is permanent and
+    // says nothing about this.
+    if (format == null && opening.reload) {
+      _sabrSessions?.forget(ref.baseId);
+      throw NetworkFailure.timeout(
+        what: 'The browser session',
+        cause: 'YouTube asked for a fresh session for ${ref.baseId}',
+      );
+    }
 
     // Nothing at all came back for this itag, and the server did not say why.
     // That is not a refusal: it is a session that plays a different set of
@@ -2732,4 +2858,31 @@ class _Described {
 /// safe — no caller has seen anything yet.
 class _SabrFormatNotServed implements Exception {
   const _SabrFormatNotServed();
+}
+
+/// The extractor's HTTP client, minus its veto over stream URLs.
+///
+/// `getManifest` sends a `HEAD` to the first stream of every answer and throws
+/// the whole manifest away on 403 — after retrying it five times. From an
+/// address YouTube refuses media to, that turned every resolve into a hundred
+/// seconds of retries ending in someone else's error, and kept the one route
+/// that still works from ever seeing an itag. See [YoutubeSource._manifest],
+/// which makes the same check itself against the stream it will actually use.
+///
+/// Only `HEAD` to the media hosts is answered locally. The library also uses
+/// `HEAD` to learn the length of a format the player response did not size;
+/// such a format now comes back without one and is dropped, which for audio
+/// does not arise — every adaptive audio format carries `contentLength`.
+class _NoMediaGateClient extends yt.YoutubeHttpClient {
+  _NoMediaGateClient(super.httpClient);
+
+  @override
+  Future<http.Response> head(Uri url, {Map<String, String>? headers}) {
+    if (url.host.endsWith('.googlevideo.com')) {
+      return Future.value(
+        http.Response('', 200, request: http.Request('HEAD', url)),
+      );
+    }
+    return super.head(url, headers: headers);
+  }
 }

@@ -226,6 +226,7 @@ class YoutubeAttestation {
       // On the video that is actually wanted whenever there is one, so the
       // first download of a run pays for one capture rather than two.
       final warmOn = videoId ?? warmUpVideoId;
+      await _freshVisitor();
       await controller.loadUrl(
         urlRequest: URLRequest(
           url: WebUri('https://www.youtube.com/watch?v=$warmOn'),
@@ -239,9 +240,15 @@ class YoutubeAttestation {
         timeout,
         () async {
           final answer = await controller.evaluateJavascript(
-            source: 'window.__xplayCaptured === true',
+            source: 'window.__xplayCaptured === true ? "yes" : '
+                '(window.__xplayRefused ? "refused" : "")',
           );
-          return answer == true || answer == 'true' ? true : null;
+          if (answer == 'yes') return true;
+          // Refused before any media request: see [_processAttempts]. Giving
+          // up now lets the caller try a fresh process instead of waiting
+          // out the whole timeout on a page that has already been answered.
+          if (answer == 'refused') return false;
+          return null;
         },
       );
 
@@ -333,7 +340,41 @@ class YoutubeAttestation {
   /// it arrives and pays none of this.
   static const Duration _strongProofGrace = Duration(seconds: 12);
 
+  /// Why the page's own player was refused, when it was; reset per attempt.
+  String? _pageRefused;
+
+  /// How many fresh browser processes one video may be given.
+  ///
+  /// Measured through a VPN exit on 2026-12-18, fourteen page loads: the first
+  /// load in a newly started browser process played every time, and almost
+  /// every later load in the same process was refused outright — its player
+  /// call answered "Video unavailable", so no media request was ever made and
+  /// the capture waited out its full minute for nothing. Cookies and the user
+  /// agent made no difference; a new process did.
+  static const int _processAttempts = 3;
+
   Future<SabrSession?> _sessionFor(String videoId) async {
+    for (var attempt = 0; attempt < _processAttempts; attempt++) {
+      _pageRefused = null;
+      final session = await _sessionOnce(videoId);
+      if (session != null) return session;
+
+      // Nothing to gain from a fresh process when the engine cannot start at
+      // all, and the warm-up has already said so in the log.
+      if (_engine == null) return null;
+
+      log.info(
+        _tag,
+        'the engine page produced no session for $videoId'
+        '${_pageRefused == null ? '' : ' (its player was refused: $_pageRefused)'}'
+        '; starting a fresh browser process',
+      );
+      await dispose();
+    }
+    return null;
+  }
+
+  Future<SabrSession?> _sessionOnce(String videoId) async {
     // Warmed up on this video when the engine is starting cold, so the first
     // download of a run is not charged for a capture of something else first.
     if (!await warmUp(videoId: videoId)) return null;
@@ -375,6 +416,7 @@ class YoutubeAttestation {
       // this page already playing this video, and reloading it would throw
       // away the URL that goes with the proof and start the wait again.
       if (best == null) {
+        await _freshVisitor();
         await controller.loadUrl(
           urlRequest: URLRequest(
             url: WebUri('https://www.youtube.com/watch?v=$videoId'),
@@ -385,7 +427,13 @@ class YoutubeAttestation {
       await _pollUntil<Object>(
         controller,
         const Duration(seconds: 60),
-        () async => settle(await _peek(controller, videoId)) ? true : null,
+        () async {
+          if (settle(await _peek(controller, videoId))) return true;
+          // The page's player was told the video will not play. No media
+          // request is coming, so there is nothing to wait for — unless a
+          // capture already landed before the refusal, which is still usable.
+          return best == null && _pageRefused != null ? false : null;
+        },
       );
       if (best != null) return _accept(videoId, best!);
 
@@ -437,6 +485,8 @@ class YoutubeAttestation {
             '${jsonEncode(videoId)})',
       );
       final answer = _decode(raw);
+      final refused = answer?['refused'];
+      if (refused is String && refused.isNotEmpty) _pageRefused = refused;
       if (answer == null || answer['ok'] != true) return null;
 
       return _Capture(
@@ -530,6 +580,33 @@ class YoutubeAttestation {
       // ordinary case, and no session at all is the worse outcome.
       log.warn(_tag, 'could not mute the engine at the browser level: $error');
       return null;
+    }
+  }
+
+  /// Forgets every cookie the engine holds, so the next page load is a new
+  /// anonymous visitor.
+  ///
+  /// ## Why every capture starts from nothing
+  ///
+  /// Measured through a VPN exit on 2026-12-18: a visitor id that has played
+  /// one video from that address is refused for the next — the page's own
+  /// player call answers "Video unavailable" and no media request is ever
+  /// made. A new visitor plays; the one after it, on the same cookie, does
+  /// not. The engine's profile is persistent, so without this a refused
+  /// visitor was carried into every later capture and across restarts, and
+  /// the route stopped working entirely after its first download.
+  ///
+  /// Nothing is lost: the engine is never signed in, and everything a capture
+  /// needs is minted by the page it is about to load.
+  Future<void> _freshVisitor() async {
+    try {
+      final environment = _environment;
+      final jar = environment == null
+          ? CookieManager.instance()
+          : CookieManager.instance(webViewEnvironment: environment);
+      await jar.deleteAllCookies();
+    } on Object catch (error) {
+      log.debug(_tag, 'could not clear the engine cookies: $error');
     }
   }
 
@@ -774,6 +851,11 @@ class YoutubeAttestation {
   window.__xplayCaptured = false;
   window.__xplayContext = null;
   window.__xplayProofBytes = 0;
+  window.__xplayServedUrl = null;
+  window.__xplayServedContext = null;
+  window.__xplayServedProofBytes = 0;
+  window.__xplayServedConfig = null;
+  window.__xplayRefused = null;
 
   function toBase64(buffer) {
     var bytes = new Uint8Array(buffer);
@@ -866,28 +948,129 @@ class YoutubeAttestation {
     } catch (e) {}
   }
 
+  // Whether a UMP response body carries any media (part 21).
+  function servedMedia(bytes) {
+    var p = 0;
+    function read() {
+      var f = bytes[p];
+      var size = f < 128 ? 1 : f < 192 ? 2 : f < 224 ? 3 : f < 240 ? 4 : 5;
+      p++;
+      if (size === 1) return f;
+      if (size === 2) { var a = (f & 0x3f) | (bytes[p] << 6); p += 1; return a; }
+      if (size === 3) { var b = (f & 0x1f) | (bytes[p] << 5) | (bytes[p + 1] << 13); p += 2; return b; }
+      if (size === 4) { var c = (f & 0x0f) | (bytes[p] << 4) | (bytes[p + 1] << 12) | (bytes[p + 2] << 20); p += 3; return c; }
+      var d = bytes[p] + bytes[p + 1] * 256 + bytes[p + 2] * 65536 + bytes[p + 3] * 16777216;
+      p += 4;
+      return d;
+    }
+    while (p < bytes.length) {
+      var type = read();
+      var length = read();
+      if (type === 21 && length > 0) return true;
+      p += length;
+    }
+    return false;
+  }
+
+  // The request whose answer actually carried media, kept as a pair with the
+  // streamer context it was sent with.
+  //
+  // ## Why the proof alone is not enough to pick the URL
+  //
+  // The player's first media request goes to the primary host named in the
+  // player response, and from some networks that host no longer serves: it
+  // answers with a back-off and no media at all (measured 2026-12-18 through
+  // a VPN exit — "back off 8.8 s", nothing else). The player then repeats the
+  // request against a fallback host, which serves normally. A capture keyed
+  // on proof strength alone kept whichever URL happened to carry the longest
+  // proof, which was often the dead primary — and replayed from the app that
+  // URL answers "no media", then "reload the player response", for every
+  // request. The same body replayed against the host that served it is
+  // answered in full. So the session is taken from a request that was seen
+  // to work.
+  function noteServed(buffer, url) {
+    try {
+      var found = field(new Uint8Array(buffer), 19);
+      if (!found || !found.length) return;
+      var proof = field(found, 2);
+      var bytes = proof ? proof.length : 0;
+      if (window.__xplayServedUrl && bytes < window.__xplayServedProofBytes) {
+        return;
+      }
+      // The ustreamer config travels with the pair as well. The page's player
+      // response can be replaced mid-playback — the player reloads it when
+      // a host tells it to — and a config out of the new response sent with
+      // a context minted against the old one is answered
+      // `sabr.malformed_config`.
+      var config = field(new Uint8Array(buffer), 5);
+      window.__xplayServedConfig = config && config.length
+        ? toBase64(config) : null;
+      window.__xplayServedContext = toBase64(found);
+      window.__xplayServedProofBytes = bytes;
+      window.__xplayServedUrl = url;
+    } catch (e) {}
+  }
+
   var nativeFetch = window.fetch;
   window.fetch = function (input, init) {
+    var body = null;
+    var url = '';
     try {
-      var url = typeof input === 'string' ? input : (input && input.url) || '';
+      url = typeof input === 'string' ? input : (input && input.url) || '';
       // Every playback request is inspected, not just the first: the first
       // carries no proof of origin, so stopping at it never captures one.
       if (url.indexOf('videoplayback') !== -1) {
         if (typeof Request !== 'undefined' && input instanceof Request &&
             input.method === 'POST') {
-          input.clone().arrayBuffer().then(function (buffer) {
-            note(buffer, url);
-          }).catch(function () {});
+          body = input.clone().arrayBuffer();
         } else if (init && init.body &&
                    (init.body instanceof ArrayBuffer || ArrayBuffer.isView(init.body))) {
-          var body = init.body;
-          note(body instanceof ArrayBuffer
-            ? body
-            : body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength), url);
+          var raw = init.body;
+          body = Promise.resolve(raw instanceof ArrayBuffer
+            ? raw.slice(0)
+            : raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+        }
+        if (body) {
+          body.then(function (buffer) { note(buffer, url); })
+            .catch(function () {});
         }
       }
     } catch (e) {}
-    return nativeFetch.apply(this, arguments);
+    var answer = nativeFetch.apply(this, arguments);
+    // A player response the page fetched for itself that says the video will
+    // not play here. Seen through a VPN on every page load after the first in
+    // a browser process: the page's own player is refused ("Video
+    // unavailable") and will never make a media request, so waiting for one
+    // only costs the full timeout. Published so the Dart side can give up on
+    // this process at once and start a fresh one, which plays.
+    if (/\/youtubei\/v1\/player(\?|$)/.test(url)) {
+      try {
+        answer.then(function (response) {
+          return response.clone().json().then(function (json) {
+            var status = (json && json.playabilityStatus) || {};
+            // Only the statuses that mean "not here": the page fetches
+            // other things through this endpoint whose status field holds
+            // something else entirely.
+            if (['UNPLAYABLE', 'ERROR', 'LOGIN_REQUIRED']
+                .indexOf(status.status) !== -1) {
+              window.__xplayRefused = status.status + ': ' + (status.reason || '');
+            }
+          });
+        }).catch(function () {});
+      } catch (e) {}
+    }
+    if (body) {
+      try {
+        answer.then(function (response) {
+          if (!response.ok) return;
+          return Promise.all([response.clone().arrayBuffer(), body])
+            .then(function (pair) {
+              if (servedMedia(new Uint8Array(pair[0]))) noteServed(pair[1], url);
+            });
+        }).catch(function () {});
+      } catch (e) {}
+    }
+    return answer;
   };
 
   function config() {
@@ -921,8 +1104,14 @@ class YoutubeAttestation {
   // paired with another client's URL is ignored, and a URL taken from the
   // player endpoint instead of from the player is refused.
   window.__xplayPeek = function (videoId) {
-    if (!window.__xplayContext || !window.__xplayUrl) {
-      return JSON.stringify({ ok: false, message: 'nothing captured yet' });
+    if (!window.__xplayServedContext || !window.__xplayServedUrl) {
+      return JSON.stringify({
+        ok: false,
+        refused: window.__xplayRefused || null,
+        message: window.__xplayContext
+          ? 'no request has been served media yet'
+          : 'nothing captured yet'
+      });
     }
 
     var response = playerResponse();
@@ -936,7 +1125,7 @@ class YoutubeAttestation {
     var media = (response.playerConfig || {}).mediaCommonConfig || {};
     var request = media.mediaUstreamerRequestConfig || {};
     var blob = request.videoPlaybackUstreamerConfig;
-    if (!blob) {
+    if (!blob && !window.__xplayServedConfig) {
       return JSON.stringify({
         ok: false, message: 'the page carries no ustreamer config'
       });
@@ -944,10 +1133,10 @@ class YoutubeAttestation {
 
     return JSON.stringify({
       ok: true,
-      playbackUrl: window.__xplayUrl,
-      ustreamerConfig: toStandardBase64(blob),
-      streamerContext: window.__xplayContext,
-      proofBytes: window.__xplayProofBytes || 0
+      playbackUrl: window.__xplayServedUrl,
+      ustreamerConfig: window.__xplayServedConfig || toStandardBase64(blob),
+      streamerContext: window.__xplayServedContext,
+      proofBytes: window.__xplayServedProofBytes || 0
     });
   };
 

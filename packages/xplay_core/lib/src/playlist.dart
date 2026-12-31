@@ -13,6 +13,8 @@ enum PlaylistOrigin {
   audius('Imported from Audius'),
   archive('Imported from the Internet Archive'),
   deezer('Imported from Deezer'),
+  yandexMusic('Imported from Yandex Music'),
+  zvuk('Imported from Zvuk'),
 
   /// The one playlist the app owns rather than the user: everything starred,
   /// and nothing else. See [Playlist.likedId].

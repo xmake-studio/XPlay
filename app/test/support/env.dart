@@ -119,7 +119,13 @@ class TestEnv {
   /// test that never asks for it opens no sockets. A test that wants real LAN
   /// exchange injects its own instance with discovery pointed at loopback — see
   /// test/lan_sync_test.dart.
-  LanSyncService get lanSync => _lanSync ??= LanSyncService(
+  /// Makes the app under test use [service], which its owner disposes.
+  void useLanSync(LanSyncService service) => _injectedLanSync = service;
+  LanSyncService? _injectedLanSync;
+
+  LanSyncService get lanSync => _injectedLanSync ?? _ownLanSync;
+
+  LanSyncService get _ownLanSync => _lanSync ??= LanSyncService(
         database: database,
         tracks: tracks,
         playlists: playlists,

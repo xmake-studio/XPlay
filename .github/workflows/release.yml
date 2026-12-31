@@ -1,0 +1,119 @@
+name: Release
+
+# A tag like v0.2.0 builds everything and publishes a release. Started by hand,
+# it builds the same files and only attaches them to the run.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: "3.44.9"
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: node extension/smoke.mjs
+      - run: dart pub get && dart test
+        shell: bash
+        working-directory: packages/xplay_core
+      - run: flutter test
+        working-directory: app
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - uses: nuget/setup-nuget@v2
+      - name: Build
+        shell: pwsh
+        run: ./tool/package-windows.ps1
+      - name: Pack
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}"
+          New-Item -ItemType Directory out | Out-Null
+          Compress-Archive dist/windows/* "out/XPlay-$version-windows.zip"
+          Compress-Archive dist/windows/extension "out/XPlay-$version-extension.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+          if-no-files-found: error
+
+  android:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Signing key
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::Add the ANDROID_* secrets first (docs/DEVELOPMENT.md, Releasing). An APK signed with a throwaway key could never be updated."
+              exit 1
+            fi
+            echo "::warning::No signing key: this APK is for trying out only."
+            exit 0
+          fi
+          echo "$KEYSTORE" | base64 -d > app/android/release.jks
+          printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > app/android/key.properties
+      - run: flutter build apk --release --split-per-abi
+        working-directory: app
+      - name: Pack
+        run: |
+          version="${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}"
+          mkdir out
+          apk=app/build/app/outputs/flutter-apk
+          cp "$apk/app-arm64-v8a-release.apk" "out/XPlay-$version-android-arm64.apk"
+          cp "$apk/app-armeabi-v7a-release.apk" "out/XPlay-$version-android-armv7.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "XPlay $GITHUB_REF_NAME" --generate-notes

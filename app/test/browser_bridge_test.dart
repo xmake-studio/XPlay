@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/downloads/file_downloader.dart';
 import 'package:xplay/imports/browser_bridge.dart';
 import 'package:xplay_core/xplay_core.dart';
 
@@ -33,6 +34,7 @@ void main() {
       library: env.library,
       downloads: env.downloads,
       settings: env.settings,
+      imports: env.imports,
     );
     await bridge.start();
     client = HttpClient();
@@ -52,9 +54,14 @@ void main() {
     Object? json,
     List<int>? bytes,
     String? withToken = token,
+    String? origin,
+    Map<String, String>? query,
   }) async {
-    final request = await client.openUrl(method, url(path));
+    var target = url(path);
+    if (query != null) target = target.replace(queryParameters: query);
+    final request = await client.openUrl(method, target);
     if (withToken != null) request.headers.set('x-xplay-token', withToken);
+    if (origin != null) request.headers.set('origin', origin);
     if (json != null) {
       request.headers.contentType = ContentType.json;
       request.add(utf8.encode(jsonEncode(json)));
@@ -383,6 +390,378 @@ void main() {
       await response.drain<void>();
 
       expect(response.headers.value('access-control-allow-origin'), isNull);
+    });
+  });
+
+  group('a mix with a track list', () {
+    const mixId = 'mixmixmix01';
+    const description = 'Californian sunset, part one.\n\n'
+        '00:00 Artist One - First Song\n'
+        '03:10 Artist Two - Second Song\n'
+        '07:45 Artist Three - Third Song (Extended Mix)\n'
+        '12:00 Artist Four - Fourth Song\n';
+    Map<String, Object?> mix({Object? chapters, String text = description}) => {
+          'videoId': mixId,
+          'title': 'Californian sunset - house mix n1',
+          'channel': 'Volkovitsh',
+          'durationMs': 15 * 60 * 1000,
+          'description': text,
+          if (chapters != null) 'chapters': chapters,
+          'container': 'webm',
+          'codec': 'opus',
+          'bitrateKbps': 140,
+        };
+
+    List<Track> chaptersOf(String videoId) => [
+          for (final seconds in [0, 190, 465, 720])
+            if (env.library.trackBySource(
+                  const SourceRef(provider: 'youtube', id: mixId)
+                      .clipAt(Duration(seconds: seconds)),
+                ) case final track?)
+              track,
+        ];
+
+    test('is split into one track per song, all playing the one file',
+        () async {
+      final bytes = List<int>.filled(8192, 3);
+      final committed = await handOver(mix(), bytes);
+      expect(committed['split'], 4);
+
+      final tracks = chaptersOf(mixId);
+      expect(tracks, hasLength(4));
+      expect(tracks.map((t) => t.title),
+          ['First Song', 'Second Song', 'Third Song (Extended Mix)',
+              'Fourth Song']);
+      expect(tracks.first.artist, 'Artist One');
+      expect(tracks.every((t) => t.isDownloaded), isTrue);
+      expect(tracks.map((t) => t.audio!.relativePath).toSet(), hasLength(1),
+          reason: 'one download, sliced');
+      expect(tracks[1].audio!.clipStart, const Duration(seconds: 190));
+      expect(tracks[1].audio!.clipEnd, const Duration(seconds: 465));
+      expect(tracks.last.audio!.clipEnd, const Duration(minutes: 15));
+      expect(
+        File(env.storage.absolutePath(tracks.first.audio!.relativePath))
+            .lengthSync(),
+        bytes.length,
+      );
+      expect(env.library.trackBySource(
+        const SourceRef(provider: 'youtube', id: mixId),
+      )?.source?.id, isNot(mixId), reason: 'no row for the whole video');
+      expect(
+        env.library.playlists().where((p) => p.name == mix()['title']),
+        hasLength(1),
+      );
+
+      // The button asks again on the next visit, and the mix is there.
+      final (_, state) = await send('GET', '/library?videoId=$mixId');
+      expect(state['downloaded'], isTrue);
+    });
+
+    test('falls back to YouTube\'s chapter markers when the description '
+        'has no track list', () async {
+      final committed = await handOver(
+        mix(
+          text: 'No timestamps here.',
+          chapters: [
+            {'title': 'Artist One - First Song', 'startMs': 0},
+            {'title': 'Artist Two - Second Song', 'startMs': 190000},
+            {'title': 'Artist Three - Third Song', 'startMs': 465000},
+            {'title': 'Artist Four - Fourth Song', 'startMs': 720000},
+          ],
+        ),
+        List<int>.filled(1024, 1),
+      );
+      expect(committed['split'], 4);
+      expect(chaptersOf(mixId), hasLength(4));
+    });
+
+    test('a copy saved whole is split in place, without fetching it again',
+        () async {
+      // As the button used to leave it: the mix as one long track.
+      final whole = await handOver(
+        mix(text: 'No timestamps here.'),
+        List<int>.filled(2048, 9),
+      );
+      final wholeTrack = env.library.track(whole['trackId']! as String)!;
+      final file = env.storage.absolutePath(wholeTrack.audio!.relativePath);
+
+      // Pressed again on a page that now reports the track list.
+      final (_, offered) =
+          await send('POST', '/offer', json: {...mix(), 'force': true});
+      expect(offered['needsAudio'], isFalse);
+      expect(offered['split'], 4);
+
+      final tracks = chaptersOf(mixId);
+      expect(tracks, hasLength(4));
+      expect(tracks.first.audio!.relativePath, wholeTrack.audio!.relativePath);
+      expect(File(file).existsSync(), isTrue,
+          reason: 'the file outlives the row it was first saved under');
+      expect(env.library.track(wholeTrack.id)?.deleted ?? true, isTrue,
+          reason: 'the whole-video row is replaced by the songs');
+    });
+  });
+
+  group('connecting without a pasted token', () {
+    test('hands the token to its own extension straight away', () async {
+      final (status, body) = await send(
+        'POST',
+        '/pair',
+        json: {'browser': 'Google Chrome'},
+        withToken: null,
+        origin: 'chrome-extension://${BrowserBridge.extensionId}',
+      );
+      expect(status, 200);
+      expect(body['token'], token);
+    });
+
+    test('turns a web page away', () async {
+      final (status, body) = await send(
+        'POST',
+        '/pair',
+        json: {},
+        withToken: null,
+        origin: 'https://www.youtube.com',
+      );
+      expect(status, 403);
+      expect(body.containsKey('token'), isFalse);
+    });
+
+    test('asks the user about any other extension, and answers once allowed',
+        () async {
+      final (_, asked) = await send(
+        'POST',
+        '/pair',
+        json: {'browser': 'Brave'},
+        withToken: null,
+        origin: 'chrome-extension://someotherextensionidxxxxxxxxxxxx',
+      );
+      expect(asked['pending'], isTrue);
+      expect(asked.containsKey('token'), isFalse);
+      final id = asked['requestId']! as String;
+
+      final (_, waiting) = await send('GET', '/pair/$id', withToken: null);
+      expect(waiting['pending'], isTrue);
+      expect(bridge.pendingPairs.single.browser, 'Brave');
+
+      bridge.answerPair(id, allow: true);
+      final (_, allowed) = await send('GET', '/pair/$id', withToken: null);
+      expect(allowed['token'], token);
+      expect(bridge.pendingPairs, isEmpty);
+    });
+
+    test('a refused extension is told so and gets nothing', () async {
+      final (_, asked) = await send(
+        'POST',
+        '/pair',
+        json: {},
+        withToken: null,
+        origin: 'chrome-extension://someotherextensionidxxxxxxxxxxxx',
+      );
+      final id = asked['requestId']! as String;
+      bridge.answerPair(id, allow: false);
+      final (_, refused) = await send('GET', '/pair/$id', withToken: null);
+      expect(refused['denied'], isTrue);
+      expect(refused.containsKey('token'), isFalse);
+    });
+  });
+
+  group('fetching for the download queue', () {
+    late String partialPath;
+
+    setUp(() {
+      partialPath = env.storage.partialPathFor('job-under-test');
+    });
+
+    Future<StreamCandidate> ask({CancellationToken? cancel}) => bridge.fetch(
+          videoId: 'dQw4w9WgXcQ',
+          title: 'Song',
+          partialPath: partialPath,
+          token: cancel ?? CancellationToken(),
+          onProgress: (_, __) {},
+        );
+
+    Future<String> listedJob() async {
+      for (var i = 0; i < 20; i++) {
+        final (_, listed) = await send('GET', '/jobs');
+        final jobs = listed['jobs']! as List<Object?>;
+        if (jobs.isNotEmpty) {
+          final job = jobs.single! as Map<String, Object?>;
+          expect(job['videoId'], 'dQw4w9WgXcQ');
+          return job['id']! as String;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      fail('the video was never listed');
+    }
+
+    test('lists the video, takes the bytes into the partial file, and '
+        'describes what arrived', () async {
+      final fetched = ask();
+      final id = await listedJob();
+      expect(bridge.available, isTrue, reason: 'it has just been asked');
+
+      await send('POST', '/jobs/$id/progress', json: {'done': 10, 'total': 20});
+      // Taken: not offered to a second tab while this one works on it.
+      final (_, again) = await send('GET', '/jobs');
+      expect(again['jobs'], isEmpty);
+
+      final audio = List<int>.generate(4096, (i) => i & 0xff);
+      final (status, _) = await send(
+        'POST',
+        '/jobs/$id/audio',
+        bytes: audio,
+        query: {
+          'container': 'webm',
+          'codec': 'opus',
+          'bitrateKbps': '135',
+          'sampleRate': '48000',
+          'channels': '2',
+        },
+      );
+      expect(status, 200);
+
+      final stream = await fetched;
+      expect(stream.sizeBytes, audio.length);
+      expect(stream.container, 'webm');
+      expect(stream.codec, AudioCodec.opus);
+      expect(stream.bitrateKbps, 135);
+      expect(File(partialPath).readAsBytesSync(), audio);
+    });
+
+    test('passes on what the browser said when it could not', () async {
+      final fetched = expectLater(
+        ask(),
+        throwsA(
+          isA<SourceFailure>()
+              .having((f) => f.code, 'code', 'source.browser_failed')
+              .having((f) => f.message, 'message', contains('after 40%')),
+        ),
+      );
+      final id = await listedJob();
+      await send(
+        'POST',
+        '/jobs/$id/failed',
+        json: {'message': 'YouTube stopped sending this video after 40%.'},
+      );
+      await fetched;
+    });
+
+    test('stops waiting when no browser is connected', () async {
+      final quick = BrowserBridge(
+        library: env.library,
+        downloads: env.downloads,
+        settings: env.settings,
+        unclaimedPatience: const Duration(milliseconds: 200),
+      );
+      addTearDown(quick.dispose);
+      await expectLater(
+        quick.fetch(
+          videoId: 'dQw4w9WgXcQ',
+          title: 'Song',
+          partialPath: partialPath,
+          token: CancellationToken(),
+          onProgress: (_, __) {},
+        ),
+        throwsA(
+          isA<SourceFailure>()
+              .having((f) => f.message, 'message', contains('not connected')),
+        ),
+      );
+    });
+
+    test('lets go when the download is cancelled', () async {
+      final cancel = CancellationToken();
+      final fetched =
+          expectLater(ask(cancel: cancel), throwsA(isA<CancelledFailure>()));
+      await listedJob();
+      cancel.cancel();
+      await fetched;
+      final (_, listed) = await send('GET', '/jobs');
+      expect(listed['jobs'], isEmpty);
+    });
+  });
+
+  group('a list from a streaming service', () {
+    Map<String, Object?> list(List<String> ids, {bool collection = true}) => {
+          'service': 'spotify',
+          'url': 'https://open.spotify.com/playlist/abc',
+          'title': 'Road mix',
+          'isCollection': collection,
+          'tracks': [
+            for (final id in ids)
+              {
+                'id': id,
+                'title': 'Song $id (feat. Guest)',
+                'artists': ['Main', 'Second'],
+                'album': 'Album',
+                'durationMs': 185000,
+              },
+          ],
+        };
+
+    test('becomes a playlist of songs to be found elsewhere', () async {
+      final (status, body) =
+          await send('POST', '/import', json: list(['a', 'b', 'a']));
+      expect(status, 200);
+      expect(body['added'], 2);
+      final track = env.library.trackBySource(
+          const SourceRef(provider: 'spotify', id: 'a'))!;
+      expect(track.title, 'Song a');
+      expect(track.artist, 'Main');
+      expect(track.duration, const Duration(seconds: 185));
+      final playlist =
+          env.library.playlists().singleWhere((p) => p.name == 'Road mix');
+      expect(playlist.trackIds, hasLength(2));
+      expect(playlist.origin, PlaylistOrigin.spotify);
+    });
+
+    test('sent again only adds what is new to the same playlist', () async {
+      await send('POST', '/import', json: list(['a', 'b']));
+      final (_, body) =
+          await send('POST', '/import', json: list(['a', 'b', 'c']));
+      expect(body['added'], 1);
+      final playlist =
+          env.library.playlists().singleWhere((p) => p.name == 'Road mix');
+      expect(playlist.trackIds, hasLength(3));
+    });
+
+    test('a single track makes no playlist', () async {
+      await send('POST', '/import', json: list(['a'], collection: false));
+      expect(env.library.playlists().where((p) => p.name == 'Road mix'),
+          isEmpty);
+      expect(env.tracks.all(), hasLength(1));
+    });
+
+    test('Liked Songs are starred, in the order of the page', () async {
+      final (status, _) = await send('POST', '/import', json: {
+        'liked': true,
+        'tracks': [
+          {'id': 'older', 'position': 2, 'title': 'Older', 'artists': ['A']},
+          {'id': 'newer', 'position': 1, 'title': 'Newer', 'artists': ['B']},
+        ],
+      });
+      expect(status, 200);
+      expect(
+        env.library.playlistTracks(Playlist.likedId).map((t) => t.title),
+        ['Newer', 'Older'],
+      );
+    });
+
+    test('an unknown service, an empty page and another link are refused',
+        () async {
+      for (final bad in <Map<String, Object?>>[
+        {...list(['a']), 'service': 'elsewhere'},
+        list([]),
+        {'url': 'https://example.com/album/1'},
+      ]) {
+        final (status, body) = await send('POST', '/import', json: bad);
+        expect(status, 400);
+        expect(body['message'], isNotEmpty);
+      }
+      expect(env.tracks.all(), isEmpty);
+      final (status, _) = await send('POST', '/import',
+          json: list(['a']), withToken: 'wrong');
+      expect(status, 401);
     });
   });
 }

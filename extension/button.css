@@ -25,7 +25,24 @@
   transition: background 0.1s;
 }
 
-.xplay-save-button:hover:not(:disabled) {
+/* On the streaming services the button floats: their toolbars are renamed with
+   every release, and a corner is always there. */
+.xplay-save-button[data-floating] {
+  position: fixed;
+  right: 24px;
+  bottom: 112px;
+  z-index: 2147483000;
+  margin: 0;
+  color: #1f1f1f;
+  background: #ffaa1d;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+.xplay-save-button[data-floating]:hover:not(:disabled) {
+  background: #ffbd4d;
+}
+
+.xplay-save-button:not([data-floating]):hover:not(:disabled) {
   background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.2));
 }
 

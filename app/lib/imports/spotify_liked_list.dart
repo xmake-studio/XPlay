@@ -53,6 +53,14 @@ abstract final class SpotifyLikedList {
       _ => throw ImportFailure.notALikedSongsList(what: 'that file'),
     };
 
+    return parseEntries(entries);
+  }
+
+  /// Reads the entries themselves, as the browser extension sends them.
+  static List<SpotifySavedTrack> parseEntries(Object? entries) {
+    if (entries is! List) {
+      throw ImportFailure.notALikedSongsList(what: 'that page');
+    }
     final saved = <SpotifySavedTrack>[];
     final seen = <String>{};
     var skipped = 0;
@@ -125,10 +133,11 @@ abstract final class SpotifyLikedList {
             ? artists.first
             : (artist?.isNotEmpty ?? false ? artist! : 'Unknown artist'),
         album: album == null || album.isEmpty ? null : album,
-        // The page shows a running time, not a length in milliseconds, and a
-        // guessed one is worse than none: the matcher treats zero as "unknown"
-        // and anything else as a claim to check candidates against.
-        duration: Duration.zero,
+        // Zero is "unknown" to the matcher, and anything else a claim to check
+        // candidates against. The console snippet never recorded one.
+        duration: Duration(
+          milliseconds: (json['durationMs'] as num?)?.round() ?? 0,
+        ),
       ),
       addedAt: _date(json['addedAt'] ?? json['added_at']) ??
           DateTime.now().toUtc(),

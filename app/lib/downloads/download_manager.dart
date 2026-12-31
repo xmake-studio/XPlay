@@ -34,6 +34,31 @@ import 'rate_governor.dart';
 ///
 /// Nothing is transcoded. The source already serves Opus, so the bytes that
 /// arrive are the bytes that get stored.
+/// Something that can fetch a YouTube video's audio through the user's own
+/// browser: the browser extension, reached over the loopback bridge.
+///
+/// The queue's way past an address YouTube refuses. The browser the user
+/// watches YouTube in is on the same connection and is not refused, because
+/// its player holds a session YouTube attested itself; the extension collects
+/// the audio that player downloads and hands it over. See
+/// `imports/browser_bridge.dart`.
+abstract interface class BrowserFetcher {
+  /// Whether an extension is connected and taking work right now.
+  bool get available;
+
+  /// Has the browser fetch [videoId] and write it to [partialPath].
+  ///
+  /// Returns what arrived. Throws a [SourceFailure] when the browser could
+  /// not, and a [CancelledFailure] when [token] trips first.
+  Future<StreamCandidate> fetch({
+    required String videoId,
+    required String title,
+    required String partialPath,
+    required CancellationToken token,
+    required void Function(int done, int total) onProgress,
+  });
+}
+
 class DownloadManager extends ChangeNotifier {
   DownloadManager({
     required DownloadDao dao,
@@ -66,6 +91,21 @@ class DownloadManager extends ChangeNotifier {
   }
 
   final DownloadDao _dao;
+
+  /// The user's browser, when the extension is installed. Set once the bridge
+  /// exists, which is built after this.
+  BrowserFetcher? browserFetcher;
+
+  /// Until when YouTube downloads go to the browser first.
+  ///
+  /// Set whenever the browser rescues a download YouTube refused directly.
+  /// That refusal is about the address, so the next track would be refused
+  /// the same way: asking YouTube first would cost every track the time it
+  /// takes to be turned away. Lapses on its own, so a connection that recovers
+  /// — the VPN switched off — is used directly again.
+  DateTime? _browserFirstUntil;
+
+  static const Duration _browserFirstFor = Duration(minutes: 30);
 
   /// What each source has already said about each track, kept across runs.
   ///
@@ -1562,6 +1602,16 @@ class DownloadManager extends ChangeNotifier {
           (throw SourceFailure.noAudioStream(title: track.title));
       _jobCurrentProvider[job.id] = source.provider;
 
+      final browser = _browserFor(source);
+      if (browser != null &&
+          (_browserFirstUntil?.isAfter(DateTime.now()) ?? false)) {
+        log.info(_tag, '${track.title}: fetching through the browser');
+        stream = await _fetchThroughBrowser(
+          browser, job, track, source, partialPath, token);
+        current = _dao.byId(job.id) ?? job;
+        break;
+      }
+
       try {
         // The pace is taken here rather than around the whole job: this is the
         // first request that actually reaches the provider, and waiting before
@@ -1637,8 +1687,31 @@ class DownloadManager extends ChangeNotifier {
 
         stream = chosen;
         break;
-      } on XPlayFailure catch (failure) {
-        if (!_worthAnotherSource(failure)) rethrow;
+      } on XPlayFailure catch (refusal) {
+        var failure = refusal;
+        // YouTube would not serve it here; the user's browser usually will.
+        final browser = failure is CancelledFailure ? null : _browserFor(source);
+        if (browser != null) {
+          log.info(
+            _tag,
+            '${track.title}: YouTube refused (${failure.code}), '
+            'asking the browser',
+          );
+          try {
+            stream = await _fetchThroughBrowser(
+              browser, job, track, source, partialPath, token);
+            current = _dao.byId(job.id) ?? job;
+            _browserFirstUntil = DateTime.now().add(_browserFirstFor);
+            break;
+          } on CancelledFailure {
+            rethrow;
+          } on XPlayFailure catch (browserFailure) {
+            // The browser's reason is the one worth showing: it is the last
+            // thing tried, and the one the user can do something about.
+            failure = browserFailure;
+          }
+        }
+        if (!_worthAnotherSource(failure)) throw failure;
 
         rejected.add(source.provider);
         // Written down before moving on, not only when the whole job dies.
@@ -1661,7 +1734,7 @@ class DownloadManager extends ChangeNotifier {
           durationIsBorrowed: durationIsBorrowed,
           pace: _searchPacer(job),
         );
-        if (moved == null) rethrow;
+        if (moved == null) throw failure;
         (track, source) = moved;
         // The replacement's length is a guess in exactly the same way, so a
         // second rejection must not treat it as fact either.
@@ -1726,6 +1799,47 @@ class DownloadManager extends ChangeNotifier {
     // Deliberately after the job is marked complete: the track is playable
     // now, and lyrics or artwork failing must not mark the download failed.
     unawaited(enrich(updated));
+  }
+
+  /// The browser to fall back on for [source], if there is one to ask.
+  BrowserFetcher? _browserFor(SourceRef source) {
+    final browser = browserFetcher;
+    if (browser == null || source.provider != 'youtube') return null;
+    return browser.available ? browser : null;
+  }
+
+  /// Has the user's browser fetch [source] into [partialPath].
+  Future<StreamCandidate> _fetchThroughBrowser(
+    BrowserFetcher browser,
+    DownloadJob job,
+    Track track,
+    SourceRef source,
+    String partialPath,
+    CancellationToken token,
+  ) async {
+    _jobCurrentProvider[job.id] = 'browser';
+    _dao.update(job.copyWith(state: DownloadState.downloading, bytesDone: 0));
+    notifyListeners();
+
+    final started = DateTime.now();
+    final stream = await browser.fetch(
+      videoId: source.baseId,
+      title: track.title,
+      partialPath: partialPath,
+      token: token,
+      onProgress: (done, total) {
+        final seconds = DateTime.now().difference(started).inMilliseconds / 1000;
+        _progress[job.id] = DownloadProgress(
+          bytesDone: done,
+          bytesTotal: total,
+          bytesPerSecond: seconds > 0 ? (done / seconds).round() : 0,
+        );
+        _dao.updateProgress(job.id, done, math.max(total, done));
+        _notifyProgress();
+      },
+    );
+    log.info(_tag, '${track.title}: the browser delivered $stream');
+    return stream;
   }
 
   /// Counts tracks that have gained artwork, a genre or lyrics.

@@ -100,29 +100,33 @@
   <body>
     <h1>Save to XPlay</h1>
     <p>
-      Where the app is listening, and the token it will accept. Both are on the
-      <em>Browser extension</em> card in XPlay's settings.
+      Saves YouTube audio into the XPlay app, straight from the player in this
+      browser, and fetches the videos XPlay's download queue cannot get on its
+      own. XPlay has to be running.
     </p>
 
-    <label for="port">Port</label>
-    <input id="port" type="number" min="1024" max="65535" value="47713" />
-
-    <label for="token">Pairing token</label>
-    <input id="token" type="text" spellcheck="false" placeholder="Paste it here" />
-
     <div class="row">
-      <button id="save">Save</button>
-      <button id="test" class="secondary">Test connection</button>
+      <button id="connect">Connect to XPlay</button>
     </div>
     <div id="status"></div>
 
+    <details>
+      <summary>Advanced</summary>
+      <label for="port">Port</label>
+      <input id="port" type="number" min="1024" max="65535" value="47713" />
+      <p>Only if you changed it in XPlay's settings.</p>
+    </details>
+
     <hr />
-    <ol>
-      <li>Open XPlay and go to Settings → Browser extension.</li>
-      <li>Copy the token there and paste it above.</li>
-      <li>Reload any YouTube tab you already had open.</li>
-      <li>A <strong>Save to XPlay</strong> button appears next to Like.</li>
-    </ol>
+    <ul>
+      <li>A <strong>Save to XPlay</strong> button sits next to Like on every video.</li>
+      <li>
+        When XPlay cannot download a YouTube video itself, it asks this
+        extension, which opens a background YouTube tab, collects the audio and
+        closes the tab when the queue is done.
+      </li>
+      <li>Reload YouTube tabs that were open before the extension was installed.</li>
+    </ul>
 
     <script src="options.js"></script>
   </body>

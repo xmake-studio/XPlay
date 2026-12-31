@@ -270,6 +270,11 @@ class _InstantPageTransitions extends PageTransitionsBuilder {
 }
 
 abstract final class XTheme {
+  /// Null means the platform's own font. The screenshot tool names one,
+  /// because Flutter's test engine draws every glyph as a box otherwise.
+  @visibleForTesting
+  static String? fontFamily;
+
   /// Zero-duration page transitions on every platform.
   static const PageTransitionsTheme _pageTransitions = PageTransitionsTheme(
     builders: {
@@ -306,6 +311,7 @@ abstract final class XTheme {
 
     final base = ThemeData(
       useMaterial3: true,
+      fontFamily: fontFamily,
       brightness: colors.brightness,
       colorScheme: colorScheme,
       scaffoldBackgroundColor: colors.background,
@@ -330,7 +336,8 @@ abstract final class XTheme {
     );
 
     return base.copyWith(
-      textTheme: _textTheme(base.textTheme, colors),
+      textTheme: _textTheme(base.textTheme, colors)
+          .apply(fontFamily: fontFamily),
       appBarTheme: AppBarTheme(
         backgroundColor: colors.background,
         surfaceTintColor: Colors.transparent,
@@ -338,6 +345,7 @@ abstract final class XTheme {
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: TextStyle(
+          fontFamily: fontFamily,
           color: colors.textPrimary,
           fontSize: 17,
           fontWeight: FontWeight.w600,
@@ -388,11 +396,13 @@ abstract final class XTheme {
         checkmarkColor: colors.accent,
         side: BorderSide(color: colors.divider),
         labelStyle: TextStyle(
+          fontFamily: fontFamily,
           color: colors.textSecondary,
           fontSize: 12.5,
           fontWeight: FontWeight.w500,
         ),
         secondaryLabelStyle: TextStyle(
+          fontFamily: fontFamily,
           color: colors.accent,
           fontSize: 12.5,
           fontWeight: FontWeight.w600,
@@ -408,7 +418,7 @@ abstract final class XTheme {
           horizontal: XSpace.md,
           vertical: XSpace.md,
         ),
-        hintStyle: TextStyle(color: colors.textTertiary, fontSize: 14),
+        hintStyle: TextStyle(fontFamily: fontFamily, color: colors.textTertiary, fontSize: 14),
         border: OutlineInputBorder(
           borderRadius: XRadius.allMedium,
           borderSide: BorderSide(color: colors.divider),
@@ -438,7 +448,7 @@ abstract final class XTheme {
             horizontal: XSpace.lg,
             vertical: XSpace.md,
           ),
-          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          textStyle: TextStyle(fontFamily: fontFamily, fontSize: 14, fontWeight: FontWeight.w600),
           animationDuration: Duration.zero,
         ),
       ),
@@ -451,7 +461,7 @@ abstract final class XTheme {
             horizontal: XSpace.lg,
             vertical: XSpace.md,
           ),
-          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          textStyle: TextStyle(fontFamily: fontFamily, fontSize: 14, fontWeight: FontWeight.w500),
           animationDuration: Duration.zero,
         ),
       ),
@@ -459,7 +469,7 @@ abstract final class XTheme {
         style: TextButton.styleFrom(
           foregroundColor: colors.accent,
           shape: const RoundedRectangleBorder(borderRadius: XRadius.allSmall),
-          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          textStyle: TextStyle(fontFamily: fontFamily, fontSize: 14, fontWeight: FontWeight.w500),
           animationDuration: Duration.zero,
         ),
       ),
@@ -469,11 +479,13 @@ abstract final class XTheme {
         elevation: 0,
         shape: const RoundedRectangleBorder(borderRadius: XRadius.allLarge),
         titleTextStyle: TextStyle(
+          fontFamily: fontFamily,
           color: colors.textPrimary,
           fontSize: 17,
           fontWeight: FontWeight.w600,
         ),
         contentTextStyle: TextStyle(
+          fontFamily: fontFamily,
           color: colors.textSecondary,
           fontSize: 14,
           height: 1.45,
@@ -484,7 +496,7 @@ abstract final class XTheme {
         surfaceTintColor: Colors.transparent,
         elevation: 4,
         shape: const RoundedRectangleBorder(borderRadius: XRadius.allMedium),
-        textStyle: TextStyle(color: colors.textPrimary, fontSize: 13.5),
+        textStyle: TextStyle(fontFamily: fontFamily, color: colors.textPrimary, fontSize: 13.5),
       ),
       tooltipTheme: TooltipThemeData(
         waitDuration: const Duration(milliseconds: 600),
@@ -492,11 +504,11 @@ abstract final class XTheme {
           color: colors.surfaceHover,
           borderRadius: XRadius.allSmall,
         ),
-        textStyle: TextStyle(color: colors.textPrimary, fontSize: 12),
+        textStyle: TextStyle(fontFamily: fontFamily, color: colors.textPrimary, fontSize: 12),
       ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: colors.surfaceRaised,
-        contentTextStyle: TextStyle(color: colors.textPrimary, fontSize: 13.5),
+        contentTextStyle: TextStyle(fontFamily: fontFamily, color: colors.textPrimary, fontSize: 13.5),
         actionTextColor: colors.accent,
         behavior: SnackBarBehavior.floating,
         elevation: 0,

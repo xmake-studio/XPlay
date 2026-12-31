@@ -30,6 +30,21 @@ class LanPeerState {
   final String lastError;
 }
 
+/// A device the user paired this one with.
+class LanPairedDevice {
+  const LanPairedDevice({
+    required this.deviceId,
+    required this.deviceName,
+    required this.secret,
+  });
+
+  final String deviceId;
+  final String deviceName;
+
+  /// Signs every request between the two devices. Never logged or exported.
+  final String secret;
+}
+
 /// One page out of the journal, ordered by sequence.
 class LanJournalPage {
   const LanJournalPage({
@@ -201,6 +216,54 @@ class LanStore {
     final rows = _db.raw.select('SELECT seq FROM lan_counter WHERE id = 1');
     return rows.first['seq'] as int;
   }
+
+  // --------------------------------------------------------------- pairing
+
+  List<LanPairedDevice> pairedDevices() => [
+        for (final row in _db.raw.select(
+          'SELECT device_id, device_name, secret FROM lan_paired_devices '
+          'ORDER BY device_name, device_id',
+        ))
+          LanPairedDevice(
+            deviceId: row['device_id'] as String,
+            deviceName: row['device_name'] as String,
+            secret: row['secret'] as String,
+          ),
+      ];
+
+  /// Remembers a pairing, replacing an earlier one with the same device.
+  ///
+  /// Progress with it is forgotten, so the first exchange covers everything:
+  /// either side may have been reset since they last met.
+  void savePairing(LanPairedDevice device) => _db.transaction(() {
+        _db.raw.execute(
+          'INSERT OR REPLACE INTO lan_paired_devices '
+          '(device_id, device_name, secret, paired_at) VALUES (?, ?, ?, ?)',
+          [
+            device.deviceId,
+            device.deviceName,
+            device.secret,
+            sqlTime(DateTime.now().toUtc()),
+          ],
+        );
+        _forgetPeerState(device.deviceId);
+      });
+
+  void removePairing(String deviceId) => _db.transaction(() {
+        _db.raw.execute(
+          'DELETE FROM lan_paired_devices WHERE device_id = ?',
+          [deviceId],
+        );
+        _forgetPeerState(deviceId);
+      });
+
+  void renamePairing(String deviceId, String deviceName) => _db.raw.execute(
+        'UPDATE lan_paired_devices SET device_name = ? WHERE device_id = ?',
+        [deviceName, deviceId],
+      );
+
+  void _forgetPeerState(String deviceId) => _db.raw
+      .execute('DELETE FROM lan_peer_state WHERE device_id = ?', [deviceId]);
 
   // ------------------------------------------------------------ peer state
 

@@ -2,8 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:xplay/data/db/lan_store.dart';
 import 'package:xplay/sync/lan_discovery.dart';
+import 'package:xplay/sync/lan_pairing.dart';
 import 'package:xplay/sync/lan_protocol.dart';
 import 'package:xplay/sync/lan_sync.dart';
 import 'package:xplay_core/xplay_core.dart';
@@ -24,6 +26,18 @@ LanDiscovery _loopbackDiscovery(TestEnv env, int Function() syncPort) =>
       targetAddress: InternetAddress.loopbackIPv4,
       discoveryPort: _testDiscoveryPort,
     );
+
+/// Makes two instances paired without going through the code exchange.
+void _pairStores(TestEnv a, TestEnv b) {
+  final secret = LanPairing.randomHex(32);
+  for (final (env, other) in [(a, b), (b, a)]) {
+    LanStore(env.database).savePairing(LanPairedDevice(
+      deviceId: other.settings.value.deviceId,
+      deviceName: other.settings.value.deviceName,
+      secret: secret,
+    ));
+  }
+}
 
 /// Two XPlay instances wired together over loopback UDP.
 ///
@@ -46,13 +60,17 @@ class _Pair {
   /// [withStorage] gives each instance a [MediaStore], so audio files can move
   /// between them. Left off by default: the metadata-only tests below then take
   /// exactly the old code path (no storage, no file endpoint activity).
-  static Future<_Pair> create({bool withStorage = false}) async {
+  static Future<_Pair> create({
+    bool withStorage = false,
+    bool paired = true,
+  }) async {
     final envA = await newTestEnv();
     final envB = await newTestEnv();
     envA.settings
         .update((s) => s.copyWith(deviceId: 'device-a', deviceName: 'Device A'));
     envB.settings
         .update((s) => s.copyWith(deviceId: 'device-b', deviceName: 'Device B'));
+    if (paired) _pairStores(envA, envB);
 
     LanSyncService? a;
     LanSyncService? b;
@@ -87,11 +105,11 @@ class _Pair {
     await envB
         .waitFor(() => serviceB.isRunning, describe: 'B to come up');
     await envA.waitFor(
-      () => serviceA.status.peers.any((p) => p.deviceId == 'device-b'),
+      () => serviceA.status.peers.any((p) => p.online && p.deviceId == 'device-b'),
       describe: 'A to find B',
     );
     await envB.waitFor(
-      () => serviceB.status.peers.any((p) => p.deviceId == 'device-a'),
+      () => serviceB.status.peers.any((p) => p.online && p.deviceId == 'device-a'),
       describe: 'B to find A',
     );
   }
@@ -266,6 +284,181 @@ void main() {
     });
   });
 
+  group('lan pairing', () {
+    test('unpaired devices see each other and exchange nothing', () async {
+      final pair = await _Pair.create(paired: false, withStorage: true);
+      final track = pair.envA.addTrack(id: 'private', downloaded: true);
+      await pair.start();
+      expect(await pair.serviceA.syncAllPeers(), isEmpty);
+      expect(await pair.serviceB.syncAllPeers(), isEmpty);
+      expect(await pair.serviceB.fetchAudioFromPeers(
+          pair.envB.addTrack(id: track.id)), isFalse);
+      expect(pair.envB.tracks.all().single.isDownloaded, isFalse);
+      expect(pair.serviceA.status.peers.single.paired, isFalse);
+      expect(pair.serviceA.status.peers.single.online, isTrue);
+    });
+
+    test('the right code pairs both, which then sync by themselves', () async {
+      final pair = await _Pair.create(paired: false);
+      pair.envA.addTrack(id: 'on-a');
+      pair.envB.addTrack(id: 'on-b', artist: 'Other', title: 'Another');
+      await pair.start();
+
+      final attempt = await pair.serviceA.beginPairing('device-b');
+      final offer = pair.serviceB.pairingOffer!;
+      expect(offer.deviceName, 'Device A');
+      expect(offer.code, matches(RegExp(r'^\d{6}$')));
+      await pair.serviceA.finishPairing(attempt, offer.code);
+
+      expect(pair.serviceB.pairingOffer, isNull);
+      expect(pair.storeA.pairedDevices().single.secret,
+          pair.storeB.pairedDevices().single.secret);
+      // Nobody presses anything: both libraries fill, both ways.
+      await pair.envA.waitFor(() => pair.envA.tracks.byId('on-b') != null,
+          describe: 'B\'s track to reach A');
+      await pair.envB.waitFor(() => pair.envB.tracks.byId('on-a') != null,
+          describe: 'A\'s track to reach B');
+      await pair.envB.waitFor(
+        () => pair.serviceB.status.peers.single.lastSyncedAt != null,
+        describe: 'B to run its own exchange',
+      );
+      expect(pair.serviceB.status.peers.single.lastError, isEmpty);
+    });
+
+    test('wrong codes pair nothing and burn the code after three', () async {
+      final pair = await _Pair.create(paired: false);
+      await pair.start();
+      final attempt = await pair.serviceA.beginPairing('device-b');
+      final code = pair.serviceB.pairingOffer!.code;
+      final wrong = code == '000000' ? '000001' : '000000';
+      for (var i = 0; i < LanPairing.maxAttempts; i++) {
+        await expectLater(
+          pair.serviceA.finishPairing(attempt, wrong),
+          throwsA(isA<LanPairingException>().having((e) => e.canRetry,
+              'canRetry', i < LanPairing.maxAttempts - 1)),
+        );
+      }
+      expect(pair.serviceB.pairingOffer, isNull);
+      // Neither the right code nor a new attempt works straight afterwards.
+      await expectLater(pair.serviceA.finishPairing(attempt, code),
+          throwsA(isA<LanPairingException>()));
+      await expectLater(pair.serviceA.beginPairing('device-b'),
+          throwsA(isA<LanPairingException>()));
+      expect(pair.storeA.pairedDevices(), isEmpty);
+      expect(pair.storeB.pairedDevices(), isEmpty);
+    });
+
+    test('either side can call the pairing off', () async {
+      final pair = await _Pair.create(paired: false);
+      await pair.start();
+      final first = await pair.serviceA.beginPairing('device-b');
+      await pair.serviceA.cancelPairing(first);
+      expect(pair.serviceB.pairingOffer, isNull);
+
+      final second = await pair.serviceA.beginPairing('device-b');
+      final code = pair.serviceB.pairingOffer!.code;
+      pair.serviceB.declinePairing();
+      await expectLater(pair.serviceA.finishPairing(second, code),
+          throwsA(isA<LanPairingException>()));
+    });
+
+    test('unpairing one side unpairs the other', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+      await pair.serviceA.syncAllPeers();
+      await pair.serviceA.unpair('device-b');
+      expect(pair.storeA.pairedDevices(), isEmpty);
+      expect(pair.storeB.pairedDevices(), isEmpty);
+      pair.envA.addTrack(id: 'afterwards');
+      expect(await pair.serviceA.syncAllPeers(), isEmpty);
+      expect(pair.envB.tracks.byId('afterwards'), isNull);
+    });
+
+    test('a device holding another secret is not given anything', () async {
+      final pair = await _Pair.create();
+      pair.storeB.savePairing(LanPairedDevice(
+        deviceId: 'device-a',
+        deviceName: 'Device A',
+        secret: LanPairing.randomHex(32),
+      ));
+      // The replaced secret is read when a service is created.
+      LanSyncService? b;
+      b = LanSyncService(
+        database: pair.envB.database,
+        tracks: pair.envB.tracks,
+        playlists: pair.envB.playlists,
+        settings: pair.envB.settings,
+        discovery: _loopbackDiscovery(pair.envB, () => b?.port ?? 0),
+      );
+      addTearDown(b.dispose);
+      pair.envA.addTrack(id: 'secret-song');
+      pair.serviceA.start();
+      await pair.envA.waitFor(() => pair.serviceA.isRunning, describe: 'A');
+      b.start();
+      await pair.envA.waitFor(
+          () => pair.serviceA.status.peers.any((p) => p.online),
+          describe: 'A to find B');
+      final result = (await pair.serviceA.syncAllPeers()).single;
+      expect(result.ok, isFalse);
+      expect(pair.envB.tracks.byId('secret-song'), isNull);
+    });
+
+    test('unsigned, tampered and replayed requests are refused', () async {
+      final pair = await _Pair.create();
+      await pair.start();
+      final secret = pair.storeA.pairedDevices().single.secret;
+      final base = 'http://127.0.0.1:${pair.serviceB.port}';
+      Future<http.Response> post(String path, {
+        String body = '', Map<String, String> headers = const {},
+      }) => http.post(Uri.parse('$base$path'), body: body, headers: {
+            lanProtocolHeader: lanProtocolVersion, ...headers,
+          });
+
+      expect((await post(lanSyncPath, body: '{}')).statusCode, 401);
+      expect((await post(lanFilePath, body: '{"trackId":"x"}')).statusCode, 401);
+
+      final hello = await post(lanHelloPath, headers: {
+        lanDeviceHeader: 'device-a', lanNonceHeader: LanPairing.randomHex(),
+      });
+      final session = (jsonDecode(hello.body) as Map)['session'] as String;
+      final nonce = LanPairing.randomHex();
+      const body = '{"deviceId":"device-a","cursor":"0"}';
+      final headers = {
+        lanDeviceHeader: 'device-a',
+        lanNonceHeader: nonce,
+        lanSignatureHeader: LanPairing.sign(secret, [
+          'request', session, lanSyncPath, 'device-a', nonce,
+          LanPairing.digest(utf8.encode(body)),
+        ]),
+      };
+      expect((await post(lanSyncPath, body: '$body ', headers: headers))
+          .statusCode, 401);
+      expect((await post(lanSyncPath, body: body, headers: headers))
+          .statusCode, 200);
+      expect((await post(lanSyncPath, body: body, headers: headers))
+          .statusCode, 401);
+    });
+
+    test('a file altered on the way is noticed', () async {
+      final secret = LanPairing.randomHex(32);
+      final sealed = [
+        await for (final chunk in LanSeal.seal(
+          Stream.fromIterable([[1, 2], [3]]), secret, ['file', 'n']))
+          ...chunk,
+      ];
+      Future<List<int>> open(List<int> bytes, [String nonce = 'n']) async => [
+            await for (final chunk in LanSeal.open(
+              Stream.fromIterable([bytes.sublist(0, 2), bytes.sublist(2)]),
+              3, secret, ['file', nonce]))
+              ...chunk,
+          ];
+      expect(await open(sealed), [1, 2, 3]);
+      await expectLater(open([9, ...sealed.skip(1)]), throwsFormatException);
+      await expectLater(open(sealed, 'other'), throwsFormatException);
+      await expectLater(open(sealed.sublist(0, 20)), throwsFormatException);
+    });
+  });
+
   group('lan exchange', () {
     test('a track added on one device lands on the other', () async {
       final pair = await _Pair.create();
@@ -373,6 +566,8 @@ void main() {
           .update((s) => s.copyWith(deviceId: 'device-b', deviceName: 'B'));
       envC.settings
           .update((s) => s.copyWith(deviceId: 'device-c', deviceName: 'C'));
+      _pairStores(envA, envB);
+      _pairStores(envA, envC);
 
       LanSyncService? a;
       LanSyncService? b;
@@ -411,11 +606,11 @@ void main() {
       await envC.waitFor(() => c!.isRunning, describe: 'C to come up');
 
       await envA.waitFor(
-        () => a!.status.peers.any((p) => p.deviceId == 'device-b'),
+        () => a!.status.peers.any((p) => p.online && p.deviceId == 'device-b'),
         describe: 'A to find B',
       );
       await envC.waitFor(
-        () => c!.status.peers.any((p) => p.deviceId == 'device-a'),
+        () => c!.status.peers.any((p) => p.online && p.deviceId == 'device-a'),
         describe: 'C to find A',
       );
 

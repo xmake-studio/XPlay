@@ -15,6 +15,7 @@ import '../data/db/track_dao.dart';
 import '../data/settings/settings_controller.dart';
 import '../data/storage/media_store.dart';
 import 'lan_discovery.dart';
+import 'lan_pairing.dart';
 import 'lan_protocol.dart';
 
 /// One peer, as the settings screen shows it.
@@ -23,15 +24,78 @@ class LanPeerView {
   const LanPeerView({
     required this.deviceId,
     required this.deviceName,
+    required this.paired,
+    required this.online,
     required this.lastSyncedAt,
     required this.lastError,
   });
 
   final String deviceId;
   final String deviceName;
+
+  /// Paired by code, so it is synced with whenever it is around.
+  final bool paired;
+
+  /// Announcing itself on the network right now.
+  final bool online;
   final DateTime? lastSyncedAt;
   final String lastError;
 }
+
+/// Another device asking to pair with this one: the code to show, and for how
+/// long it is good.
+@immutable
+class LanPairingOffer {
+  const LanPairingOffer({
+    required this.id,
+    required this.deviceId,
+    required this.deviceName,
+    required this.code,
+    required this.expiresAt,
+  });
+
+  final String id;
+  final String deviceId;
+  final String deviceName;
+  final String code;
+  final DateTime expiresAt;
+}
+
+/// A pairing this device started, waiting for the code shown on the other one.
+class LanPairingAttempt {
+  LanPairingAttempt._(this.peer, this._id, this._public);
+
+  final LanPeer peer;
+  final String _id;
+  final String _public;
+}
+
+/// Why a pairing did not go through, in words for the user.
+class LanPairingException implements Exception {
+  const LanPairingException(this.message, {this.canRetry = false});
+
+  final String message;
+
+  /// The same code may be typed again.
+  final bool canRetry;
+
+  @override
+  String toString() => message;
+}
+
+class _LanError implements Exception {
+  const _LanError(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// A request that proved it comes from a paired device.
+typedef _Authenticated = ({
+  LanPairedDevice device, String nonce, Map<String, Object?> body,
+});
 
 typedef LanBatch = ({
   int done, int count, int bytes, int elapsedMs, int failed, double fraction,
@@ -72,6 +136,7 @@ class LanSyncStatus {
   final List<LanTransfer> transfers;
   final Map<String, LanBatch> batches;
 
+  /// Every paired device, around or not, and every other one in sight.
   final List<LanPeerView> peers;
 }
 
@@ -98,7 +163,11 @@ class LanSyncResult {
 /// How it works:
 ///  - [LanDiscovery] announces this instance on the LAN; each instance also
 ///    runs a small HTTP server on an ephemeral port.
-///  - When a peer appears, an exchange runs: this instance pushes the rows it
+///  - Being on the same network is not enough: the user pairs two devices once,
+///    by typing a code one shows into the other. Every request after that is
+///    signed with the secret the pairing produced (see [LanPairing]), and
+///    unsigned ones are refused.
+///  - When a paired peer appears, an exchange runs: this instance pushes the rows it
 ///    changed since it last synced with *that* peer (a per-peer watermark,
 ///    never the shared dirty flags — server sync owns those), and the peer
 ///    answers with everything its local journal holds past this instance's
@@ -126,6 +195,7 @@ class LanSyncService extends ChangeNotifier {
         _settings = settings,
         _storage = storage,
         _store = store ?? LanStore(database) {
+    _loadPairings();
     // The announcement has to carry the endpoint's port, so the provider
     // closes over the server field — which is why this cannot live in the
     // initializer list.
@@ -171,6 +241,26 @@ class LanSyncService extends ChangeNotifier {
   final http.Client _http = http.Client();
   HttpServer? _server;
   Timer? _periodic;
+
+  final Map<String, LanPairedDevice> _paired = {};
+
+  /// Session ids paired devices gave us, by device id.
+  final Map<String, String> _sessions = {};
+
+  /// This run's own session id, and the nonces already used in it. Together
+  /// they make a recorded request worthless to whoever replays it.
+  String _session = LanPairing.randomHex();
+  final Set<String> _usedNonces = {};
+
+  LanPairingOffer? _offer;
+  LanPairingKey? _offerKey;
+  int _offerAttempts = 0;
+  Timer? _offerTimer;
+  DateTime? _pairingBlockedUntil;
+
+  /// Devices that just paired with us and have not called back yet. Our own
+  /// first exchange waits for that: until then they do not know us.
+  final Set<String> _awaitingFirstCall = {};
   final Set<String> _knownPeerIds = {};
   Future<void> _syncChain = Future.value();
   int _inFlight = 0;
@@ -251,7 +341,20 @@ class LanSyncService extends ChangeNotifier {
 
   /// Live view of what the settings screen renders.
   LanSyncStatus get status {
-    final peers = _discovery.peers;
+    final nearby = {for (final peer in _discovery.peers) peer.deviceId: peer};
+    LanPeerView view(String deviceId, String deviceName) {
+      final paired = _paired.containsKey(deviceId);
+      final state = paired ? _store.peerState(deviceId) : null;
+      return LanPeerView(
+        deviceId: deviceId,
+        deviceName: deviceName,
+        paired: paired,
+        online: nearby.containsKey(deviceId),
+        lastSyncedAt: state?.lastSyncedAt,
+        lastError: state?.lastError ?? '',
+      );
+    }
+
     return LanSyncStatus(
       enabled: _settings.value.lanSyncEnabled,
       running: _running,
@@ -261,16 +364,21 @@ class LanSyncService extends ChangeNotifier {
       batches: Map.unmodifiable(_batches),
       transfers: List.unmodifiable(_transfers.values),
       peers: [
-        for (final peer in peers)
-          LanPeerView(
-            deviceId: peer.deviceId,
-            deviceName: peer.deviceName,
-            lastSyncedAt: _store.peerState(peer.deviceId)?.lastSyncedAt,
-            lastError: _store.peerState(peer.deviceId)?.lastError ?? '',
-          ),
+        for (final device in _paired.values)
+          view(device.deviceId, device.deviceName),
+        for (final peer in nearby.values)
+          if (!_paired.containsKey(peer.deviceId))
+            view(peer.deviceId, peer.deviceName),
       ],
     );
   }
+
+  /// Paired devices that are on the network right now — the only ones this
+  /// service ever sends anything to.
+  List<LanPeer> get _pairedPeers => [
+        for (final peer in _discovery.peers)
+          if (_paired.containsKey(peer.deviceId)) peer,
+      ];
 
   /// Starts the service: watches the setting and reacts to it. Safe to call
   /// once; [dispose] reverses it.
@@ -279,13 +387,13 @@ class LanSyncService extends ChangeNotifier {
     unawaited(_applySettings());
   }
 
-  /// Runs an exchange with every known peer now, in sequence. Used by the
+  /// Runs an exchange with every paired device in sight now, in sequence. Used by the
   /// settings button; the periodic timer and new-peer events use the same
   /// queue.
   Future<List<LanSyncResult>> syncAllPeers() async {
     if (!_running) return const [];
     final results = <LanSyncResult>[];
-    for (final peer in _discovery.peers) {
+    for (final peer in _pairedPeers) {
       results.add(await _queueSync(peer));
     }
     return results;
@@ -298,6 +406,7 @@ class LanSyncService extends ChangeNotifier {
     for (final timer in _expiry.values) {
       timer.cancel();
     }
+    _offerTimer?.cancel();
     _settings.removeListener(_onSettingsChanged);
     _periodic?.cancel();
     _periodic = null;
@@ -330,6 +439,8 @@ class LanSyncService extends ChangeNotifier {
       _server = null;
       return;
     }
+    _session = LanPairing.randomHex();
+    _usedNonces.clear();
     final server = _server!;
     server.listen(
       _handleRequest,
@@ -356,6 +467,8 @@ class LanSyncService extends ChangeNotifier {
     _running = false;
     _periodic?.cancel();
     _periodic = null;
+    _clearOffer();
+    _sessions.clear();
 
     final server = _server;
     _server = null;
@@ -377,9 +490,249 @@ class LanSyncService extends ChangeNotifier {
       ..addAll(added);
 
     for (final peer in _discovery.peers) {
-      if (added.contains(peer.deviceId)) unawaited(_queueSync(peer));
+      if (!added.contains(peer.deviceId)) continue;
+      _sessions.remove(peer.deviceId);
+      if (_paired.containsKey(peer.deviceId)) unawaited(_queueSync(peer));
     }
     if (!_disposed) notifyListeners();
+  }
+
+  // --------------------------------------------------------------- pairing
+
+  void _loadPairings() {
+    _paired
+      ..clear()
+      ..addEntries([
+        for (final device in _store.pairedDevices())
+          MapEntry(device.deviceId, device),
+      ]);
+  }
+
+  /// The request to pair that this device is showing a code for, if any.
+  LanPairingOffer? get pairingOffer => _offer;
+
+  /// Asks a nearby device to show a code. [finishPairing] takes what the user
+  /// typed.
+  Future<LanPairingAttempt> beginPairing(String deviceId) async {
+    final peer =
+        _discovery.peers.where((p) => p.deviceId == deviceId).firstOrNull;
+    if (peer == null) {
+      throw const LanPairingException('That device is no longer on the network.');
+    }
+    final (status, body) = await _pairingCall(peer, lanPairStartPath, {
+      'deviceId': _settings.value.deviceId,
+      'deviceName': _settings.value.deviceName,
+    });
+    final id = body['id'];
+    final public = body['public'];
+    if (status != 200 || id is! String || public is! String) {
+      throw LanPairingException(switch (status) {
+        409 => 'That device is already pairing with another one.',
+        429 => 'Too many wrong codes. Wait half a minute and try again.',
+        _ => 'That device could not start pairing.',
+      });
+    }
+    return LanPairingAttempt._(peer, id, public);
+  }
+
+  /// Completes a pairing with the [code] the other device shows. Throws a
+  /// [LanPairingException] when it is wrong or no longer valid.
+  Future<void> finishPairing(LanPairingAttempt attempt, String code) async {
+    final peer = attempt.peer;
+    final key = LanPairingKey(
+      code: code,
+      initiatorId: _settings.value.deviceId,
+      responderId: peer.deviceId,
+    );
+    final result = key.combine(attempt._public, initiator: true);
+    if (result == null) {
+      throw const LanPairingException('That device answered with nonsense.');
+    }
+    final (status, body) = await _pairingCall(peer, lanPairFinishPath, {
+      'id': attempt._id,
+      'public': key.public,
+      'proof': result.initiatorProof,
+    });
+    if (status == 403) {
+      throw const LanPairingException('Wrong code. Check it and try again.',
+          canRetry: true);
+    }
+    if (status != 200) {
+      throw const LanPairingException('This code is no longer valid. Start again.');
+    }
+    if (!LanPairing.matches(result.responderProof, body['proof'] as String?)) {
+      throw const LanPairingException(
+        'The other device could not prove it knows the code.',
+      );
+    }
+    _remember(peer.deviceId, peer.deviceName, result.secret);
+    if (_running) unawaited(_queueSync(peer));
+  }
+
+  /// Takes the code off the other device's screen again.
+  Future<void> cancelPairing(LanPairingAttempt attempt) async {
+    try {
+      await _pairingCall(attempt.peer, lanPairCancelPath, {'id': attempt._id});
+    } on LanPairingException {
+      // It expires there by itself.
+    }
+  }
+
+  /// Turns down the request this device is showing a code for.
+  void declinePairing() {
+    _clearOffer();
+    if (!_disposed) notifyListeners();
+  }
+
+  /// Stops syncing with a device, telling it so when it can be reached.
+  /// Nothing already synced is removed from either.
+  Future<void> unpair(String deviceId) async {
+    final peer = _pairedPeers.where((p) => p.deviceId == deviceId).firstOrNull;
+    if (peer != null) {
+      try {
+        final (response, _, _) = await _post(
+          peer, lanUnpairPath, const {}, const Duration(seconds: 3));
+        await response.stream.drain<void>();
+      } on Object catch (error) {
+        log.debug(_tag, 'could not tell ${peer.deviceName} it was unpaired: $error');
+      }
+    }
+    _forget(deviceId);
+  }
+
+  void _remember(String deviceId, String deviceName, String secret) {
+    _store.savePairing(LanPairedDevice(
+      deviceId: deviceId,
+      deviceName: deviceName,
+      secret: secret,
+    ));
+    _sessions.remove(deviceId);
+    _loadPairings();
+    log.info(_tag, 'paired with $deviceName');
+    if (!_disposed) notifyListeners();
+  }
+
+  void _forget(String deviceId) {
+    if (_disposed) return;
+    _store.removePairing(deviceId);
+    _sessions.remove(deviceId);
+    _awaitingFirstCall.remove(deviceId);
+    _loadPairings();
+    notifyListeners();
+  }
+
+  void _clearOffer() {
+    _offerTimer?.cancel();
+    _offerTimer = null;
+    _offer = null;
+    _offerKey = null;
+  }
+
+  Future<(int, Map<String, Object?>)> _pairingCall(
+    LanPeer peer,
+    String path,
+    Map<String, Object?> payload,
+  ) async {
+    try {
+      final response = await _http
+          .post(
+            _urlOf(peer, path),
+            headers: {lanProtocolHeader: lanProtocolVersion},
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 10));
+      final body = jsonDecode(response.body);
+      return (
+        response.statusCode,
+        body is Map ? body.cast<String, Object?>() : const <String, Object?>{},
+      );
+    } on Object catch (error) {
+      log.warn(_tag, 'pairing call to ${peer.deviceName} failed: $error');
+      throw const LanPairingException(
+        'Could not reach that device. Check that XPlay is open on it and that '
+        'its firewall allows XPlay.',
+      );
+    }
+  }
+
+  Future<void> _handlePairing(HttpRequest request) async {
+    final body = await _readBody(request, limit: lanMaxPairingBytes);
+    if (body == null) {
+      _respondJson(request.response, 400, {'error': 'unreadable request body'});
+      return;
+    }
+    final (status, answer) = switch (request.uri.path) {
+      lanPairStartPath => _offerPairing(body),
+      lanPairFinishPath => _acceptPairing(body),
+      _ => _withdrawPairing(body),
+    };
+    _respondJson(request.response, status, answer);
+  }
+
+  (int, Map<String, Object?>) _offerPairing(Map<String, Object?> body) {
+    final deviceId = body['deviceId'];
+    final name = body['deviceName'];
+    if (deviceId is! String || !LanPairing.isDeviceId(deviceId) ||
+        deviceId == _settings.value.deviceId) {
+      return (400, {'error': 'bad device id'});
+    }
+    if (_pairingBlockedUntil?.isAfter(DateTime.now()) ?? false) {
+      return (429, {'error': 'too many wrong codes'});
+    }
+    if (_offer != null && _offer!.deviceId != deviceId) {
+      return (409, {'error': 'already pairing'});
+    }
+    _clearOffer();
+    final code = LanPairing.newCode();
+    final trimmed = name is String ? name.trim() : '';
+    final offer = LanPairingOffer(
+      id: LanPairing.randomHex(),
+      deviceId: deviceId,
+      deviceName: trimmed.isEmpty
+          ? 'Unnamed device'
+          : trimmed.substring(0, trimmed.length.clamp(0, 64)),
+      code: code,
+      expiresAt: DateTime.now().add(LanPairing.codeLifetime),
+    );
+    final key = LanPairingKey(
+      code: code,
+      initiatorId: deviceId,
+      responderId: _settings.value.deviceId,
+    );
+    _offer = offer;
+    _offerKey = key;
+    _offerAttempts = 0;
+    _offerTimer = Timer(LanPairing.codeLifetime, declinePairing);
+    notifyListeners();
+    return (200, {'id': offer.id, 'public': key.public});
+  }
+
+  (int, Map<String, Object?>) _acceptPairing(Map<String, Object?> body) {
+    final offer = _offer;
+    final public = body['public'];
+    if (offer == null || body['id'] != offer.id || public is! String) {
+      return (410, {'error': 'no such pairing'});
+    }
+    final result = _offerKey!.combine(public, initiator: false);
+    final proof = body['proof'];
+    if (result == null ||
+        !LanPairing.matches(result.initiatorProof, proof is String ? proof : null)) {
+      if (++_offerAttempts < LanPairing.maxAttempts) {
+        return (403, {'error': 'wrong code'});
+      }
+      _pairingBlockedUntil = DateTime.now().add(const Duration(seconds: 30));
+      declinePairing();
+      return (410, {'error': 'too many wrong codes'});
+    }
+    _clearOffer();
+    _awaitingFirstCall.add(offer.deviceId);
+    _remember(offer.deviceId, offer.deviceName, result.secret);
+    return (200, {'proof': result.responderProof});
+  }
+
+  (int, Map<String, Object?>) _withdrawPairing(Map<String, Object?> body) {
+    if (_offer != null && _offer!.id == body['id']) declinePairing();
+    return (200, const {});
   }
 
   /// Serialises exchanges so a periodic tick and a new-peer event cannot run
@@ -408,6 +761,10 @@ class LanSyncService extends ChangeNotifier {
   // ------------------------------------------------------------- exchange
 
   Future<LanSyncResult> _syncPeer(LanPeer peer) async {
+    if (!_paired.containsKey(peer.deviceId)) {
+      return LanSyncResult(
+          deviceId: peer.deviceId, ok: false, error: 'not paired');
+    }
     final state = _store.peerState(peer.deviceId);
     final watermark = state?.pushedBefore;
     var cursor = state?.syncedSeq ?? 0;
@@ -477,6 +834,15 @@ class LanSyncService extends ChangeNotifier {
         if (pages >= _maxPages) break;
       }
 
+      // Unpaired while the exchange ran: leave no trace of it.
+      if (!_paired.containsKey(peer.deviceId)) {
+        throw const _LanError('unpaired');
+      }
+      if (peer.deviceName.isNotEmpty &&
+          peer.deviceName != _paired[peer.deviceId]!.deviceName) {
+        _store.renamePairing(peer.deviceId, peer.deviceName);
+        _loadPairings();
+      }
       _store.writePeerState(
         deviceId: peer.deviceId,
         deviceName: peer.deviceName,
@@ -505,7 +871,14 @@ class LanSyncService extends ChangeNotifier {
       );
     } on Object catch (error) {
       log.warn(_tag, 'exchange with ${peer.deviceName} failed: $error');
-      _store.recordPeerError(peer.deviceId, peer.deviceName, '$error');
+      _sessions.remove(peer.deviceId);
+      if (!_disposed && _paired.containsKey(peer.deviceId)) {
+        _store.recordPeerError(
+          peer.deviceId,
+          peer.deviceName,
+          error is _LanError ? error.message : 'Could not reach it: $error',
+        );
+      }
       return LanSyncResult(
         deviceId: peer.deviceId,
         ok: false,
@@ -530,20 +903,21 @@ class LanSyncService extends ChangeNotifier {
   }
 
   Future<(SyncPull, Object?)> _exchange(LanPeer peer, Map<String, Object?> payload, Set<String> covers) async {
-    final url = Uri.parse(
-      'http://${lanHostForUrl(peer.host)}:${peer.port}$lanSyncPath',
-    );
-    final response = await _http
-        .post(
-          url,
-          headers: {lanProtocolHeader: lanProtocolVersion},
-          body: jsonEncode(payload),
-        )
-        .timeout(_exchangeTimeout);
+    final (streamed, nonce, device) =
+        await _post(peer, lanSyncPath, payload, _exchangeTimeout);
+    final response =
+        await http.Response.fromStream(streamed).timeout(_exchangeTimeout);
     if (response.statusCode != 200) {
-      throw StateError('peer answered ${response.statusCode}');
+      throw _LanError('That device answered ${response.statusCode}.');
     }
-    final decoded = jsonDecode(response.body);
+    final expected = LanPairing.sign(
+      device.secret,
+      ['reply', nonce, LanPairing.digest(response.bodyBytes)],
+    );
+    if (!LanPairing.matches(expected, response.headers[lanSignatureHeader])) {
+      throw const _LanError('The answer was not signed by the paired device.');
+    }
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
     if (decoded is! Map) throw StateError('unreadable exchange response');
     if (decoded['covers'] is List) {
       covers.addAll((decoded['covers'] as List).whereType<String>());
@@ -551,56 +925,163 @@ class LanSyncService extends ChangeNotifier {
     return (SyncPull.fromJson(decoded.cast<String, Object?>()), decoded['likedOrder']);
   }
 
+  static Uri _urlOf(LanPeer peer, String path) =>
+      Uri.parse('http://${lanHostForUrl(peer.host)}:${peer.port}$path');
+
+  /// Sends a signed request to a paired device, returning the response with
+  /// the nonce and secret needed to check it.
+  Future<(http.StreamedResponse, String, LanPairedDevice)> _post(
+    LanPeer peer,
+    String path,
+    Map<String, Object?> payload,
+    Duration timeout,
+  ) async {
+    final body = utf8.encode(jsonEncode(payload));
+    for (var attempt = 0;; attempt++) {
+      final device = _paired[peer.deviceId];
+      if (device == null) throw const _LanError('not paired');
+      final session = _sessions[peer.deviceId] ??= await _hello(peer, device);
+      final nonce = LanPairing.randomHex();
+      final request = http.Request('POST', _urlOf(peer, path))
+        ..headers[lanProtocolHeader] = lanProtocolVersion
+        ..headers[lanDeviceHeader] = _settings.value.deviceId
+        ..headers[lanNonceHeader] = nonce
+        ..headers[lanSignatureHeader] = LanPairing.sign(device.secret, [
+          'request', session, path, _settings.value.deviceId, nonce,
+          LanPairing.digest(body),
+        ])
+        ..bodyBytes = body;
+      final response = await _http.send(request).timeout(timeout);
+      if (response.statusCode != HttpStatus.unauthorized || attempt > 0) {
+        return (response, nonce, device);
+      }
+      // It restarted since we last spoke, so the session is a new one.
+      await response.stream.drain<void>().timeout(timeout);
+      _sessions.remove(peer.deviceId);
+    }
+  }
+
+  /// Checks that whoever answers at [peer]'s address holds our secret, before
+  /// anything about the library is sent there, and returns its session id.
+  Future<String> _hello(LanPeer peer, LanPairedDevice device) async {
+    final nonce = LanPairing.randomHex();
+    final response = await _http.post(
+      _urlOf(peer, lanHelloPath),
+      headers: {
+        lanProtocolHeader: lanProtocolVersion,
+        lanDeviceHeader: _settings.value.deviceId,
+        lanNonceHeader: nonce,
+      },
+    ).timeout(const Duration(seconds: 10));
+    if (response.statusCode == HttpStatus.unauthorized) {
+      throw const _LanError(
+        'That device no longer recognises this one. Unpair it and pair again.',
+      );
+    }
+    final body = response.statusCode == 200 ? jsonDecode(response.body) : null;
+    final session = body is Map ? body['session'] : null;
+    if (session is! String ||
+        !LanPairing.matches(
+          LanPairing.sign(device.secret, ['hello', nonce, session, peer.deviceId]),
+          response.headers[lanSignatureHeader],
+        )) {
+      throw const _LanError('That device could not prove it is the paired one.');
+    }
+    return session;
+  }
+
   // ---------------------------------------------------------- inbound side
+
+  void _answerHello(HttpRequest request) {
+    final device = _paired[request.headers.value(lanDeviceHeader)];
+    final nonce = request.headers.value(lanNonceHeader);
+    if (device == null || !LanPairing.isNonce(nonce)) {
+      _respondJson(request.response, 401, {'error': 'not paired'});
+      return;
+    }
+    request.response.headers.set(
+      lanSignatureHeader,
+      LanPairing.sign(
+        device.secret,
+        ['hello', nonce!, _session, _settings.value.deviceId],
+      ),
+    );
+    _respondJson(request.response, 200, {'session': _session});
+  }
+
+  /// Reads a request that must come from a paired device. Answers it and
+  /// returns null when it does not, or cannot be read.
+  Future<_Authenticated?> _authenticate(HttpRequest request) async {
+    final device = _paired[request.headers.value(lanDeviceHeader)];
+    final nonce = request.headers.value(lanNonceHeader);
+    if (device == null || !LanPairing.isNonce(nonce)) {
+      _respondJson(request.response, 401, {'error': 'not paired'});
+      return null;
+    }
+    if (request.contentLength > lanMaxBodyBytes) {
+      _respondJson(request.response, 413, {'error': 'request too large'});
+      return null;
+    }
+    final bytes = await _readBytes(request, lanMaxBodyBytes);
+    final expected = bytes == null
+        ? null
+        : LanPairing.sign(device.secret, [
+            'request', _session, request.uri.path, device.deviceId, nonce!,
+            LanPairing.digest(bytes),
+          ]);
+    if (expected == null ||
+        !LanPairing.matches(expected, request.headers.value(lanSignatureHeader)) ||
+        !_usedNonces.add(nonce!)) {
+      _respondJson(request.response, 401, {'error': 'bad signature'});
+      return null;
+    }
+    final body = _decodeBody(bytes!);
+    if (body == null) {
+      _respondJson(request.response, 400, {'error': 'unreadable request body'});
+      return null;
+    }
+    return (device: device, nonce: nonce, body: body);
+  }
 
   Future<void> _handleRequest(HttpRequest request) async {
     try {
-      if (request.method == 'GET' && request.uri.path == lanWhoamiPath) {
-        _respondJson(request.response, 200, {
-          'app': 'xplay',
-          'v': lanProtocolVersion,
-          'deviceId': _settings.value.deviceId,
-          'deviceName': _settings.value.deviceName,
-        });
-        return;
-      }
-
-      if (request.method == 'POST' && request.uri.path == lanFilePath) {
-        await _handleFileRequest(request);
-        return;
-      }
-
-      if (request.method != 'POST' || request.uri.path != lanSyncPath) {
-        await request.drain<void>();
+      final path = request.uri.path;
+      if (request.method != 'POST' || !_endpoints.contains(path)) {
         _respondJson(request.response, 404, {'error': 'unknown endpoint'});
         return;
       }
-
       if (request.headers.value(lanProtocolHeader) != lanProtocolVersion) {
-        await request.drain<void>();
         _respondJson(request.response, 426, {'error': 'unsupported protocol version'});
         return;
       }
-
       final remote = request.connectionInfo?.remoteAddress.address;
       if (remote == null || !isTrustedLANAddress(remote)) {
-        log.warn(_tag, 'refused an exchange from untrusted address $remote');
-        await request.drain<void>();
+        log.warn(_tag, 'refused a request from untrusted address $remote');
         _respondJson(request.response, 403, {'error': 'not a trusted network address'});
         return;
       }
 
-      if (request.contentLength > lanMaxBodyBytes) {
-        await request.drain<void>();
-        _respondJson(request.response, 413, {'error': 'request too large'});
-        return;
+      switch (path) {
+        case lanHelloPath:
+          _answerHello(request);
+          return;
+        case lanPairStartPath || lanPairFinishPath || lanPairCancelPath:
+          await _handlePairing(request);
+          return;
       }
 
-      final body = await _readBody(request);
-      if (body == null) {
-        _respondJson(request.response, 400, {'error': 'unreadable request body'});
+      final caller = await _authenticate(request);
+      if (caller == null) return;
+      if (path == lanFilePath) {
+        await _handleFileRequest(request, caller);
         return;
       }
+      if (path == lanUnpairPath) {
+        _respondJson(request.response, 200, const {});
+        _forget(caller.device.deviceId);
+        return;
+      }
+      final body = caller.body;
 
       final SyncPush push;
       try {
@@ -609,8 +1090,8 @@ class LanSyncService extends ChangeNotifier {
         _respondJson(request.response, 400, {'error': 'unreadable request body'});
         return;
       }
-      if (push.deviceId.isEmpty || push.deviceId == _settings.value.deviceId) {
-        _respondJson(request.response, 409, {'error': 'refusing to sync with self'});
+      if (push.deviceId != caller.device.deviceId) {
+        _respondJson(request.response, 409, {'error': 'wrong device id'});
         return;
       }
 
@@ -655,7 +1136,13 @@ class LanSyncService extends ChangeNotifier {
           if (body.containsKey('covers') && _storage != null)
             'covers': _tracks.artworkPaths().keys.toList(),
         },
+        caller: caller,
       );
+      if (_awaitingFirstCall.remove(push.deviceId)) {
+        for (final peer in _pairedPeers) {
+          if (peer.deviceId == push.deviceId) unawaited(_queueSync(peer));
+        }
+      }
 
       // This device just gained tracks with no local audio. Answer first (the
       // peer is waiting on the page), then pull the files from whoever has them.
@@ -814,7 +1301,7 @@ class LanSyncService extends ChangeNotifier {
                 !File(storage.absolutePath(track.artworkPath!)).existsSync()
                 : !track.isDownloaded)) {
           var got = false;
-          for (final peer in _discovery.peers) {
+          for (final peer in _pairedPeers) {
             if (await _fetchFile(peer, track, cover: cover, remoteId: job.value)) {
               got = true;
               break;
@@ -844,12 +1331,11 @@ class LanSyncService extends ChangeNotifier {
     }
   }
 
-  /// Asks every known peer for [track]'s audio bytes. Returns true as soon as
+  /// Asks every paired device in sight for [track]'s audio bytes. Returns true as soon as
   /// one peer supplies a file that lands on disk and is recorded on the track.
   Future<bool> fetchAudioFromPeers(Track track) async {
     if (_storage == null || track.isDownloaded) return false;
-    for (final peer in _discovery.peers) {
-      if (peer.deviceId == _settings.value.deviceId) continue;
+    for (final peer in _pairedPeers) {
       if (await _fetchFile(peer, track, cover: false)) return true;
     }
     return false;
@@ -859,29 +1345,28 @@ class LanSyncService extends ChangeNotifier {
     final storage = _storage;
     if (storage == null) return false;
     try {
-      final url = Uri.parse(
-        'http://${lanHostForUrl(peer.host)}:${peer.port}$lanFilePath',
-      );
-      final request = http.Request('POST', url)
-        ..headers[lanProtocolHeader] = lanProtocolVersion
-        ..body = jsonEncode({
-          'trackId': remoteId ?? track.id, 'cover': cover,
-          if (remoteId != null) ...{
-            'deviceId': _settings.value.deviceId,
-            'done': _completed, 'count': _progress.count,
-            'bytes': _received, 'elapsed': _progress.elapsedMs, 'failed': _failed,
-          },
-        });
-      final response = await _http.send(request).timeout(_fileTimeout);
-      final total = response.contentLength ?? 0;
+      final (response, nonce, device) = await _post(peer, lanFilePath, {
+        'trackId': remoteId ?? track.id, 'cover': cover,
+        if (remoteId != null) ...{
+          'done': _completed, 'count': _progress.count,
+          'bytes': _received, 'elapsed': _progress.elapsedMs, 'failed': _failed,
+        },
+      }, _fileTimeout);
+      final total = (response.contentLength ?? 0) - LanSeal.tagBytes;
       if (response.statusCode != 200 || total <= 0) {
         await response.stream.drain<void>().timeout(_fileTimeout);
         return false;
       }
       final data = BytesBuilder(copy: false);
       final title = cover ? 'Cover · ${track.title}' : track.title;
-      await for (final chunk in _measure(response.stream.timeout(_fileTimeout),
-          title, total, sending: false)) {
+      final opened = LanSeal.open(
+        response.stream.timeout(_fileTimeout),
+        total,
+        device.secret,
+        _sealContext(nonce, (name) => response.headers[name]),
+      );
+      await for (final chunk
+          in _measure(opened, title, total, sending: false)) {
         data.add(chunk);
         if (remoteId != null) {
           _received += chunk.length;
@@ -945,34 +1430,33 @@ class LanSyncService extends ChangeNotifier {
   }
 
   /// Serves the audio bytes of one of this device's downloaded tracks.
-  Future<void> _handleFileRequest(HttpRequest request) async {
+  Future<void> _handleFileRequest(
+    HttpRequest request,
+    _Authenticated caller,
+  ) async {
     // Whether the file bytes have started flowing. Once they have, the response
     // can no longer be swapped for a JSON error, so the catch below checks it.
     var committed = false;
     try {
-      if (request.headers.value(lanProtocolHeader) != lanProtocolVersion) {
-        await request.drain<void>();
-        _respondJson(request.response, 426, {'error': 'unsupported protocol version'});
-        return;
-      }
-      final remote = request.connectionInfo?.remoteAddress.address;
-      if (remote == null || !isTrustedLANAddress(remote)) {
-        log.warn(_tag, 'refused a file request from untrusted address $remote');
-        await request.drain<void>();
-        _respondJson(request.response, 403, {'error': 'not a trusted network address'});
-        return;
-      }
       final storage = _storage;
       if (storage == null) {
-        await request.drain<void>();
         _respondJson(request.response, 404, {'error': 'no audio available'});
         return;
       }
-      final body = await _readBody(request);
-      if (body == null) {
-        _respondJson(request.response, 400, {'error': 'unreadable request body'});
-        return;
+      final body = caller.body;
+      Future<void> send(File file, String title, void Function(int, int) sent) async {
+        final response = request.response;
+        final length = await file.length();
+        response.contentLength = length + LanSeal.tagBytes;
+        committed = true;
+        await response.addStream(LanSeal.seal(
+          _measure(file.openRead(), title, length, sending: true, report: sent),
+          caller.device.secret,
+          _sealContext(caller.nonce, response.headers.value),
+        ));
+        await response.close();
       }
+
       final trackId = body['trackId'] as String? ?? '';
       if (trackId.isEmpty) {
         _respondJson(request.response, 400, {'error': 'missing trackId'});
@@ -981,7 +1465,7 @@ class LanSyncService extends ChangeNotifier {
       final track = _tracks.byId(_localId(trackId));
       final done = body['done'];
       final count = body['count'];
-      final key = 'Sending · ${body['deviceId']}';
+      final key = 'Sending · ${caller.device.deviceId}';
       final timer = Stopwatch()..start();
       void sent(int size, int total) {
         if (done is! int || count is! int || done < 0 || count <= done) return;
@@ -999,13 +1483,7 @@ class LanSyncService extends ChangeNotifier {
           _respondJson(request.response, 404, {'error': 'no cover'});
           return;
         }
-        final file = File(storage.absolutePath(path));
-        final length = await file.length();
-        request.response.contentLength = length;
-        committed = true;
-        await request.response.addStream(_measure(file.openRead(),
-            'Cover · ${track.title}', length, sending: true, report: sent));
-        await request.response.close();
+        await send(File(storage.absolutePath(path)), 'Cover · ${track.title}', sent);
         return;
       }
       final audio = track?.audio;
@@ -1014,28 +1492,23 @@ class LanSyncService extends ChangeNotifier {
         return;
       }
       final file = File(storage.absolutePath(audio.relativePath));
-      final response = request.response;
-      response.statusCode = HttpStatus.ok;
-      response.headers.contentType = ContentType.binary;
-      response.headers.set(lanAudioExtHeader, _extensionOf(audio.relativePath));
-      response.headers.set(lanAudioCodecHeader, audio.codec.name);
-      response.headers.set(lanAudioBitrateHeader, '${audio.bitrateKbps}');
-      response.headers.set(lanAudioQualityHeader, audio.quality.id);
-      response.headers.set(lanAudioSampleRateHeader, '${audio.sampleRate}');
-      response.headers.set(lanAudioChannelsHeader, '${audio.channels}');
+      final headers = request.response.headers;
+      headers.contentType = ContentType.binary;
+      headers.set(lanAudioExtHeader, _extensionOf(audio.relativePath));
+      headers.set(lanAudioCodecHeader, audio.codec.name);
+      headers.set(lanAudioBitrateHeader, '${audio.bitrateKbps}');
+      headers.set(lanAudioQualityHeader, audio.quality.id);
+      headers.set(lanAudioSampleRateHeader, '${audio.sampleRate}');
+      headers.set(lanAudioChannelsHeader, '${audio.channels}');
       final clipStart = audio.clipStart;
       if (clipStart != null) {
-        response.headers.set(lanAudioClipStartHeader, '${clipStart.inMilliseconds}');
+        headers.set(lanAudioClipStartHeader, '${clipStart.inMilliseconds}');
       }
       final clipEnd = audio.clipEnd;
       if (clipEnd != null) {
-        response.headers.set(lanAudioClipEndHeader, '${clipEnd.inMilliseconds}');
+        headers.set(lanAudioClipEndHeader, '${clipEnd.inMilliseconds}');
       }
-      response.contentLength = await file.length();
-      committed = true;
-      await response.addStream(_measure(file.openRead(), track.title,
-          response.contentLength, sending: true, report: sent));
-      await response.close();
+      await send(file, track.title, sent);
     } on Object catch (error, stackTrace) {
       log.error(_tag, 'file request handling failed', error, stackTrace);
       if (committed) return; // bytes already flowing; nothing sane to send now
@@ -1046,6 +1519,28 @@ class LanSyncService extends ChangeNotifier {
       }
     }
   }
+
+  static const Set<String> _endpoints = {
+    lanHelloPath, lanPairStartPath, lanPairFinishPath, lanPairCancelPath,
+    lanSyncPath, lanFilePath, lanUnpairPath,
+  };
+
+  /// What a file's tag covers besides its bytes: the request it answers and
+  /// the headers describing it.
+  static List<String> _sealContext(
+    String nonce,
+    String? Function(String name) header,
+  ) =>
+      [
+        'file',
+        nonce,
+        for (final name in const [
+          lanAudioExtHeader, lanAudioCodecHeader, lanAudioBitrateHeader,
+          lanAudioQualityHeader, lanAudioSampleRateHeader,
+          lanAudioChannelsHeader, lanAudioClipStartHeader, lanAudioClipEndHeader,
+        ])
+          header(name) ?? '',
+      ];
 
   static Duration? _durationFromHeader(String? raw) {
     final ms = int.tryParse(raw ?? '');
@@ -1061,27 +1556,55 @@ class LanSyncService extends ChangeNotifier {
         : relativePath.substring(dot + 1);
   }
 
-  /// Reads the request body with a hard cap. Returns null when the body is
-  /// over the limit or is not valid JSON.
-  Future<Map<String, Object?>?> _readBody(HttpRequest request) async {
+  /// Reads a JSON request body with a hard cap. Returns null when it is over
+  /// the limit or is not valid JSON.
+  Future<Map<String, Object?>?> _readBody(
+    HttpRequest request, {
+    required int limit,
+  }) async {
+    final bytes = await _readBytes(request, limit);
+    return bytes == null ? null : _decodeBody(bytes);
+  }
+
+  Future<Uint8List?> _readBytes(HttpRequest request, int limit) async {
     final builder = BytesBuilder(copy: false);
     await for (final chunk in request) {
       builder.add(chunk);
-      if (builder.length > lanMaxBodyBytes) return null;
+      if (builder.length > limit) return null;
     }
-    if (builder.isEmpty) return const {};
+    return builder.takeBytes();
+  }
+
+  static Map<String, Object?>? _decodeBody(Uint8List bytes) {
+    if (bytes.isEmpty) return const {};
     try {
-      final decoded = jsonDecode(utf8.decode(builder.takeBytes()));
+      final decoded = jsonDecode(utf8.decode(bytes));
       return decoded is Map ? decoded.cast<String, Object?>() : null;
     } on FormatException {
       return null;
     }
   }
 
-  void _respondJson(HttpResponse response, int status, Map<String, Object?> body) {
+  /// Answers with [body], signed when [caller] is known.
+  void _respondJson(
+    HttpResponse response,
+    int status,
+    Map<String, Object?> body, {
+    _Authenticated? caller,
+  }) {
+    final bytes = utf8.encode(jsonEncode(body));
     response.statusCode = status;
     response.headers.contentType = ContentType.json;
-    response.write(jsonEncode(body));
+    if (caller != null) {
+      response.headers.set(
+        lanSignatureHeader,
+        LanPairing.sign(
+          caller.device.secret,
+          ['reply', caller.nonce, LanPairing.digest(bytes)],
+        ),
+      );
+    }
+    response.add(bytes);
     response.close();
   }
 }

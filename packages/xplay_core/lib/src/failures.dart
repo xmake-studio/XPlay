@@ -202,9 +202,10 @@ final class SourceFailure extends XPlayFailure {
             'will serve "$title" in full.',
         hint: 'YouTube does this to whole addresses, not to one track, so '
             'every download from this connection will keep failing. Signing '
-            'in does not clear it. Set an HTTP proxy under Settings > YouTube '
-            "> Connection to send just YouTube's traffic out somewhere "
-            'else.',
+            'in does not clear it. Install the XPlay browser extension '
+            '(Settings > Browser extension): it fetches through the browser '
+            'you watch YouTube in, which YouTube does not refuse. Or set an '
+            'HTTP proxy under Settings > YouTube > Connection.',
         cause: cause,
       );
 
@@ -236,6 +237,23 @@ final class SourceFailure extends XPlayFailure {
         hint: 'The source may be a live stream or a video without audio.',
       );
 
+  /// The browser extension was asked to fetch the audio and could not.
+  ///
+  /// [reason] is the extension's own sentence — "the player never started",
+  /// "YouTube stopped sending after 40%" — because that is the part worth
+  /// reading. Retryable: the usual causes are a tab closed mid-way or a
+  /// browser that was busy, and none of them are about the track.
+  factory SourceFailure.browserFailed({
+    required String title,
+    required String reason,
+  }) =>
+      SourceFailure._(
+        code: 'source.browser_failed',
+        message: 'Your browser could not fetch "$title": $reason',
+        hint: 'Check that the video plays in your browser. The download will '
+            'be tried again.',
+      );
+
   /// The extractor broke — usually because the provider changed their site.
   factory SourceFailure.extractorBroken({
     required String source,
@@ -253,7 +271,9 @@ final class SourceFailure extends XPlayFailure {
 
   @override
   bool get isRetryable =>
-      code == 'source.extractor_broken' || code == 'source.sign_in_required';
+      code == 'source.extractor_broken' ||
+      code == 'source.sign_in_required' ||
+      code == 'source.browser_failed';
 }
 
 /// Nothing matched a search or lookup.

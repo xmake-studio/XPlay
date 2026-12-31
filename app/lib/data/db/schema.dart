@@ -681,5 +681,18 @@ abstract final class Schema {
       'CREATE TABLE lan_track_aliases (remote_id TEXT PRIMARY KEY, '
       'local_id TEXT NOT NULL)',
     ],
+    // v13: LAN sync only talks to devices paired with a code. The secret is
+    // what the pairing agreed on; every request between the two is signed
+    // with it. Devices that used to sync automatically start out unpaired.
+    [
+      '''
+      CREATE TABLE lan_paired_devices (
+        device_id   TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL DEFAULT '',
+        secret      TEXT NOT NULL,
+        paired_at   TEXT NOT NULL
+      )
+      ''',
+    ],
   ];
 }

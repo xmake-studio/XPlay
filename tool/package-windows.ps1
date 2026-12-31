@@ -65,6 +65,11 @@ if (Test-Path $distDir) { Remove-Item $distDir -Recurse -Force }
 New-Item -ItemType Directory -Force $distDir | Out-Null
 Copy-Item "$releaseDir\*" $distDir -Recurse -Force
 
+# The browser extension ships beside the app; Settings - Browser extension
+# installs it from there.
+Copy-Item (Join-Path $repoRoot 'extension') $distDir -Recurse -Force
+Remove-Item (Join-Path $distDir 'extension\smoke.mjs'), (Join-Path $distDir 'extension\README.md')
+
 $size = (Get-ChildItem $distDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
 Write-Host ''
 Write-Host ('Ready: {0}' -f (Join-Path $distDir 'xplay.exe')) -ForegroundColor Green

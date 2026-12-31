@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'package:xplay_core/xplay_core.dart';
 
 import 'core/app_log.dart';
+import 'core/device_name.dart';
 import 'core/ids.dart';
 import 'data/db/app_database.dart';
 import 'data/db/attempt_dao.dart';
@@ -19,6 +20,7 @@ import 'data/storage/library_relocator.dart';
 import 'data/storage/media_store.dart';
 import 'downloads/download_manager.dart';
 import 'imports/browser_bridge.dart';
+import 'imports/browser_extension_files.dart';
 import 'imports/import_service.dart';
 import 'playback/audio_engine.dart';
 import 'playback/loudness_service.dart';
@@ -123,7 +125,7 @@ class AppServices {
             library: library,
             downloads: downloadManager,
             settings: settings,
-            playbackSessions: sources.playbackSessions,
+            imports: imports,
           ),
       sync: sync,
       archive: archive,
@@ -305,11 +307,17 @@ class AppServices {
       library: library,
       downloads: downloadManager,
       settings: settings,
-      playbackSessions: sources.playbackSessions,
+      imports: imports,
     );
+    // The queue's way past an address YouTube refuses: the user's browser.
+    downloadManager.browserFetcher = bridge;
+    sources.playbackSessions.suppressMint = () => bridge.available;
     // Deliberately not awaited into the critical path beyond the bind itself:
     // it never throws, and a port already taken must not delay the first frame.
     await bridge.sync();
+    // An extension the user installed earlier picks up a newer copy the next
+    // time the browser starts.
+    unawaited(BrowserExtensionFiles.refresh());
 
     final sync = SyncService(
       database: database,
@@ -343,6 +351,13 @@ class AppServices {
     // this point: a taken port or a refused bind is logged and LAN sync simply
     // stays off, never a reason the app fails to open.
     lanSync.start();
+    if (settings.value.deviceName == defaultDeviceName) {
+      unawaited(
+        detectDeviceName().then(
+          (name) => settings.update((s) => s.copyWith(deviceName: name)),
+        ),
+      );
+    }
 
     // Startup housekeeping. None of it is allowed to prevent the app opening,
     // so failures are logged and swallowed.

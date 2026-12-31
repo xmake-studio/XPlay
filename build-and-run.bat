@@ -59,6 +59,13 @@ if errorlevel 8 (
     echo Could not copy the build to "%DIST%".
     goto fail
 )
+rem The browser extension ships beside the app; Settings - Browser extension
+rem installs it from there. Copied after the mirror, which would remove it.
+robocopy "%ROOT%extension" "%DIST%\extension" /MIR /XF smoke.mjs README.md /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 (
+    echo Could not copy the browser extension to "%DIST%\extension".
+    goto fail
+)
 goto launch
 
 :debug

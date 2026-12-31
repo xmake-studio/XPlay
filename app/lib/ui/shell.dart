@@ -15,6 +15,7 @@ import '../providers.dart';
 import 'navigation.dart';
 import 'widgets/context_menu.dart';
 import 'widgets/failure_listener.dart';
+import 'widgets/pairing_dialogs.dart';
 import 'widgets/playing_bars.dart';
 import 'widgets/playlist_artwork.dart';
 import 'widgets/x_scrollbar.dart';
@@ -53,7 +54,8 @@ class AppShell extends ConsumerWidget {
 
     const screens = IndexedStackScreens();
 
-    return FailureListener(
+    return PairingListener(
+      child: FailureListener(
       child: Scaffold(
         // The transport is the Scaffold's bottom bar rather than the last row
         // of the body, because that is what makes Material float a snack bar
@@ -80,6 +82,7 @@ class AppShell extends ConsumerWidget {
                 )
               : screens,
         ),
+      ),
       ),
     );
   }

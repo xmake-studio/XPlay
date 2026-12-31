@@ -1,116 +1,70 @@
 // Runs in the page's own world, at document_start.
 //
-// Three jobs, none of which is possible from an ordinary content script.
+// ## What this does
 //
-// The first is reading what the player knows. `movie_player.getPlayerResponse()`
-// and `ytInitialPlayerResponse` are properties of the page's JavaScript, and a
-// content script — which has its own isolated copy of `window` — cannot see
-// either. That response carries the video's title, channel, length and, most of
-// the time, a directly usable URL for every audio stream YouTube is willing to
-// serve this session.
+// It keeps a copy of the audio YouTube's own player downloads, and when asked,
+// makes the player download the rest of it quickly.
 //
-// The second is watching what the player asks for. Some videos hand out their
-// streams as a `signatureCipher` instead of a URL, which is only readable by
-// running the deciphering routine out of YouTube's own player bundle — a moving
-// target that breaks every few weeks, and something an extension is not allowed
-// to do anyway, because MV3 forbids executing code fetched at runtime. But the
-// player itself already resolves them: the moment audio plays, a fully signed
-// URL for exactly the stream we want goes past on the network. Hooking `fetch`
-// and `XMLHttpRequest` here catches it. That is why a cipher-only video works
-// after pressing play, and why the button says so when it needs that.
+// ## Why it is done this way
 //
-// The third is asking YouTube again. A response with streams but no URLs at all
-// means this session was handed server-driven playback, where the player fetches
-// segments through a protocol of its own and there is no file to copy — and no
-// amount of playing produces one. `askAround` below re-asks the player API as
-// the clients that are still handed ordinary URLs, from this page, with this
-// user's cookies and address.
+// Every other route has been closed off. The page carries no stream URLs any
+// more: its player is handed a server-driven protocol (SABR) instead, where it
+// asks for segments one request at a time. Re-asking YouTube as other clients
+// still produces URLs, but from an address YouTube has decided about — a VPN
+// exit, most often — every one of them is refused at the first byte. And the
+// player's requests cannot be replayed from anywhere else: they are tied to
+// the attested browser session that made them.
 //
-// The only thing that leaves the page is the single `postMessage` reply below,
-// which the content script reads.
+// What is never refused is the player itself, in the browser the user watches
+// YouTube in. Whatever it can play, it has to download, and every byte it
+// downloads passes through `fetch` in this page. So this file watches those
+// responses, picks out the audio, and files each piece at the byte offset its
+// header names. The pieces are byte ranges of the original file, so once every
+// range is present the result *is* the file — the same bytes a direct download
+// would have produced.
+//
+// Getting every range does not need real-time playback. The player fetches
+// ahead of wherever it is positioned, so seeking to the first missing byte
+// over and over pulls a three-minute song in well under ten seconds.
+//
+// Nothing leaves the page from here except `postMessage` replies to the
+// extension's content script.
 
 (() => {
-  const CHANNEL = 'xplay-bridge';
+  const CHANNEL = 'xplay';
+  if (window.__xplayPage) return;
+  window.__xplayPage = true;
 
-  /** Signed media URLs the player has fetched, keyed by itag. */
-  const captured = new Map();
+  // ---------------------------------------------------------------- decoding
 
-  /// The proof-of-origin token this page's player is using.
-  ///
-  /// Worth keeping even off a request for video, or for the segmented protocol
-  /// that carries no itag at all. The token says "a real browser with this
-  /// session asked", and googlevideo increasingly refuses a media URL without
-  /// one — including URLs it has just handed out. It is minted by YouTube's own
-  /// attestation code, which cannot be run from an extension, so the only copy
-  /// obtainable here is the one the page already got for itself.
-  let proofToken = null;
-
-  const noteUrl = (raw) => {
-    if (typeof raw !== 'string' || raw.indexOf('videoplayback') === -1) return;
-    let url;
-    try {
-      url = new URL(raw, location.href);
-    } catch {
-      return;
+  /** UMP's own variable-length integer: the leading bits of the first byte
+   *  say how many bytes follow. Not the protobuf varint. */
+  const umpVarint = (bytes, at) => {
+    const first = bytes[at];
+    if (first < 0x80) return [first, 1];
+    if (first < 0xc0) return [(first & 0x3f) + 64 * bytes[at + 1], 2];
+    if (first < 0xe0) {
+      return [(first & 0x1f) + 32 * (bytes[at + 1] + 256 * bytes[at + 2]), 3];
     }
-    if (!url.hostname.endsWith('.googlevideo.com')) return;
-
-    const token = url.searchParams.get('pot');
-    if (token) proofToken = token;
-
-    const mime = url.searchParams.get('mime') || '';
-    if (!mime.startsWith('audio')) return;
-    const itag = url.searchParams.get('itag');
-    if (!itag) return;
-
-    // The player asks for one slice at a time; the range and the counters that
-    // go with it are about that slice, not about the stream, and keeping them
-    // would pin every later request to the same few seconds of audio.
-    for (const parameter of ['range', 'rn', 'rbuf', 'ump', 'srfvp']) {
-      url.searchParams.delete(parameter);
+    if (first < 0xf0) {
+      return [
+        (first & 0x0f) +
+          16 * (bytes[at + 1] + 256 * (bytes[at + 2] + 256 * bytes[at + 3])),
+        4,
+      ];
     }
-    captured.set(itag, url.toString());
+    return [
+      bytes[at + 1] +
+        256 * (bytes[at + 2] + 256 * (bytes[at + 3] + 256 * bytes[at + 4])),
+      5,
+    ];
   };
 
-  // ------------------------------------------------- the playback session
-  //
-  // The single most useful thing this file can obtain, and the only one the
-  // app cannot obtain for itself.
-  //
-  // YouTube serves an address it has decided about exactly 1,048,576 bytes of
-  // any given video and refuses the rest — per video, per address, and no
-  // amount of fresh URLs, smaller ranges or new visitor ids resets it. The one
-  // request that is not refused is the one its own player makes: a POST to the
-  // playback URL whose body carries a proof of origin minted by attestation
-  // code that only a real browser runs.
-  //
-  // That proof cannot be forged in the app and cannot be moved between
-  // sessions, but it *can* be lent. Captured here and handed over the bridge,
-  // it lets XPlay fetch the whole file itself, at full speed — a seventy-minute
-  // upload came down in thirty-four seconds this way, from the same connection
-  // that refuses byte 1,048,577 of it by every other route.
-  //
-  // Only the streamer context is kept. It is the part that belongs to the
-  // browser session rather than to a video, so one capture serves every video
-  // the queue asks about until the session ages out.
-  let streamerContext = null;
-
-  const bytesToBase64 = (buffer) => {
-    const bytes = new Uint8Array(buffer);
-    let binary = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
-  };
-
-  /// Pulls one length-delimited field out of a protobuf message.
-  ///
-  /// A full decoder is not needed and would be a liability: the request body
-  /// carries fields this extension does not model, and the whole point is to
-  /// copy one of them out untouched rather than to understand the rest.
-  const protobufField = (bytes, wanted) => {
+  /** The top-level fields of a protobuf message: varints as numbers,
+   *  length-delimited fields as byte views. Enough for the few fields read
+   *  here; anything else is skipped. */
+  const protoFields = (bytes) => {
+    const out = {};
     let i = 0;
     const varint = () => {
       let shift = 0;
@@ -127,105 +81,204 @@
       const key = varint();
       const field = Math.floor(key / 8);
       const wire = key & 7;
-      if (wire === 0) {
-        varint();
-      } else if (wire === 2) {
+      if (wire === 0) out[field] = varint();
+      else if (wire === 2) {
         const length = varint();
-        if (i + length > bytes.length) return null;
-        if (field === wanted) return bytes.subarray(i, i + length);
+        out[field] = bytes.subarray(i, i + length);
         i += length;
-      } else if (wire === 5) {
-        i += 4;
-      } else if (wire === 1) {
-        i += 8;
-      } else {
-        return null;
+      } else if (wire === 5) i += 4;
+      else if (wire === 1) i += 8;
+      else break;
+    }
+    return out;
+  };
+
+  const text = (bytes) => (bytes ? new TextDecoder().decode(bytes) : '');
+
+  /** UMP part types read here. */
+  const PART = { MEDIA_HEADER: 20, MEDIA: 21, FORMAT_INIT: 42 };
+
+  // Media header fields.
+  const MH = { ID: 1, VIDEO: 2, ITAG: 3, START: 6, INIT: 8, SEQUENCE: 9 };
+  // Format-initialisation fields.
+  const FI = { VIDEO: 1, FORMAT: 2, END_SEGMENT: 4, MIME: 5 };
+
+  /** Itags YouTube uses for audio-only streams. A fallback for when the
+   *  format's mime type has not been seen yet. */
+  const AUDIO_ITAGS = new Set([
+    139, 140, 141, 171, 172, 249, 250, 251, 256, 258, 325, 327, 328, 338, 380,
+    599, 600, 773, 774,
+  ]);
+
+  // ------------------------------------------------------------------ storage
+
+  /**
+   * Audio collected so far, by `videoId:itag`.
+   *
+   * Each entry files byte runs by their offset in the original file. Video is
+   * never kept: it is most of the traffic and none of the point.
+   */
+  const store = new Map();
+
+  /** Mime types and segment counts seen in format-initialisation parts. */
+  const formatInfo = new Map();
+
+  /** How many videos' audio to hold at once. Each is a few megabytes for a
+   *  song and can be a hundred for a long mix, so the oldest are dropped. */
+  const KEEP_VIDEOS = 4;
+
+  const isAudio = (videoId, itag) => {
+    const info = formatInfo.get(`${videoId}:${itag}`);
+    if (info && info.mime) return info.mime.startsWith('audio');
+    return AUDIO_ITAGS.has(itag);
+  };
+
+  const entryFor = (videoId, itag) => {
+    const key = `${videoId}:${itag}`;
+    let entry = store.get(key);
+    if (!entry) {
+      entry = { videoId, itag, runs: new Map(), sequences: new Set(), touched: 0 };
+      store.set(key, entry);
+      const videos = [...new Set([...store.values()].map((e) => e.videoId))];
+      if (videos.length > KEEP_VIDEOS) {
+        const oldest = videos
+          .map((id) => ({
+            id,
+            at: Math.max(...[...store.values()].filter((e) => e.videoId === id).map((e) => e.touched)),
+          }))
+          .filter((v) => !working.has(v.id))
+          .sort((a, b) => a.at - b.at)[0];
+        if (oldest) {
+          for (const [k, e] of store) if (e.videoId === oldest.id) store.delete(k);
+        }
       }
     }
-    return null;
+    entry.touched = Date.now();
+    return entry;
   };
 
-  /// Field 19 of the playback request is the streamer context.
-  const STREAMER_CONTEXT_FIELD = 19;
+  /** Files the audio in one player response. */
+  const readResponse = (bytes) => {
+    const headers = new Map();
+    const cursors = new Map();
+    let i = 0;
+    while (i < bytes.length) {
+      const [type, a] = umpVarint(bytes, i);
+      i += a;
+      const [length, b] = umpVarint(bytes, i);
+      i += b;
+      const payload = bytes.subarray(i, i + length);
+      i += length;
 
-  const notePlaybackBody = (buffer) => {
-    try {
-      const found = protobufField(new Uint8Array(buffer), STREAMER_CONTEXT_FIELD);
-      if (found && found.length) streamerContext = bytesToBase64(found);
-    } catch {
-      // A body shaped differently from the one this was written against is
-      // not worth breaking playback over.
+      if (type === PART.FORMAT_INIT) {
+        const f = protoFields(payload);
+        const id = f[FI.FORMAT] ? protoFields(f[FI.FORMAT]) : {};
+        const videoId = text(f[FI.VIDEO]);
+        if (id[1] && videoId) {
+          formatInfo.set(`${videoId}:${id[1]}`, {
+            mime: text(f[FI.MIME]),
+            endSegment: f[FI.END_SEGMENT] || null,
+          });
+        }
+      } else if (type === PART.MEDIA_HEADER) {
+        const f = protoFields(payload);
+        const header = {
+          videoId: text(f[MH.VIDEO]),
+          itag: f[MH.ITAG],
+          init: f[MH.INIT] === 1,
+          sequence: f[MH.SEQUENCE],
+        };
+        headers.set(f[MH.ID], header);
+        cursors.set(f[MH.ID], f[MH.START] || 0);
+        if (header.videoId && isAudio(header.videoId, header.itag)) {
+          const entry = entryFor(header.videoId, header.itag);
+          if (!header.init && header.sequence) entry.sequences.add(header.sequence);
+        }
+      } else if (type === PART.MEDIA && payload.length > 1) {
+        const id = payload[0];
+        const header = headers.get(id);
+        if (!header || !header.videoId || !isAudio(header.videoId, header.itag)) continue;
+        const at = cursors.get(id) || 0;
+        // A copy: the view belongs to a response buffer that would otherwise
+        // be kept alive whole, video and all.
+        const run = payload.slice(1);
+        cursors.set(id, at + run.length);
+        const entry = entryFor(header.videoId, header.itag);
+        const held = entry.runs.get(at);
+        if (!held || held.length < run.length) entry.runs.set(at, run);
+      }
     }
   };
+
+  /** How many bytes from the start are present with no hole. */
+  const contiguous = (entry) => {
+    let reach = 0;
+    for (const [start, run] of [...entry.runs.entries()].sort((a, b) => a[0] - b[0])) {
+      if (start > reach) break;
+      reach = Math.max(reach, start + run.length);
+    }
+    return reach;
+  };
+
+  const heldBytes = (entry) => {
+    let n = 0;
+    for (const run of entry.runs.values()) n += run.length;
+    return n;
+  };
+
+  // ----------------------------------------------------------------- watching
 
   const nativeFetch = window.fetch;
-  if (typeof nativeFetch === 'function') {
-    window.fetch = function (input, init) {
-      try {
-        const url = typeof input === 'string' ? input : input && input.url;
-        noteUrl(url);
-
-        // The player sends its playback requests as a Request object rather
-        // than as a url plus an init, so the body is read off the request and
-        // has to be cloned — consuming the original would break playback.
-        if (
-          !streamerContext &&
-          url &&
-          url.indexOf('videoplayback') !== -1 &&
-          typeof Request !== 'undefined' &&
-          input instanceof Request &&
-          input.method === 'POST'
-        ) {
-          input.clone().arrayBuffer().then(notePlaybackBody).catch(() => {});
-        } else if (
-          !streamerContext &&
-          url &&
-          url.indexOf('videoplayback') !== -1 &&
-          init &&
-          init.body &&
-          (init.body instanceof ArrayBuffer || ArrayBuffer.isView(init.body))
-        ) {
-          const body = init.body;
-          notePlaybackBody(
-            body instanceof ArrayBuffer
-              ? body
-              : body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
-          );
-        }
-      } catch {
-        // Never let the hook break the page it is watching.
-      }
-      return nativeFetch.apply(this, arguments);
-    };
-  }
-
-  const nativeOpen = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (method, url) {
+  window.fetch = function (input, init) {
+    const answer = nativeFetch.apply(this, arguments);
     try {
-      noteUrl(url);
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (url.indexOf('/videoplayback') !== -1) {
+        answer
+          .then((response) => {
+            if (!response.ok) return;
+            response
+              .clone()
+              .arrayBuffer()
+              .then((buffer) => {
+                try {
+                  readResponse(new Uint8Array(buffer));
+                } catch (error) {
+                  // A response shaped differently from the one this was
+                  // written against is not worth breaking playback over.
+                }
+              })
+              .catch(() => {});
+          })
+          .catch(() => {});
+      }
     } catch {
-      // As above.
+      // Never let the hook break the page it is watching.
     }
-    return nativeOpen.apply(this, arguments);
+    return answer;
   };
 
-  // A different video means the captured URLs belong to something else.
-  window.addEventListener('yt-navigate-finish', () => {
-    captured.clear();
-    proofToken = null;
-  });
+  // ------------------------------------------------------------------ the page
+
+  const player = () => document.getElementById('movie_player');
+  const video = () => document.querySelector('#movie_player video') || document.querySelector('video');
 
   const playerResponse = () => {
-    const player = document.getElementById('movie_player');
-    if (player && typeof player.getPlayerResponse === 'function') {
+    const p = player();
+    if (p && typeof p.getPlayerResponse === 'function') {
       try {
-        const live = player.getPlayerResponse();
-        if (live && live.streamingData) return live;
+        const live = p.getPlayerResponse();
+        if (live && live.videoDetails) return live;
       } catch {
-        // Falls through to the page's initial copy.
+        // Falls through to the page's first copy.
       }
     }
     return window.ytInitialPlayerResponse || null;
+  };
+
+  const currentVideoId = () => {
+    const response = playerResponse();
+    return (response && response.videoDetails && response.videoDetails.videoId) || null;
   };
 
   const biggestThumbnail = (details) => {
@@ -234,414 +287,334 @@
     return list.reduce((best, one) => (one.width > best.width ? one : best)).url;
   };
 
-  const audioFormats = (response) => {
-    const streaming = response.streamingData || {};
-    const all = [
-      ...(streaming.adaptiveFormats || []),
-      ...(streaming.formats || []),
-    ];
-    return all
-      .filter((format) => (format.mimeType || '').startsWith('audio/'))
-      .map((format) => ({
-        itag: format.itag,
-        mimeType: format.mimeType,
-        bitrate: format.averageBitrate || format.bitrate || 0,
-        contentLength: Number(format.contentLength || 0) || null,
-        sampleRate: Number(format.audioSampleRate || 0) || null,
-        channels: format.audioChannels || null,
-        url: format.url || null,
-        // True when the URL is locked behind YouTube's signature routine, so
-        // only a captured one will do.
-        ciphered: !format.url && Boolean(format.signatureCipher || format.cipher),
+  const audioFormats = (response) =>
+    [
+      ...((response && response.streamingData && response.streamingData.adaptiveFormats) || []),
+    ]
+      .filter((f) => (f.mimeType || '').startsWith('audio/'))
+      .map((f) => ({
+        itag: f.itag,
+        mimeType: f.mimeType,
+        bitrate: f.averageBitrate || f.bitrate || 0,
+        contentLength: Number(f.contentLength || 0) || null,
+        sampleRate: Number(f.audioSampleRate || 0) || null,
+        channels: f.audioChannels || null,
       }));
-  };
 
-
-  // ------------------------------------------------------- asking again, better
-  //
-  // The response the page was built with increasingly carries no stream URLs at
-  // all: YouTube hands its own web player server-driven playback, where the
-  // player asks for segments through a protocol of its own rather than being
-  // given a file. Four audio streams, none of them fetchable, is what that looks
-  // like from here — and pressing play does not help, because the player never
-  // asks for a URL either.
-  //
-  // What does produce one is asking YouTube's player API again as a client it
-  // still serves files to: the embedded players and the TV client are handed
-  // ordinary URLs. The request goes out from this page, so it carries the user's
-  // cookies, the user's address and the page's own origin — which is the whole
-  // reason for doing this in the browser rather than in the app.
-  //
-  // Several clients are tried because which of them works moves around, and any
-  // one of them can be refused for a particular video. The first that answers
-  // with a usable URL wins.
-
-  const CLIENTS = [
-    {
-      name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
-      id: 85,
-      version: '2.0',
-      screen: 'EMBED',
-      embed: true,
-      // Asked as nobody on purpose. This client is handed files precisely
-      // because it is treated as an anonymous player; signing in is what makes
-      // it start refusing.
-      auth: false,
-    },
-    // The living-room client, asked as the user. It is not an embedded player
-    // and is served files on its own terms, which is a different set of terms
-    // from every entry above and below it.
-    { name: 'TVHTML5', id: 7, version: '7.20250101.10.00', auth: true },
-    { name: 'ANDROID_VR', id: 28, version: '1.65.10', android: true, auth: false },
-    {
-      name: 'WEB_EMBEDDED_PLAYER',
-      id: 56,
-      version: '1.20250101.00.00',
-      screen: 'EMBED',
-      embed: true,
-      auth: true,
-    },
-    { name: 'MWEB', id: 2, version: '2.20250101.00.00', auth: true },
-    { name: 'WEB_REMIX', id: 67, version: '1.20250101.01.00', auth: true },
-  ];
-
-  const config = () => (window.ytcfg && window.ytcfg.data_) || {};
-
-  const cookie = (name) => {
-    const found = document.cookie.match(new RegExp('(^|;\\s*)' + name + '=([^;]*)'));
-    return found ? found[2] : null;
-  };
-
-  /// The signed-in header YouTube's own JavaScript sends.
-  ///
-  /// A SHA-1 over the timestamp, the SAPISID cookie and the origin. No secret
-  /// beyond the cookie this page already holds, and it is what makes the request
-  /// count as this user rather than as nobody — which is what reaches the videos
-  /// a sign-in exists for.
-  const authorization = async () => {
-    const sapisid = cookie('SAPISID') || cookie('__Secure-3PAPISID');
-    if (!sapisid) return null;
-    const seconds = Math.floor(Date.now() / 1000);
-    const digest = await crypto.subtle.digest(
-      'SHA-1',
-      new TextEncoder().encode(seconds + ' ' + sapisid + ' ' + location.origin),
-    );
-    const hex = [...new Uint8Array(digest)]
-      .map((byte) => byte.toString(16).padStart(2, '0'))
-      .join('');
-    return 'SAPISIDHASH ' + seconds + '_' + hex;
-  };
-
-  const contextFor = (client) => {
-    const cfg = config();
-    const base = {
-      clientName: client.name,
-      clientVersion: client.version,
-      hl: cfg.HL || 'en',
-      gl: cfg.GL || 'US',
-      visitorData: cfg.VISITOR_DATA,
-    };
-    if (client.screen) base.clientScreen = client.screen;
-    if (client.android) {
-      Object.assign(base, {
-        osName: 'Android',
-        osVersion: '12',
-        androidSdkVersion: 32,
-        deviceMake: 'Oculus',
-        deviceModel: 'Quest 3',
-      });
-    }
-    const context = { client: base };
-    if (client.embed) context.thirdParty = { embedUrl: 'https://www.youtube.com/' };
-    return context;
-  };
-
-  const askPlayer = async (client, videoId) => {
-    const cfg = config();
-    const headers = {
-      'Content-Type': 'application/json',
-      'X-YouTube-Client-Name': String(client.id),
-      'X-YouTube-Client-Version': client.version,
-    };
-    if (cfg.VISITOR_DATA) headers['X-Goog-Visitor-Id'] = cfg.VISITOR_DATA;
-    if (client.auth) {
-      const header = await authorization();
-      if (header) {
-        headers.Authorization = header;
-        headers['X-Origin'] = location.origin;
+  /**
+   * YouTube's chapter markers for [videoId], from the page's initial data.
+   *
+   * Only trusted when that data is about the same video: after an in-page
+   * navigation it can still describe the previous one.
+   */
+  const chapterMarkers = (videoId) => {
+    const data = window.ytInitialData;
+    if (!data) return [];
+    const endpoint = ((data.currentVideoEndpoint || {}).watchEndpoint || {}).videoId;
+    if (endpoint && endpoint !== videoId) return [];
+    const found = [];
+    const seen = new Set();
+    const walk = (node, depth) => {
+      if (!node || typeof node !== 'object' || depth > 40 || seen.has(node)) return;
+      seen.add(node);
+      if (node.chapterRenderer) {
+        const c = node.chapterRenderer;
+        const title = (c.title && (c.title.simpleText || (c.title.runs || []).map((r) => r.text).join(''))) || '';
+        found.push({ title, startMs: Number(c.timeRangeStartMillis || 0) });
+        return;
       }
-    }
-
-    const body = {
-      context: contextFor(client),
-      videoId,
-      contentCheckOk: true,
-      racyCheckOk: true,
-      playbackContext: {
-        contentPlaybackContext: {
-          html5Preference: 'HTML5_PREF_WANTS',
-          // Without the page's signature timestamp the embedded clients answer
-          // with ciphered URLs, which is the problem this exists to avoid.
-          signatureTimestamp: Number(cfg.STS) || undefined,
-        },
-      },
+      for (const value of Array.isArray(node) ? node : Object.values(node)) walk(value, depth + 1);
     };
-
-    const key = cfg.INNERTUBE_API_KEY;
-    const response = await fetch(
-      '/youtubei/v1/player?prettyPrint=false' + (key ? '&key=' + key : ''),
-      {
-        method: 'POST',
-        headers,
-        credentials: client.auth ? 'include' : 'omit',
-        body: JSON.stringify(body),
-      },
-    );
-    if (!response.ok) throw new Error('HTTP ' + response.status);
-    return response.json();
-  };
-
-  /// Asks every client and keeps every fetchable URL any of them gives.
-  ///
-  /// Not "first one that answers": a URL and a URL that serves bytes are
-  /// different things. A client will happily hand over a link that googlevideo
-  /// then refuses — the session it was issued to, the token it wants, or the
-  /// client itself having fallen out of favour since — and stopping at the first
-  /// answer means the ones that would have worked are never tried. They cost one
-  /// small request each, so all of them are collected and the fetcher works
-  /// down the list.
-  ///
-  /// Keeps a note of what every client said, because "none of them worked" is
-  /// only worth reading when it says how each of them failed.
-  const askAround = async (videoId) => {
-    const tried = [];
-    const collected = [];
-    for (const client of CLIENTS) {
-      try {
-        const answer = await askPlayer(client, videoId);
-        const usable = audioFormats(answer).filter((format) => format.url);
-        if (usable.length) {
-          for (const format of usable) {
-            collected.push({ ...format, authed: client.auth, client: client.name });
-          }
-          tried.push(`${client.name}: ${usable.length} URLs`);
-        } else {
-          const status = (answer.playabilityStatus || {}).status || 'no status';
-          tried.push(`${client.name}: ${status}, no URLs`);
-        }
-      } catch (error) {
-        tried.push(`${client.name}: ${String(error.message || error)}`);
-      }
+    try {
+      walk(data.playerOverlays || data, 0);
+    } catch {
+      return [];
     }
-    return { formats: collected, client: collected.length ? 'players' : null, tried };
+    // The same list can appear twice in the page data.
+    const unique = new Map(found.map((c) => [c.startMs, c]));
+    return [...unique.values()].sort((a, b) => a.startMs - b.startMs);
   };
 
-  const describe = async () => {
+  /** What the page knows about the video it is showing. */
+  const describe = () => {
     const response = playerResponse();
     if (!response || !response.videoDetails) {
-      return { ok: false, reason: 'no-player', message: 'This page has no player on it yet.' };
+      return { ok: false, message: 'This page has no player on it yet.' };
     }
-
     const details = response.videoDetails;
     const status = (response.playabilityStatus || {}).status;
-    if (status && status !== 'OK' && status !== 'LIVE_STREAM_OFFLINE') {
+    if (status && status !== 'OK') {
       return {
         ok: false,
-        reason: 'unplayable',
-        message: (response.playabilityStatus.reason) || 'YouTube will not play this video.',
+        message: (response.playabilityStatus || {}).reason || 'YouTube will not play this video.',
       };
     }
-
     const micro = (response.microformat || {}).playerMicroformatRenderer || {};
-    const publishDate = micro.publishDate || micro.uploadDate || '';
+    const published = micro.publishDate || micro.uploadDate || '';
     const isMusic = location.hostname === 'music.youtube.com';
-
-    // The page's own list first: when it carries URLs, nothing else is needed.
-    // The page's own list belongs to the signed-in session it was rendered for.
-    let formats = audioFormats(response).map((format) => ({
-      ...format,
-      authed: true,
-      client: 'WEB',
-    }));
-    let source = 'page';
-    let tried = [];
-    if (!formats.some((format) => format.url) && details.videoId) {
-      const again = await askAround(details.videoId);
-      tried = again.tried;
-      if (again.formats.length) {
-        formats = again.formats;
-        source = again.client;
-      }
-    }
-
     return {
       ok: true,
       meta: {
         videoId: details.videoId,
         title: details.title,
-        // On YouTube Music the page states the artist outright; on
-        // youtube.com the channel is a hint the app's title parser weighs
-        // against the video title.
+        // On YouTube Music the page names the artist outright; on youtube.com
+        // the channel is a hint the app weighs against the video title.
         artist: isMusic ? details.author : null,
         channel: details.author,
-        album: isMusic ? (micro.ownerChannelName || null) : null,
         durationMs: Number(details.lengthSeconds || 0) * 1000,
         artworkUrl: biggestThumbnail(details),
-        year: publishDate ? Number(publishDate.slice(0, 4)) || null : null,
-        isLive: Boolean(details.isLive || details.isLiveContent && !details.lengthSeconds),
-      },
-      formats,
-      formatSource: source,
-      tried,
-      captured: Object.fromEntries(captured),
-      proofToken,
-      // Everything the worker needs to ask YouTube on its own account. It can
-      // set headers this page cannot — a User-Agent above all — but it cannot
-      // read the page's configuration, and a player request without the right
-      // visitor id is answered for somebody else's session.
-      config: {
-        visitorData: config().VISITOR_DATA || null,
-        apiKey: config().INNERTUBE_API_KEY || null,
-        signatureTimestamp: Number(config().STS) || null,
-        gl: config().GL || 'US',
-        hl: config().HL || 'en',
+        year: published ? Number(published.slice(0, 4)) || null : null,
+        isLive: Boolean(details.isLive || details.isLiveContent && !Number(details.lengthSeconds)),
+        // A mix's track list, which XPlay splits it by.
+        description: details.shortDescription || '',
+        chapters: chapterMarkers(details.videoId),
       },
     };
   };
 
-  /// YouTube writes base64url without padding; the app decodes plain base64.
-  const toStandardBase64 = (value) => {
-    const swapped = value.replace(/-/g, '+').replace(/_/g, '/');
-    return swapped + '='.repeat((4 - (swapped.length % 4)) % 4);
+  // ---------------------------------------------------------------- harvesting
+
+  /** Videos being harvested right now, which eviction must leave alone. */
+  const working = new Set();
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const adShowing = () => {
+    const p = player();
+    return Boolean(p && p.classList && p.classList.contains('ad-showing'));
   };
 
-  /// Everything XPlay needs to fetch one video's audio for itself.
-  ///
-  /// The playback URL and the ustreamer config are minted per video and come
-  /// from the web client's player response, which only answers properly from a
-  /// page YouTube has attested — asking for it from the app is answered "Video
-  /// unavailable" no matter what the app carries. The streamer context is the
-  /// session's, captured above. All three are sent together because none of
-  /// them works with another session's other two.
-  const playbackSessionFor = async (videoId) => {
-    if (!streamerContext) {
-      return {
-        ok: false,
-        reason: 'no-context',
-        message:
-          'This tab has not played anything yet, so there is no playback ' +
-          'session to lend. Press play on any video once.',
-      };
+  /** The audio the player has chosen for [videoId]: the itag it has fetched
+   *  most of. */
+  const chosenEntry = (videoId) => {
+    let best = null;
+    for (const entry of store.values()) {
+      if (entry.videoId !== videoId || !entry.runs.size) continue;
+      if (!best || heldBytes(entry) > heldBytes(best)) best = entry;
     }
+    return best;
+  };
 
-    const cfg = config();
-    const headers = { 'Content-Type': 'application/json' };
-    if (cfg.VISITOR_DATA) headers['X-Goog-Visitor-Id'] = cfg.VISITOR_DATA;
+  /** Whether every byte of [entry] is present. */
+  const complete = (entry, total) => {
+    if (total) return contiguous(entry) >= total;
+    const info = formatInfo.get(`${entry.videoId}:${entry.itag}`);
+    if (!info || !info.endSegment) return false;
+    for (let n = 1; n <= info.endSegment; n++) if (!entry.sequences.has(n)) return false;
+    return true;
+  };
 
-    const response = await fetch(
-      '/youtubei/v1/player?prettyPrint=false' +
-        (cfg.INNERTUBE_API_KEY ? '&key=' + cfg.INNERTUBE_API_KEY : ''),
-      {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: JSON.stringify({
-          context: {
-            client: {
-              clientName: 'WEB',
-              clientVersion: cfg.INNERTUBE_CLIENT_VERSION || '2.20260819.01.00',
-              hl: cfg.HL || 'en',
-              gl: cfg.GL || 'US',
-              visitorData: cfg.VISITOR_DATA,
-            },
-          },
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-          playbackContext: {
-            contentPlaybackContext: {
-              html5Preference: 'HTML5_PREF_WANTS',
-              signatureTimestamp: Number(cfg.STS) || undefined,
-            },
-          },
-        }),
-      },
-    );
-    if (!response.ok) throw new Error('player answered HTTP ' + response.status);
-
-    const answer = await response.json();
-    const streaming = answer.streamingData || {};
-    const playbackUrl = streaming.serverAbrStreamingUrl;
-    const ustreamer =
-      ((answer.playerConfig || {}).mediaCommonConfig || {})
-        .mediaUstreamerRequestConfig || {};
-    const blob = ustreamer.videoPlaybackUstreamerConfig;
-
-    if (!playbackUrl || !blob) {
-      const status = (answer.playabilityStatus || {}).status || 'no status';
-      return {
-        ok: false,
-        reason: 'no-session',
-        message:
-          'YouTube did not offer a playback session for ' +
-          videoId +
-          ' (' +
-          status +
-          ').',
-      };
+  const assemble = (entry, total) => {
+    const size = total || [...entry.runs.entries()].reduce((m, [s, r]) => Math.max(m, s + r.length), 0);
+    const out = new Uint8Array(size);
+    for (const [start, run] of entry.runs) {
+      if (start >= size) continue;
+      out.set(run.length > size - start ? run.subarray(0, size - start) : run, start);
     }
+    return out;
+  };
 
-    return {
-      ok: true,
-      session: {
-        videoId,
-        playbackUrl,
-        ustreamerConfig: toStandardBase64(blob),
-        streamerContext,
-      },
+  /**
+   * Makes the player fetch the whole of [videoId]'s audio and returns it.
+   *
+   * Leaves the player as it found it: position, pause state, volume and
+   * picture quality are put back, so pressing the button while watching costs
+   * a moment of seeking and nothing else.
+   */
+  const harvest = async (videoId, report, quiet) => {
+    const p = player();
+    const v = video();
+    if (!p || typeof p.seekTo !== 'function') throw new Error('This page has no player on it yet.');
+
+    working.add(videoId);
+    const before = {
+      time: v ? v.currentTime : 0,
+      paused: v ? v.paused : true,
+      muted: typeof p.isMuted === 'function' ? p.isMuted() : false,
+      sameVideo: currentVideoId() === videoId,
     };
+
+    try {
+      if (typeof p.mute === 'function') p.mute();
+      // Video is most of what the player fetches and none of what is kept;
+      // the lowest picture costs the least while the audio is the same.
+      try {
+        p.setPlaybackQualityRange('tiny', 'tiny');
+      } catch {
+        // Older players lack it; the harvest is only slower.
+      }
+      if (!before.sameVideo) {
+        p.loadVideoById(videoId);
+        for (let i = 0; i < 40 && currentVideoId() !== videoId; i++) await sleep(250);
+      }
+
+      const started = Date.now();
+      const LIMIT_MS = 20 * 60 * 1000;
+      let entry = null;
+      let total = null;
+      let lastHeld = -1;
+      let quietSince = Date.now();
+      let nudges = 0;
+
+      while (Date.now() - started < LIMIT_MS) {
+        const response = playerResponse();
+        if (response && response.videoDetails && response.videoDetails.videoId === videoId) {
+          const status = (response.playabilityStatus || {}).status;
+          if (status && status !== 'OK') {
+            throw new Error((response.playabilityStatus || {}).reason || 'YouTube will not play this video.');
+          }
+        }
+
+        // Ads come first and are another video; they are waited out, muted.
+        if (adShowing()) {
+          const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+          if (skip) skip.click();
+          report({ phase: 'ad' });
+          quietSince = Date.now();
+          await sleep(500);
+          continue;
+        }
+
+        entry = chosenEntry(videoId);
+        if (!entry) {
+          // Nothing yet: the player has to be asked to start.
+          const el = video();
+          if (el && el.paused && Date.now() - quietSince > 1500) el.play().catch(() => {});
+          if (Date.now() - quietSince > 45000) {
+            throw new Error('The player never started fetching this video. Is it playable in this tab?');
+          }
+          await sleep(300);
+          continue;
+        }
+
+        if (total === null) {
+          const format = audioFormats(playerResponse()).find((f) => f.itag === entry.itag);
+          total = (format && format.contentLength) || 0;
+        }
+        if (complete(entry, total)) break;
+
+        const reach = contiguous(entry);
+        const held = heldBytes(entry);
+        report({ phase: 'fetching', done: Math.min(reach, total || reach), total: total || 0 });
+
+        if (held !== lastHeld) {
+          lastHeld = held;
+          quietSince = Date.now();
+        }
+
+        // Aim the player at the first missing byte. A segment's place on the
+        // timeline is not exactly proportional to its place in the file, so
+        // it aims a little early and lets the readahead cover the rest.
+        const el = video();
+        const duration = (el && el.duration) || Number((playerResponse().videoDetails || {}).lengthSeconds) || 0;
+        if (el && duration && total) {
+          const target = Math.max(0, Math.min(duration - 1, (reach / total) * duration - 2 - nudges * 4));
+          if (target > el.currentTime + 3 || target < el.currentTime - 20) p.seekTo(target, true);
+        }
+
+        // No new bytes for a while: playing for a moment is what gets a
+        // stalled player asking again, and aiming earlier covers a segment
+        // that straddles the guess.
+        const quiet = Date.now() - quietSince;
+        if (quiet > 4000 && el && el.paused) el.play().catch(() => {});
+        if (quiet > 6000 * (nudges + 1)) nudges++;
+        if (quiet > 60000) {
+          throw new Error(
+            'YouTube stopped sending this video after ' +
+              Math.round((reach / (total || reach || 1)) * 100) +
+              '%. Try again in a moment.',
+          );
+        }
+        await sleep(400);
+      }
+
+      if (!entry || !complete(entry, total)) {
+        throw new Error('Gave up: this video took too long to fetch.');
+      }
+      const bytes = assemble(entry, total);
+      const format = audioFormats(playerResponse()).find((f) => f.itag === entry.itag) || {};
+      return {
+        bytes,
+        format: {
+          itag: entry.itag,
+          mimeType: format.mimeType || (formatInfo.get(`${videoId}:${entry.itag}`) || {}).mime || '',
+          bitrate: format.bitrate || 0,
+          sampleRate: format.sampleRate || null,
+          channels: format.channels || null,
+        },
+        tookMs: Date.now() - started,
+      };
+    } finally {
+      working.delete(videoId);
+      try {
+        p.setPlaybackQualityRange('auto', 'auto');
+      } catch {
+        // As above.
+      }
+      if (quiet) {
+        // A tab opened for the queue: nobody is watching it, and it must not
+        // start making noise once the work is done.
+        try {
+          p.pauseVideo();
+        } catch {
+          // The page may have moved on.
+        }
+      } else {
+        if (before.sameVideo) {
+          try {
+            p.seekTo(before.time, true);
+            if (before.paused) p.pauseVideo();
+          } catch {
+            // The page may have moved on.
+          }
+        }
+        if (!before.muted && typeof p.unMute === 'function') p.unMute();
+      }
+    }
   };
 
-  window.addEventListener('message', (event) => {
-    if (event.source !== window) return;
-    const data = event.data;
-    if (!data || data.channel !== CHANNEL || data.direction !== 'session') return;
+  // ------------------------------------------------------------------ talking
 
-    playbackSessionFor(String(data.videoId || ''))
-      .catch((error) => ({
-        ok: false,
-        reason: 'failed',
-        message: String((error && error.message) || error),
-      }))
-      .then((answer) =>
-        window.postMessage(
-          {
-            channel: CHANNEL,
-            direction: 'sessionAnswer',
-            id: data.id,
-            answer,
-          },
-          location.origin,
-        ),
-      );
-  });
+  const reply = (id, kind, body, transfer) =>
+    window.postMessage({ channel: CHANNEL, from: 'page', id, kind, ...body }, location.origin, transfer || []);
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || data.channel !== CHANNEL || data.direction !== 'ask') return;
+    if (!data || data.channel !== CHANNEL || data.from !== 'content') return;
 
-    describe()
-      .catch((error) => ({
-        ok: false,
-        reason: 'failed',
-        message: String(error.message || error),
-      }))
-      .then((answer) =>
-        window.postMessage(
-          { channel: CHANNEL, direction: 'answer', id: data.id, answer },
-          location.origin,
-        ),
-      );
+    if (data.kind === 'describe') {
+      let answer;
+      try {
+        answer = describe();
+      } catch (error) {
+        answer = { ok: false, message: String((error && error.message) || error) };
+      }
+      reply(data.id, 'described', { answer });
+      return;
+    }
+
+    if (data.kind === 'harvest') {
+      const videoId = String(data.videoId || currentVideoId() || '');
+      harvest(videoId, (progress) => reply(data.id, 'progress', { progress }), Boolean(data.quiet))
+        .then((result) => {
+          const described = describe();
+          reply(
+            data.id,
+            'harvested',
+            {
+              ok: true,
+              meta: described.ok ? described.meta : { videoId },
+              format: result.format,
+              tookMs: result.tookMs,
+              buffer: result.bytes.buffer,
+            },
+            [result.bytes.buffer],
+          );
+        })
+        .catch((error) =>
+          reply(data.id, 'harvested', { ok: false, message: String((error && error.message) || error) }),
+        );
+    }
   });
 })();

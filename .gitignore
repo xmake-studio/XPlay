@@ -35,3 +35,11 @@ Thumbs.db
 desktop.ini
 /MyLibrary/artwork
 /MyLibrary/audio
+
+# Personal data. Cookies are live sign-ins; the rest is somebody's listening
+# history. None of it may ever be committed.
+*cookies*.txt
+/my_spotify_data/
+/my_spotify_data.zip
+/xplay-library-*.zip
+spotify-liked-songs.json

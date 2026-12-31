@@ -1,48 +1,55 @@
 {
   "manifest_version": 3,
   "name": "Save to XPlay",
-  "version": "1.0.0",
-  "description": "Adds a Save to XPlay button beside Like. The browser fetches the audio with your own session and hands it to the XPlay app.",
-  "permissions": [
-    "storage",
-    "webRequest",
-    "declarativeNetRequestWithHostAccess"
-  ],
+  "version": "2.1.0",
+  "description": "Saves YouTube videos into the XPlay app, and sends it tracks, albums and playlists from Spotify, Deezer, Yandex Music and Zvuk.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA80uiXLlbPv1m5xIWU67ZCoVqPaZllBH2r2Iywo3IAEuOFSp+jMOj0zv3+dv4Lszl6N4w754d3b+t+z1vd5XpiWOlDg+iINjEi9uGzojRe/zZ+wJSr1J4ragWHPzLO3I6FEbAj/1yIImdaugAuzcQ97TWrN4zVefIT9sP5GbL+zg3GnkCtjJMB73mvduyueaDzBD0GJK6dEsBbixZbLrJzGgIt53dKSjDqQ816Gww7QgYxYqxMHfJYhL0WM9+ByIDx1bAzENdkQMV5ibfOVC8U/Ie+t5pTQEbW4nw/27I/qpkU2g78CNFdNPYzWFwP7bQy55bvWnKENmwVUMLSWn0nwIDAQAB",
+  "minimum_chrome_version": "120",
+  "permissions": ["storage", "alarms"],
   "host_permissions": [
     "https://www.youtube.com/*",
     "https://music.youtube.com/*",
-    "https://*.googlevideo.com/*",
-    "http://127.0.0.1/*",
-    "http://localhost/*"
+    "https://api.music.yandex.net/*",
+    "http://127.0.0.1/*"
   ],
   "background": {
-    "service_worker": "background.js",
-    "type": "module"
+    "service_worker": "background.js"
   },
   "content_scripts": [
     {
-      "matches": [
-        "https://www.youtube.com/*",
-        "https://music.youtube.com/*"
-      ],
+      "matches": ["https://www.youtube.com/*", "https://music.youtube.com/*"],
       "js": ["page.js"],
       "world": "MAIN",
       "run_at": "document_start",
       "all_frames": false
     },
     {
-      "matches": [
-        "https://www.youtube.com/*",
-        "https://music.youtube.com/*"
-      ],
+      "matches": ["https://www.youtube.com/*", "https://music.youtube.com/*"],
       "js": ["content.js"],
+      "css": ["button.css"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://open.spotify.com/*",
+        "https://www.deezer.com/*",
+        "https://music.yandex.ru/*",
+        "https://music.yandex.com/*",
+        "https://music.yandex.by/*",
+        "https://music.yandex.kz/*",
+        "https://zvuk.com/*"
+      ],
+      "js": ["services.js"],
       "css": ["button.css"],
       "run_at": "document_idle",
       "all_frames": false
     }
   ],
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
   "options_page": "options.html",
   "action": {
-    "default_title": "Save to XPlay settings"
+    "default_title": "Save to XPlay",
+    "default_icon": { "16": "icons/16.png", "48": "icons/48.png" }
   }
 }

@@ -11,10 +11,28 @@ import '../core/ids.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/settings/settings_controller.dart';
 import '../downloads/download_manager.dart';
+import '../downloads/file_downloader.dart';
+import '../sources/chapter_parser.dart';
 import '../sources/title_parser.dart';
-import '../sources/youtube_sabr.dart';
+import 'import_service.dart';
 
 /// A loopback HTTP endpoint the browser extension hands finished audio to.
+///
+/// ## Two ways audio arrives
+///
+/// The **Save to XPlay** button: the extension offers a video (`/offer`),
+/// collects its audio in the tab and posts it (`/audio/<id>`), and this files
+/// it as a track.
+///
+/// The download queue: when YouTube will not serve a video to this app — the
+/// usual cause is a VPN exit it refuses — the queue asks the browser instead
+/// through [fetch]. The video is listed at `/jobs`; the extension opens a
+/// background YouTube tab, collects the audio and posts it to
+/// `/jobs/<id>/audio`; the bytes land in the queue's own partial file and the
+/// queue commits them like any other download.
+///
+/// In both cases the extension gets the audio from YouTube's own player in
+/// that tab, which is the one thing YouTube serves to a refused address.
 ///
 /// ## Why this exists
 ///
@@ -53,35 +71,72 @@ import '../sources/youtube_sabr.dart';
 /// download commits through, so a track that arrives this way is
 /// indistinguishable from one the queue fetched — right down to the file name
 /// and the YouTube ref another device will re-download it from.
-class BrowserBridge extends ChangeNotifier {
+class BrowserBridge extends ChangeNotifier implements BrowserFetcher {
   BrowserBridge({
     required LibraryRepository library,
     required DownloadManager downloads,
     required SettingsController settings,
-    SabrSessionStore? playbackSessions,
+    ImportService? imports,
+    this.unclaimedPatience = const Duration(seconds: 75),
+    this.silencePatience = const Duration(minutes: 2),
   })  : _library = library,
         _downloads = downloads,
         _settings = settings,
-        _playbackSessions = playbackSessions;
+        _imports = imports;
 
   final LibraryRepository _library;
   final DownloadManager _downloads;
   final SettingsController _settings;
-
-  /// Where playback sessions handed over by the browser are kept.
-  ///
-  /// This is the other half of what the extension is for, and the more
-  /// valuable half. Fetching one track's bytes through the browser moves one
-  /// track; handing over a playback session lets the *app* fetch that video
-  /// itself, at full speed and without the megabyte ceiling — see
-  /// [SabrSessionStore].
-  final SabrSessionStore? _playbackSessions;
+  final ImportService? _imports;
 
   static const String _tag = 'bridge';
 
   /// Protocol version the extension checks, so a mismatched pair says so
   /// instead of failing halfway through a transfer.
-  static const int protocolVersion = 1;
+  static const int protocolVersion = 2;
+
+  /// The id Chrome gives the extension in this repository.
+  ///
+  /// Fixed by the public key in its manifest, so it is the same in every
+  /// browser it is loaded into. A pairing request from this origin is answered
+  /// with the token straight away: a web page cannot claim an extension's
+  /// origin, and a program on this machine that could forge it could as well
+  /// read the token out of the settings file. Any other extension has to be
+  /// allowed by hand, in settings.
+  static const String extensionId = 'jhjhmhdffcjalhgkpnoaibpbghjhohcg';
+
+  /// How long a queued video may wait for an extension that is not
+  /// connected before the queue stops waiting for it.
+  final Duration unclaimedPatience;
+
+  /// How long the extension may go quiet in the middle of a video.
+  final Duration silencePatience;
+
+  /// When the extension last asked for anything.
+  DateTime? _extensionSeenAt;
+
+  /// Whether an extension is connected: it checks for work every thirty
+  /// seconds while the browser is open, so a minute and a bit without a word
+  /// means it is not.
+  @override
+  bool get available =>
+      isRunning &&
+      _extensionSeenAt != null &&
+      DateTime.now().difference(_extensionSeenAt!) <
+          const Duration(seconds: 75);
+
+  /// When the extension last asked for anything, for the settings screen.
+  DateTime? get extensionSeenAt => _extensionSeenAt;
+
+  final Map<String, _BrowserJob> _jobs = {};
+
+  final Map<String, PairRequest> _pairRequests = {};
+
+  /// Browsers waiting to be allowed, for the settings screen.
+  List<PairRequest> get pendingPairs => [
+        for (final request in _pairRequests.values)
+          if (request.allowed == null) request,
+      ];
 
   /// Page origins allowed to talk to the bridge.
   ///
@@ -211,6 +266,14 @@ class BrowserBridge extends ChangeNotifier {
         await _hello(request);
         return;
       }
+      if (request.method == 'POST' && path == '/pair') {
+        await _pair(request);
+        return;
+      }
+      if (request.method == 'GET' && path.startsWith('/pair/')) {
+        await _pairState(request, path.substring('/pair/'.length));
+        return;
+      }
 
       if (!_authorised(request)) {
         await _json(request, HttpStatus.unauthorized, {
@@ -222,15 +285,20 @@ class BrowserBridge extends ChangeNotifier {
       }
 
       _sweepExpired();
+      _extensionSeenAt = DateTime.now();
 
+      final job = RegExp(r'^/jobs/([^/]+)/(progress|audio|failed)$')
+          .firstMatch(path);
       if (request.method == 'GET' && path == '/library') {
         await _libraryState(request);
-      } else if (request.method == 'GET' && path == '/wanted') {
-        await _wanted(request);
-      } else if (request.method == 'POST' && path == '/playback') {
-        await _playback(request);
+      } else if (request.method == 'GET' && path == '/jobs') {
+        await _listJobs(request);
+      } else if (request.method == 'POST' && job != null) {
+        await _jobUpdate(request, job.group(1)!, job.group(2)!);
       } else if (request.method == 'POST' && path == '/offer') {
         await _offer(request);
+      } else if (request.method == 'POST' && path == '/import') {
+        await _import(request);
       } else if (request.method == 'POST' && path.startsWith('/audio/')) {
         await _audio(request, path.substring('/audio/'.length));
       } else if (request.method == 'POST' && path.startsWith('/cancel/')) {
@@ -315,7 +383,9 @@ class BrowserBridge extends ChangeNotifier {
       });
       return;
     }
-    final track = _library.trackBySource(_refFor(videoId));
+    // A mix that was split is held by its chapters, not by a row of its own.
+    final track = _library.trackBySource(_refFor(videoId)) ??
+        _library.downloadedSharingSource(_refFor(videoId));
     await _json(request, HttpStatus.ok, {
       'present': track != null,
       'downloaded': track?.isDownloaded ?? false,
@@ -325,75 +395,31 @@ class BrowserBridge extends ChangeNotifier {
     });
   }
 
-  /// The videos the app would like a playback session for.
-  ///
-  /// The queue does not ask the browser for anything directly; it simply asks
-  /// its own store, and the misses collect here. The extension reads this list
-  /// while a YouTube tab is open and answers with [_playback], which is what
-  /// lets a queue of hundreds of tracks be served by one tab left open.
-  Future<void> _wanted(HttpRequest request) async {
-    final store = _playbackSessions;
-    await _json(request, HttpStatus.ok, {
-      'videoIds': store?.wanted ?? const <String>[],
-      'held': store?.count ?? 0,
-    });
-  }
-
-  /// Takes a playback session for one video.
-  ///
-  /// The three pieces travel together because they only work together: the
-  /// playback URL and the ustreamer config are minted per video, the proof of
-  /// origin belongs to the browser session, and pairing one video's URL with
-  /// another session's proof is refused.
-  Future<void> _playback(HttpRequest request) async {
-    final store = _playbackSessions;
-    if (store == null) {
-      await _json(request, HttpStatus.serviceUnavailable, {
-        'error': 'no-store',
-        'message': 'This build cannot use playback sessions.',
-      });
-      return;
-    }
-
-    final body = await _readJson(request);
-    final videoId = (body['videoId'] as String? ?? '').trim();
-    final url = (body['playbackUrl'] as String? ?? '').trim();
-    final config = (body['ustreamerConfig'] as String? ?? '').trim();
-    final context = (body['streamerContext'] as String? ?? '').trim();
-
-    if (videoId.isEmpty || url.isEmpty || config.isEmpty || context.isEmpty) {
-      await _json(request, HttpStatus.badRequest, {
-        'error': 'incomplete-session',
-        'message': 'A playback session needs a video id, a playback URL, a '
-            'ustreamer config and a streamer context.',
-      });
-      return;
-    }
-
-    final Uint8List configBytes;
-    final Uint8List contextBytes;
+  /// Takes a track, album or playlist from a service whose audio is not
+  /// available: its songs join the library and the queue finds them elsewhere.
+  Future<void> _import(HttpRequest request) async {
+    final imports = _imports;
+    if (imports == null) throw StateError('no import service');
     try {
-      configBytes = base64Decode(config);
-      contextBytes = base64Decode(context);
-    } on FormatException {
-      await _json(request, HttpStatus.badRequest, {
-        'error': 'not-base64',
-        'message': 'The config and context must be base64.',
+      final result = await imports.importFromBrowser(
+        await _readJson(request),
+        quality: _settings.value.downloadQuality,
+      );
+      _arrivals++;
+      _note('From the browser: ${result.summary}.');
+      notifyListeners();
+      await _json(request, HttpStatus.ok, {
+        'added': result.added,
+        'skipped': result.skipped,
+        'queued': result.queued,
+        'summary': result.summary,
       });
-      return;
+    } on XPlayFailure catch (failure) {
+      await _json(request, HttpStatus.badRequest, {
+        'error': 'failed',
+        'message': failure.message,
+      });
     }
-
-    store.put(
-      videoId,
-      SabrSession(
-        playbackUrl: url,
-        ustreamerConfig: configBytes,
-        streamerContext: contextBytes,
-      ),
-    );
-    _note('The browser handed over a playback session for $videoId.');
-    notifyListeners();
-    await _json(request, HttpStatus.ok, {'stored': true, 'held': store.count});
   }
 
   /// Reserves a slot for a video and says whether its bytes are wanted.
@@ -414,7 +440,33 @@ class BrowserBridge extends ChangeNotifier {
     }
 
     final force = body['force'] == true;
-    final existing = _match(videoId, body);
+
+    // A mix with a track list becomes one track per song, as the import's
+    // "split by timecodes" does. When the video's audio is already here —
+    // saved whole a moment ago, or by an earlier split — splitting it needs no
+    // download at all.
+    final chapters = _chaptersFrom(body);
+    final held = chapters.isEmpty
+        ? null
+        : _library.downloadedSharingSource(_refFor(videoId))?.audio;
+    // "Fetch it again" on a mix that was saved whole means "split it"; only
+    // once it is split does it mean a fresh copy.
+    final alreadySplit = chapters.any(
+      (chapter) =>
+          _library.trackBySource(_refFor(videoId).clipAt(chapter.start)) != null,
+    );
+    if (held != null && (!force || !alreadySplit)) {
+      final split = await _split(videoId, body, chapters, held);
+      await _json(request, HttpStatus.ok, {
+        'needsAudio': false,
+        'split': split.length,
+        'title': body['title'],
+        'artist': body['channel'],
+      });
+      return;
+    }
+
+    final existing = chapters.isEmpty ? _match(videoId, body) : null;
     if (existing != null && existing.isDownloaded && !force) {
       await _json(request, HttpStatus.ok, {
         'needsAudio': false,
@@ -431,6 +483,7 @@ class BrowserBridge extends ChangeNotifier {
       meta: body,
       trackId: existing?.id,
       openedAt: DateTime.now(),
+      chapters: chapters,
     );
     _offers[offer.id] = offer;
 
@@ -504,6 +557,17 @@ class BrowserBridge extends ChangeNotifier {
       return;
     }
 
+    if (offer.chapters.isNotEmpty) {
+      final split = await _commitSplit(offer, partialPath, written);
+      await _json(request, HttpStatus.ok, {
+        'split': split.length,
+        'title': offer.meta['title'],
+        'artist': offer.meta['channel'],
+        'sizeBytes': written,
+      });
+      return;
+    }
+
     final track = await _commit(offer, partialPath, written);
     _arrivals++;
     _note('${track.artist} - ${track.title} arrived from the browser.');
@@ -515,6 +579,178 @@ class BrowserBridge extends ChangeNotifier {
       'artist': track.artist,
       'sizeBytes': written,
     });
+  }
+
+  // ------------------------------------------------------------- splitting
+
+  /// The track list of a mix, if it has one.
+  ///
+  /// The description first, read by the same parser the import uses, so a
+  /// video splits the same way whichever route it arrived by. YouTube's own
+  /// chapter markers second: they are usually built from that same text, but
+  /// some uploads set them without one.
+  static List<Chapter> _chaptersFrom(Map<String, Object?> meta) {
+    final duration = _durationFrom(meta);
+    final described = ChapterParser.fromDescription(
+      meta['description'] as String? ?? '',
+      totalDuration: duration,
+    );
+    if (described.isNotEmpty) return described;
+
+    final markers = meta['chapters'];
+    if (markers is! List) return const [];
+    String stamp(int ms) {
+      final s = ms ~/ 1000;
+      return '${s ~/ 3600}:${(s ~/ 60 % 60).toString().padLeft(2, '0')}:'
+          '${(s % 60).toString().padLeft(2, '0')}';
+    }
+
+    final lines = [
+      for (final marker in markers.whereType<Map<String, Object?>>())
+        '${stamp((marker['startMs'] as num?)?.toInt() ?? 0)} '
+            '${(marker['title'] as String? ?? '').trim()}',
+    ];
+    return ChapterParser.fromDescription(lines.join('\n'), totalDuration: duration);
+  }
+
+  /// Files freshly arrived audio for a mix and splits it.
+  Future<List<Track>> _commitSplit(
+    _Offer offer,
+    String partialPath,
+    int sizeBytes,
+  ) async {
+    final meta = offer.meta;
+    final container = (meta['container'] as String? ?? 'webm').toLowerCase();
+    final duration = _durationFrom(meta);
+    final seconds = duration.inMilliseconds / 1000;
+    final bitrate = (meta['bitrateKbps'] as num?)?.round() ??
+        (seconds > 0 ? (sizeBytes * 8 / seconds / 1000).round() : 0);
+
+    // Named after the mix, as a file holding the whole of it.
+    final names = _namesFrom(meta);
+    final named = _library.create(
+      title: (meta['title'] as String? ?? names.title).trim(),
+      artist: names.artist,
+      duration: duration,
+      source: _refFor(offer.videoId),
+    );
+    final relativePath =
+        _library.storage.audioPathFor(named, _extensionFor(container));
+    await _library.storage.commitPartial(partialPath, relativePath);
+
+    final audio = LocalAudio(
+      relativePath: relativePath,
+      codec: AudioCodec.fromName(meta['codec'] as String? ?? container),
+      bitrateKbps: bitrate,
+      sizeBytes: sizeBytes,
+      quality: _qualityFor(bitrate),
+      sampleRate: (meta['sampleRate'] as num?)?.toInt() ?? 48000,
+      channels: (meta['channels'] as num?)?.toInt() ?? 2,
+      downloadedAt: DateTime.now().toUtc(),
+    );
+    return _split(offer.videoId, meta, offer.chapters, audio);
+  }
+
+  /// One track per chapter, each playing its slice of [audio].
+  ///
+  /// The same rows the import's "split by timecodes" makes — a ref pointing at
+  /// the chapter's start, the mix as the album — so the download queue and
+  /// another device syncing the library treat them exactly alike. Chapters
+  /// already in the library keep their rows and take the new audio. A row for
+  /// the whole video, left by a save that did not split, is replaced: it is
+  /// the same audio, once more, as one long track.
+  Future<List<Track>> _split(
+    String videoId,
+    Map<String, Object?> meta,
+    List<Chapter> chapters,
+    LocalAudio audio,
+  ) async {
+    final ref = _refFor(videoId);
+    final video = _namesFrom(meta);
+    final mixTitle = (meta['title'] as String? ?? '').trim();
+    final artworkUrl = meta['artworkUrl'] as String?;
+    final year = (meta['year'] as num?)?.toInt();
+
+    final tracks = <Track>[];
+    var created = 0;
+    for (final chapter in chapters) {
+      final clipRef = ref.clipAt(chapter.start);
+      var track = _library.trackBySource(clipRef);
+      if (track == null) {
+        final parsed = chapter.parsed(fallbackArtist: video.artist);
+        track = _library.create(
+          title: parsed.title,
+          artist: parsed.artist,
+          additionalArtists: parsed.featuring,
+          album: mixTitle.isEmpty ? null : mixTitle,
+          duration: chapter.duration,
+          source: clipRef,
+          artworkUrl: artworkUrl,
+          year: year,
+          variant: parsed.variant,
+        );
+        created++;
+      } else {
+        await _downloads.onAudioReplacing?.call(track.id);
+      }
+      final stored = track.copyWith(
+        audio: LocalAudio(
+          relativePath: audio.relativePath,
+          codec: audio.codec,
+          bitrateKbps: audio.bitrateKbps,
+          sizeBytes: audio.sizeBytes,
+          quality: audio.quality,
+          sampleRate: audio.sampleRate,
+          channels: audio.channels,
+          downloadedAt: DateTime.now().toUtc(),
+          clipStart: chapter.start,
+          clipEnd: chapter.end,
+        ),
+      );
+      _library.save(stored);
+      tracks.add(stored);
+    }
+
+    // After the chapters hold the file, so removing the whole-video row does
+    // not take the file with it.
+    final whole = _library.trackBySource(ref);
+    if (whole != null && whole.source?.id == videoId) {
+      await _library.delete(whole.id);
+    }
+
+    final ids = {for (final track in tracks) track.id};
+    for (final job in _downloads.allJobs) {
+      if (ids.contains(job.trackId)) _downloads.remove(job.id);
+    }
+
+    if (created > 0) {
+      final playlist = _library.createPlaylist(
+        name: mixTitle.isEmpty ? 'Mix' : mixTitle,
+        trackIds: [for (final track in tracks) track.id],
+        origin: PlaylistOrigin.chapters,
+        sourceUrl: ref.url,
+        description: (meta['channel'] as String?)?.trim(),
+        artworkUrl: artworkUrl,
+      );
+      unawaited(_downloads.cachePlaylistArtwork(playlist));
+    }
+
+    for (final track in tracks) {
+      _downloads.onAudioReplaced?.call(track.id);
+    }
+    // One after another: a mix can hold dozens of songs, and these lookups
+    // reach outside catalogues.
+    unawaited(() async {
+      for (final track in tracks) {
+        await _downloads.enrich(track);
+      }
+    }());
+
+    _arrivals++;
+    _note('"$mixTitle" was split into ${tracks.length} tracks.');
+    log.info(_tag, 'split $videoId into ${tracks.length} tracks');
+    notifyListeners();
+    return tracks;
   }
 
   /// Stream details the upload corrects, if it names any.
@@ -538,6 +774,248 @@ class BrowserBridge extends ChangeNotifier {
     final offer = _offers.remove(uploadId);
     if (offer != null) await _discard(offer);
     await _json(request, HttpStatus.ok, {'cancelled': offer != null});
+  }
+
+  // --------------------------------------------------------------- pairing
+
+  /// Hands the token to the extension, or asks the user to.
+  ///
+  /// Web pages are turned away outright: the only callers with any business
+  /// here are browser extensions, and a page cannot claim an extension's
+  /// origin.
+  Future<void> _pair(HttpRequest request) async {
+    final origin = request.headers.value('origin') ?? '';
+    final body = await _readJson(request);
+    if (origin.startsWith('http://') || origin.startsWith('https://')) {
+      await _json(request, HttpStatus.forbidden, {
+        'error': 'not-an-extension',
+        'message': 'Only the XPlay browser extension can connect.',
+      });
+      return;
+    }
+
+    if (origin == 'chrome-extension://$extensionId') {
+      _note('The browser extension connected.');
+      await _json(request, HttpStatus.ok, {'token': _token()});
+      return;
+    }
+
+    final pending = PairRequest(
+      id: Ids.token(12),
+      browser: (body['browser'] as String? ?? '').trim().isEmpty
+          ? 'A browser'
+          : (body['browser']! as String).trim(),
+      origin: origin,
+      askedAt: DateTime.now(),
+    );
+    _pairRequests.removeWhere(
+      (_, r) => DateTime.now().difference(r.askedAt) > const Duration(minutes: 10),
+    );
+    _pairRequests[pending.id] = pending;
+    _note('${pending.browser} asks to connect. Allow it in Settings → '
+        'Browser extension.');
+    notifyListeners();
+    await _json(request, HttpStatus.ok, {
+      'pending': true,
+      'requestId': pending.id,
+    });
+  }
+
+  Future<void> _pairState(HttpRequest request, String id) async {
+    final pending = _pairRequests[id];
+    if (pending == null) {
+      await _json(request, HttpStatus.notFound, {
+        'error': 'unknown-request',
+        'message': 'That request expired. Ask again.',
+      });
+      return;
+    }
+    await _json(request, HttpStatus.ok, switch (pending.allowed) {
+      true => {'token': _token()},
+      false => {'denied': true},
+      null => {'pending': true},
+    });
+  }
+
+  /// Answers a browser that asked to connect.
+  void answerPair(String id, {required bool allow}) {
+    final pending = _pairRequests[id];
+    if (pending == null) return;
+    pending.allowed = allow;
+    _note(allow
+        ? '${pending.browser} is connected.'
+        : '${pending.browser} was refused.');
+    notifyListeners();
+  }
+
+  String _token() {
+    final held = _settings.value.browserBridgeToken;
+    if (held != null && held.isNotEmpty) return held;
+    final minted = Ids.token(32);
+    _settings
+      ..update((current) => current.copyWith(browserBridgeToken: minted))
+      ..flush();
+    return minted;
+  }
+
+  // ------------------------------------------------------- fetching for the queue
+
+  /// Has the browser fetch [videoId] for the download queue.
+  ///
+  /// Lists it at `/jobs` and waits for the extension to deliver. Gives up when
+  /// no extension picks it up while none is connected, or when one goes quiet
+  /// half-way, so a closed browser fails the download rather than holding it
+  /// forever.
+  @override
+  Future<StreamCandidate> fetch({
+    required String videoId,
+    required String title,
+    required String partialPath,
+    required CancellationToken token,
+    required void Function(int done, int total) onProgress,
+  }) async {
+    final job = _BrowserJob(
+      id: Ids.token(12),
+      videoId: videoId,
+      title: title,
+      partialPath: partialPath,
+      onProgress: onProgress,
+      listedAt: DateTime.now(),
+    );
+    _jobs[job.id] = job;
+    log.info(_tag, 'asking the browser for $videoId ($title)');
+    try {
+      while (true) {
+        await Future.any([
+          job.done.future,
+          Future<void>.delayed(const Duration(milliseconds: 500)),
+        ]);
+        if (job.result != null) return job.result!;
+        if (job.failure != null) throw job.failure!;
+        token.throwIfCancelled();
+
+        final now = DateTime.now();
+        final heardFrom = job.heardAt;
+        if (heardFrom == null) {
+          // Not picked up yet. Fine while an extension is connected and
+          // working through others; not when nothing is there to pick it up.
+          final waitedFor = now.difference(job.listedAt);
+          if (!available && waitedFor > unclaimedPatience) {
+            throw SourceFailure.browserFailed(
+              title: title,
+              reason: 'the browser extension is not connected. Open your '
+                  'browser, or check Settings → Browser extension.',
+            );
+          }
+        } else if (now.difference(heardFrom) > silencePatience) {
+          throw SourceFailure.browserFailed(
+            title: title,
+            reason: 'the browser stopped answering half-way.',
+          );
+        }
+      }
+    } finally {
+      _jobs.remove(job.id);
+    }
+  }
+
+  Future<void> _listJobs(HttpRequest request) async {
+    final now = DateTime.now();
+    await _json(request, HttpStatus.ok, {
+      'jobs': [
+        for (final job in _jobs.values)
+          // Offered again if whoever took it went quiet, which covers a tab
+          // closed by hand or a browser restarted mid-way.
+          if (job.result == null &&
+              job.failure == null &&
+              (job.heardAt == null ||
+                  now.difference(job.heardAt!) > const Duration(seconds: 45)))
+            {'id': job.id, 'videoId': job.videoId, 'title': job.title},
+      ],
+    });
+  }
+
+  Future<void> _jobUpdate(HttpRequest request, String id, String what) async {
+    final job = _jobs[id];
+    if (job == null || job.done.isCompleted) {
+      // Drain whatever was sent, so the socket closes cleanly.
+      await request.drain<void>();
+      await _json(request, HttpStatus.notFound, {
+        'error': 'unknown-job',
+        'message': 'XPlay is no longer waiting for that video.',
+      });
+      return;
+    }
+    job.heardAt = DateTime.now();
+
+    switch (what) {
+      case 'progress':
+        final body = await _readJson(request);
+        final done = (body['done'] as num?)?.toInt() ?? 0;
+        final total = (body['total'] as num?)?.toInt() ?? 0;
+        if (total > 0) job.onProgress(done, total);
+        await _json(request, HttpStatus.ok, {'ok': true});
+
+      case 'failed':
+        final body = await _readJson(request);
+        final reason = (body['message'] as String? ?? '').trim();
+        job.failure = SourceFailure.browserFailed(
+          title: job.title,
+          reason: reason.isEmpty ? 'it did not say why.' : reason,
+        );
+        job.done.complete();
+        log.warn(_tag, 'the browser could not fetch ${job.videoId}: $reason');
+        await _json(request, HttpStatus.ok, {'ok': true});
+
+      case 'audio':
+        final file = File(job.partialPath);
+        await file.parent.create(recursive: true);
+        final sink = file.openWrite();
+        var written = 0;
+        try {
+          await for (final chunk in request) {
+            written += chunk.length;
+            if (written > maxUploadBytes) {
+              throw StorageFailure.io(operation: 'accept a browser upload');
+            }
+            sink.add(chunk);
+            job.heardAt = DateTime.now();
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+        if (written == 0) {
+          await _json(request, HttpStatus.badRequest, {
+            'error': 'empty',
+            'message': 'The browser sent no audio.',
+          });
+          return;
+        }
+
+        final details = _correctionsIn(request.uri);
+        final container = (details['container'] as String? ?? 'webm');
+        final duration = _library.trackBySource(_refFor(job.videoId))?.duration;
+        final seconds = (duration?.inMilliseconds ?? 0) / 1000;
+        job.result = StreamCandidate(
+          url: 'browser:${job.videoId}',
+          codec: AudioCodec.fromName(details['codec'] as String? ?? container),
+          bitrateKbps: (details['bitrateKbps'] as int?) ??
+              (seconds > 0 ? (written * 8 / seconds / 1000).round() : 0),
+          sizeBytes: written,
+          container: container,
+          sampleRate: (details['sampleRate'] as int?) ?? 48000,
+          channels: (details['channels'] as int?) ?? 2,
+          providerTag: 'browser',
+        );
+        job.onProgress(written, written);
+        job.done.complete();
+        _note('The browser fetched "${job.title}".');
+        await _json(request, HttpStatus.ok, {
+          'title': job.title,
+          'sizeBytes': written,
+        });
+    }
   }
 
   // ---------------------------------------------------------------- commit
@@ -780,6 +1258,7 @@ class _Offer {
     required this.meta,
     required this.openedAt,
     this.trackId,
+    this.chapters = const [],
   });
 
   final String id;
@@ -787,10 +1266,60 @@ class _Offer {
   final Map<String, Object?> meta;
   final DateTime openedAt;
 
+  /// The mix's track list, when the audio is to be split.
+  final List<Chapter> chapters;
+
   /// The library row this will attach to, if one was found at offer time.
   final String? trackId;
 
   String? partialPath;
+}
+
+/// A browser that asked to connect and is waiting to be allowed.
+class PairRequest {
+  PairRequest({
+    required this.id,
+    required this.browser,
+    required this.origin,
+    required this.askedAt,
+  });
+
+  final String id;
+
+  /// What the browser calls itself, e.g. "Google Chrome".
+  final String browser;
+  final String origin;
+  final DateTime askedAt;
+
+  /// Null while undecided.
+  bool? allowed;
+}
+
+/// A video the download queue is waiting on the browser for.
+class _BrowserJob {
+  _BrowserJob({
+    required this.id,
+    required this.videoId,
+    required this.title,
+    required this.partialPath,
+    required this.onProgress,
+    required this.listedAt,
+  });
+
+  final String id;
+  final String videoId;
+  final String title;
+  final String partialPath;
+  final void Function(int done, int total) onProgress;
+  final DateTime listedAt;
+
+  /// When the extension last said anything about this job; null until it
+  /// picks it up.
+  DateTime? heardAt;
+
+  final Completer<void> done = Completer<void>();
+  StreamCandidate? result;
+  XPlayFailure? failure;
 }
 
 class _Names {
