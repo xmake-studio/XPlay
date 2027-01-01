@@ -795,6 +795,13 @@ git push origin v0.2.0
 | `XPlay-<version>-android-armv7.apk` | Old 32-bit phones                     |
 | `XPlay-<version>-extension.zip`     | The browser extension by itself       |
 
+Installed Windows copies find the release by themselves: they look at the latest
+one every few hours, take its `-windows.zip` and check it against the SHA-256
+GitHub publishes (`app/lib/update/app_updater.dart`,
+`app/windows/runner/updater.cpp`). So the name of that file must not change, and a
+broken release reaches everyone. Raise the version in `extension/manifest.json`
+whenever the extension changes, or browsers keep the old one.
+
 Android only installs an update signed with the same key as the version before
 it. Create one key, once, and keep it somewhere safe:
 

@@ -27,7 +27,7 @@ const check = (ok, what) => {
 
 // ---------------------------------------------------------------- 1. parsing
 
-for (const name of ['background.js', 'content.js', 'page.js', 'services.js', 'spotify-page.js', 'options.js']) {
+for (const name of ['background.js', 'content.js', 'page.js', 'services.js', 'spotify-page.js', 'popup.js']) {
   try {
     new vm.Script(read(name), { filename: name });
     check(true, `${name} parses`);

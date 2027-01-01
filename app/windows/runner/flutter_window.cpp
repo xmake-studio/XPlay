@@ -136,6 +136,18 @@ bool FlutterWindow::OnCreate() {
     }
   });
 
+  update_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "xplay/update",
+          &flutter::StandardMethodCodec::GetInstance());
+  update_channel_->SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() == "version") {
+      result->Success(flutter::EncodableValue(std::string(FLUTTER_VERSION)));
+    } else {
+      result->NotImplemented();
+    }
+  });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -152,6 +164,7 @@ void FlutterWindow::OnDestroy() {
   // Before the engine: the channel holds its messenger.
   window_channel_ = nullptr;
   accent_channel_ = nullptr;
+  update_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

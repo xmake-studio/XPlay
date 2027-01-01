@@ -17,7 +17,7 @@ import '../core/app_log.dart';
 /// The folder is a copy rather than the one shipped beside the app, because a
 /// rebuild replaces that one wholesale and Chrome would lose its extension for
 /// as long as the folder was gone. The copy is refreshed whenever the shipped
-/// one differs, and Chrome reads the new files the next time it starts.
+/// one differs; the extension notices within a minute and restarts itself.
 class BrowserExtensionFiles {
   static const String _tag = 'extension';
 
@@ -100,7 +100,15 @@ class BrowserExtensionFiles {
 
   static Future<void> _copy(Directory source, Directory target) async {
     await target.create(recursive: true);
-    for (final entity in source.listSync(recursive: true)) {
+    // The manifest last: the extension restarts itself when it sees a new
+    // version there, and everything else has to be in place by then.
+    bool isManifest(FileSystemEntity entity) =>
+        p.basename(entity.path) == 'manifest.json';
+    final entries = source.listSync(recursive: true);
+    for (final entity in [
+      ...entries.where((entity) => !isManifest(entity)),
+      ...entries.where(isManifest),
+    ]) {
       final relative = p.relative(entity.path, from: source.path);
       // The development notes and the check script are not part of what the
       // browser needs.

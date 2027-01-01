@@ -3,7 +3,10 @@
 #include <shobjidl.h>
 #include <windows.h>
 
+#include <cstdlib>
+
 #include "flutter_window.h"
+#include "updater.h"
 #include "utils.h"
 
 namespace {
@@ -27,6 +30,21 @@ void ActivateRunningInstance() {
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  // A newer copy of XPlay, started by the installed one to replace it.
+  int argument_count = 0;
+  wchar_t** arguments =
+      ::CommandLineToArgvW(::GetCommandLineW(), &argument_count);
+  if (arguments != nullptr) {
+    if (argument_count == 4 &&
+        ::wcscmp(arguments[1], L"--apply-update") == 0) {
+      const int result =
+          ApplyUpdate(arguments[2], ::wcstoul(arguments[3], nullptr, 10));
+      ::LocalFree(arguments);
+      return result;
+    }
+    ::LocalFree(arguments);
+  }
+
   // One XPlay at a time. Two of them share one library database and one
   // download folder, fight over the media keys, and both play; and a second
   // launch is nearly always a click on a shortcut by someone who did not see

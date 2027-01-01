@@ -4,7 +4,7 @@ description: >-
   SoundCloud, Bandcamp, Audius, the Internet Archive, Spotify and Deezer, stores
   everything locally, and syncs its library through a server you host yourself.
 publish_to: 'none'
-version: 0.1.1+2
+version: 0.2.0+3
 
 environment:
   sdk: ^3.12.2

@@ -15,6 +15,7 @@ import 'core/system_accent.dart';
 import 'core/theme.dart';
 import 'playback/android_media_controls.dart';
 import 'providers.dart';
+import 'update/app_updater.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -57,8 +58,13 @@ Future<void> main() async {
         ? await initialiseAndroidMediaControls()
         : null;
 
+    // Before the library is opened: the new copy is about to open it.
+    final updater = await AppUpdater.forThisApp();
+    if (await updater.installPending()) exit(0);
+
     final services =
         await AppServices.boot(platformMediaControls: androidControls);
+    if (services.settings.value.autoUpdate) updater.schedule();
     final accent = SystemAccent();
     await accent.start();
     runApp(
@@ -66,6 +72,7 @@ Future<void> main() async {
         overrides: [
           servicesProvider.overrideWithValue(services),
           systemAccentProvider.overrideWith((ref) => accent),
+          appUpdaterProvider.overrideWith((ref) => updater),
         ],
         child: const XPlayApp(),
       ),

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Save to XPlay",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "description": "Saves YouTube videos into the XPlay app, and sends it tracks, albums and playlists from Spotify, Deezer, Yandex Music and Zvuk.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA80uiXLlbPv1m5xIWU67ZCoVqPaZllBH2r2Iywo3IAEuOFSp+jMOj0zv3+dv4Lszl6N4w754d3b+t+z1vd5XpiWOlDg+iINjEi9uGzojRe/zZ+wJSr1J4ragWHPzLO3I6FEbAj/1yIImdaugAuzcQ97TWrN4zVefIT9sP5GbL+zg3GnkCtjJMB73mvduyueaDzBD0GJK6dEsBbixZbLrJzGgIt53dKSjDqQ816Gww7QgYxYqxMHfJYhL0WM9+ByIDx1bAzENdkQMV5ibfOVC8U/Ie+t5pTQEbW4nw/27I/qpkU2g78CNFdNPYzWFwP7bQy55bvWnKENmwVUMLSWn0nwIDAQAB",
   "minimum_chrome_version": "120",
@@ -54,9 +54,10 @@
     }
   ],
   "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
-  "options_page": "options.html",
+  "options_ui": { "page": "popup.html", "open_in_tab": false },
   "action": {
     "default_title": "Save to XPlay",
+    "default_popup": "popup.html",
     "default_icon": { "16": "icons/16.png", "48": "icons/48.png" }
   }
 }

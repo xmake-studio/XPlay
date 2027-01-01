@@ -17,6 +17,7 @@ import 'widgets/context_menu.dart';
 import 'widgets/failure_listener.dart';
 import 'widgets/pairing_dialogs.dart';
 import 'widgets/playing_bars.dart';
+import '../update/update_ui.dart';
 import 'widgets/playlist_artwork.dart';
 import 'widgets/x_scrollbar.dart';
 
@@ -152,6 +153,7 @@ class _Sidebar extends ConsumerWidget {
                     ),
                   ),
           ),
+          const UpdateNotice(),
         ],
       ),
     );

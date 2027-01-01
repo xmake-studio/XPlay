@@ -620,6 +620,34 @@
     document.body.appendChild(button);
   };
 
+  // The extension's own window shows what the button says, and can press it.
+  chrome.runtime.onMessage.addListener((message, _sender, respond) => {
+    if (!message || (message.type !== 'xplay.page' && message.type !== 'xplay.pageSave')) return undefined;
+    place();
+    const button = document.getElementById(BUTTON_ID);
+    if (!button) {
+      respond({ ok: false });
+      return undefined;
+    }
+    if (message.type === 'xplay.pageSave' && !button.disabled) button.click();
+    const label = button.querySelector('.xplay-save-label').textContent;
+    const idle = button.dataset.state === 'idle';
+    respond({
+      ok: true,
+      kind: button.dataset.target.split(':')[0],
+      // The heading, since the tab's title is the song that is playing.
+      title: (
+        document.querySelector('[data-testid="entityTitle"]') ||
+        document.querySelector('main h1') ||
+        document.querySelector('title')
+      )?.textContent.trim().split('\n')[0],
+      state: button.dataset.state,
+      label: idle ? 'Save to XPlay' : label,
+      note: idle ? '' : button.title,
+    });
+    return undefined;
+  });
+
   // All four change pages without loading one.
   const refresh = () => {
     place();

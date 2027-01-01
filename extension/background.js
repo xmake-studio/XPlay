@@ -174,6 +174,10 @@ chrome.runtime.onConnect.addListener((port) => {
   let begin = null;
   const pieces = [];
   let received = 0;
+  uploads++;
+  port.onDisconnect.addListener(() => {
+    uploads--;
+  });
 
   port.onMessage.addListener(async (message) => {
     if (message.kind === 'begin') {
@@ -236,6 +240,9 @@ chrome.runtime.onConnect.addListener((port) => {
 
 let worker = { tabId: null, idleSince: Date.now() };
 let draining = false;
+
+/** The title of the video being fetched for XPlay, or null. */
+let working = null;
 
 /** How long a tab is kept open with nothing to do. */
 const WORKER_IDLE_MS = 60 * 1000;
@@ -300,6 +307,7 @@ async function drain() {
       }
 
       const job = jobs[0];
+      working = job.title || job.videoId;
       let outcome;
       try {
         await callApp(`/jobs/${encodeURIComponent(job.id)}/progress`, {
@@ -322,9 +330,11 @@ async function drain() {
           // XPlay went away; it times the job out on its own.
         }
       }
+      working = null;
       worker.idleSince = Date.now();
     }
   } finally {
+    working = null;
     draining = false;
   }
 }
@@ -415,7 +425,9 @@ function lookForWork() {
 // tab or the options page asking for anything wakes it too.
 chrome.alarms.create('xplay-jobs', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'xplay-jobs') lookForWork();
+  if (alarm.name !== 'xplay-jobs') return;
+  lookForWork();
+  pickUpNewFiles();
 });
 chrome.runtime.onStartup.addListener(() => lookForWork());
 chrome.runtime.onInstalled.addListener(() => lookForWork());
@@ -504,18 +516,42 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
         lookForWork();
         return {
           ok: true,
-          message: `Connected to XPlay on ${hello.device || 'this computer'}.`,
+          device: hello.device || null,
+          working,
         };
       });
 
     case 'xplay.openOptions':
-      chrome.runtime.openOptionsPage();
+      // Needs a focused window and Chrome 127; the page in Chrome's own list of
+      // extensions is the same one.
+      Promise.resolve()
+        .then(() => chrome.action.openPopup())
+        .catch(() => chrome.runtime.openOptionsPage());
       return undefined;
   }
   return undefined;
 });
 
-chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+// ------------------------------------------------------------------ updating
+
+let uploads = 0;
+
+/**
+ * Restarts the extension once its files have been replaced by a newer copy,
+ * which XPlay does when it updates. Chrome goes on running the old one until
+ * then. Waits for a moment when nothing is being fetched, searched or handed
+ * over; the alarm asks again.
+ */
+async function pickUpNewFiles() {
+  try {
+    const response = await fetch(chrome.runtime.getURL('manifest.json'), { cache: 'no-store' });
+    const { version } = await response.json();
+    const busy = working !== null || uploads > 0;
+    if (version && version !== chrome.runtime.getManifest().version && !busy) chrome.runtime.reload();
+  } catch {
+    // Being replaced right now. Next time.
+  }
+}
 
 // For tests run outside the browser.
 globalThis.__xplay = { describeFormat, AppError, videosInResults, searchYoutube };

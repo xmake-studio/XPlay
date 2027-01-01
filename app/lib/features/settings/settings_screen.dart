@@ -14,6 +14,7 @@ import '../../data/storage/library_relocator.dart';
 import '../../data/storage/media_store.dart';
 import '../../providers.dart';
 import '../../ui/navigation.dart';
+import '../../update/update_ui.dart';
 import '../../ui/widgets/x_scrollbar.dart';
 import 'browser_extension_section.dart';
 import 'lan_sync_section.dart';
@@ -35,6 +36,7 @@ enum SettingsCategory {
     'Folder, storage, lyrics and artwork',
   ),
   sync('Sync', Icons.sync, 'Other devices, server, files'),
+  updates('Updates', Icons.system_update_alt, 'Version, automatic updates'),
   diagnostics('Diagnostics', Icons.bug_report_outlined, 'Log');
 
   const SettingsCategory(this.label, this.icon, this.hint);
@@ -290,6 +292,7 @@ class _CategoryPage extends ConsumerWidget {
                 _SectionTitle('File'),
                 _Card(child: ManualSyncSection()),
               ],
+            SettingsCategory.updates => const [_Card(child: UpdatesSection())],
             SettingsCategory.diagnostics => [_diagnostics(context, ref)],
           },
           const SizedBox(height: XSpace.xxl),

@@ -73,7 +73,7 @@ lowest picture quality while this happens, and put back where it was afterwards.
 | `spotify-page.js` | Keeps the exact dates songs were added, out of the lists Spotify's page downloads for itself. |
 | `services.js` | The button on the streaming services, and reading their lists. |
 | `background.js` | Pairs with XPlay, hands files over, and works through XPlay's queue in a background tab. |
-| `options.html` | Connection status, and the port under Advanced. |
+| `popup.html` | The window under the toolbar icon: connection status, saving the open page, and the port behind the gear. |
 | `smoke.mjs` | Checks the scripts outside the browser, including a whole simulated collection. |
 
 The app side is `app/lib/imports/browser_bridge.dart`.
@@ -103,10 +103,18 @@ There is no build step. Before reloading the extension, run:
 node extension/smoke.mjs
 ```
 
+## Updating
+
+Chrome does not update an extension loaded from a folder. XPlay replaces the
+files in the folder it set up, and the extension, which looks at its own
+`manifest.json` every half minute, restarts itself when the version there is a
+new one and nothing is being fetched. Pages that were already open need a reload.
+A folder loaded from somewhere else is not touched by XPlay.
+
 ## When it does not work
 
 **The button says "Connect XPlay"** — XPlay is not running, or the bridge is off
-under *Advanced* in its settings. Click the button to open the options page,
+under *Advanced* in its settings. Click the extension's icon,
 which says which.
 
 **"The player never started fetching this video"** — the video does not play in

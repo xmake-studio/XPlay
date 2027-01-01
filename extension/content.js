@@ -118,6 +118,10 @@
       respond({ ok: true, videoId: new URL(location.href).searchParams.get('v') });
       return undefined;
     }
+    if (message.type === 'xplay.page' || message.type === 'xplay.pageSave') {
+      respond(pageFor(message.type === 'xplay.pageSave'));
+      return undefined;
+    }
     if (message.type !== 'xplay.fetchJob') return undefined;
 
     (async () => {
@@ -167,6 +171,27 @@
     button.innerHTML = `${ICON}<span class="xplay-save-label">Save to XPlay</span>`;
     button.addEventListener('click', () => save(button));
     return button;
+  };
+
+  /**
+   * What the extension's own window shows about this video: whatever the button
+   * says. Presses it first if [press].
+   */
+  const pageFor = (press) => {
+    const videoId = videoIdOf();
+    if (!videoId) return { ok: false };
+    place();
+    const button = document.getElementById(BUTTON_ID);
+    if (!button) return { ok: false };
+    if (press && !button.disabled) button.click();
+    return {
+      ok: true,
+      kind: 'video',
+      title: document.title.replace(/^\(\d+\)\s*/, '').replace(/ - YouTube( Music)?$/, ''),
+      state: button.dataset.state,
+      label: button.querySelector('.xplay-save-label').textContent,
+      note: button.title,
+    };
   };
 
   /** Where the button goes, most specific first. */

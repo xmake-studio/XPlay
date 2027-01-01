@@ -18,6 +18,12 @@ import 'sources/source_registry.dart';
 import 'sync/lan_sync.dart';
 import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
+import 'update/app_updater.dart';
+
+/// Keeps the app up to date. Overridden in `main`; a test gets one that does
+/// nothing.
+final appUpdaterProvider =
+    ChangeNotifierProvider<AppUpdater>((ref) => AppUpdater.unavailable());
 
 /// The service container. Overridden in `main` with the booted instance.
 ///
