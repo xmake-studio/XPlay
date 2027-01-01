@@ -2346,7 +2346,8 @@ class DownloadManager extends ChangeNotifier {
       _defer(
         job.id,
         _health.remainingFor(_sources.providerKeyFor(failure.service)) ??
-            const Duration(seconds: 30),
+            // Null means the rest is already over, not that it is unknown.
+            _requeueDelay,
       );
       // No error is written to the row: the row is fine, and a red "failed"
       // line against a track that is simply waiting its turn is what sent

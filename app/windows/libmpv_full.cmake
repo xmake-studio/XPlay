@@ -18,11 +18,14 @@
 # Android keeps media_kit's build: no equivalent exists to drop in, and the app
 # probes at runtime for what the backend can actually do (see DspFilters).
 
-set(LIBMPV_FULL_TAG "20260811")
 set(LIBMPV_FULL_ARCHIVE_NAME "mpv-dev-x86_64-20260811-git-f4d13e1c2c.7z")
 set(LIBMPV_FULL_MD5 "259da949e538b29cb42b273123e82e82")
+# From this repository's own branch: mpv-winbuild-cmake deletes its releases
+# after a couple of months, and a build pinned to one then stops working on any
+# machine that has not built before. To move to a newer libmpv, add its archive
+# to that branch first.
 set(LIBMPV_FULL_URL
-  "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/${LIBMPV_FULL_TAG}/${LIBMPV_FULL_ARCHIVE_NAME}")
+  "https://raw.githubusercontent.com/xmake-studio/XPlay/build-deps/${LIBMPV_FULL_ARCHIVE_NAME}")
 
 set(LIBMPV_FULL_ARCHIVE "${CMAKE_BINARY_DIR}/${LIBMPV_FULL_ARCHIVE_NAME}")
 set(LIBMPV_FULL_DIR "${CMAKE_BINARY_DIR}/libmpv-full")
