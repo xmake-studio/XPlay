@@ -239,12 +239,10 @@ void main() {
         () => env.downloads.attemptsFor(track.id).isNotEmpty,
         describe: 'SoundCloud to refuse the bytes',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-
-      expect(
-        env.stateOf(track.id),
-        DownloadState.queued,
-        reason: 'YouTube was never asked, so there is no verdict yet',
+      // YouTube was never asked, so there is no verdict yet: it waits.
+      await env.waitFor(
+        () => env.stateOf(track.id) == DownloadState.queued,
+        describe: 'the track to go back in the queue',
       );
     });
 

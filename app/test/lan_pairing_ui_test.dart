@@ -107,7 +107,8 @@ void main() {
     // Now the other way round: the phone asks, and the desk shows the code
     // whatever screen is open.
     await goToSection(tester, AppSection.library);
-    unawaited(phoneSync.beginPairing('desk'));
+    var answered = false;
+    unawaited(phoneSync.beginPairing('desk').then((_) => answered = true));
     await until(tester, () => deskSync.pairingOffer != null, 'the request');
     await tester.pump();
     await tester.pump();
@@ -120,6 +121,9 @@ void main() {
     await tester.pump();
     expect(find.text('Phone wants to pair'), findsNothing);
     expect(deskSync.pairingOffer, isNull);
+
+    // Or closing the sockets below cuts the answer off.
+    await until(tester, () => answered, 'the phone to hear back');
 
     await tester.pumpWidget(const SizedBox());
     // Past the delay settings are saved after.

@@ -85,7 +85,11 @@ void main() {
       }
 
       await env.waitFor(
-        () => env.downloads.activeCount == 3,
+        // Transfers, not slots: a slot is taken before its transfer begins.
+        () =>
+            env.fallback.downloadCalls.length +
+                env.audio.downloadCalls.length ==
+            3,
         describe: 'the three slots to fill',
       );
 
