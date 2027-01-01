@@ -92,6 +92,18 @@ import 'youtube_session.dart';
 /// it, because stream URLs are where a client difference actually bites, and a
 /// session that turns out not to serve whole files must not cost the user the
 /// path that already worked.
+/// Something that can search YouTube from the user's own browser: the browser
+/// extension, reached over the loopback bridge.
+abstract interface class BrowserSearcher {
+  /// Whether an extension that can search is connected right now.
+  bool get searchAvailable;
+
+  /// The `videoRenderer` objects YouTube's results page holds for [query].
+  ///
+  /// Throws when the browser does not answer.
+  Future<List<Map<String, Object?>>> searchYoutube(String query);
+}
+
 class YoutubeSource implements AudioSource, UploadIndex {
   YoutubeSource({
     http.Client? httpClient,
@@ -108,6 +120,16 @@ class YoutubeSource implements AudioSource, UploadIndex {
   /// refused address back into a working one for every video rather than the
   /// few that offer a playlist.
   final SabrSessionStore? _sabrSessions;
+
+  /// The user's browser, for searches YouTube refuses this app. Set once the
+  /// bridge exists, which is built after this.
+  BrowserSearcher? browser;
+
+  /// Until when searches go to the browser first. A refusal is about the
+  /// address, so the next search would only be refused again, slowly.
+  DateTime? _browserFirstUntil;
+
+  static const Duration _browserFirstFor = Duration(minutes: 10);
 
   static const String _tag = 'youtube';
 
@@ -177,6 +199,36 @@ class YoutubeSource implements AudioSource, UploadIndex {
   @override
   Future<List<SourceTrack>> search(String query, {int limit = 20}) async {
     if (query.trim().isEmpty) return const [];
+    if (_browserFirstUntil?.isAfter(DateTime.now()) ?? false) {
+      final found = await _searchInBrowser(query, limit);
+      if (found != null) return found;
+    }
+    try {
+      return await _searchDirectly(query, limit);
+    } on XPlayFailure catch (failure) {
+      if (failure is CancelledFailure) rethrow;
+      final found = await _searchInBrowser(query, limit);
+      if (found == null) rethrow;
+      log.info(_tag, 'search refused (${failure.code}), the browser answered');
+      _browserFirstUntil = DateTime.now().add(_browserFirstFor);
+      return found;
+    }
+  }
+
+  /// [query] asked by the user's browser, or null when it cannot answer.
+  Future<List<SourceTrack>?> _searchInBrowser(String query, int limit) async {
+    final browser = this.browser;
+    if (browser == null || !browser.searchAvailable) return null;
+    try {
+      return _tracksFrom(await browser.searchYoutube(query), limit);
+    } on Object catch (error) {
+      log.info(_tag, 'the browser could not search ($error)');
+      _browserFirstUntil = null;
+      return null;
+    }
+  }
+
+  Future<List<SourceTrack>> _searchDirectly(String query, int limit) {
     return _guard('search YouTube', () async {
       final found = await _searchTwiceIfNeeded(query, limit);
       if (found.isNotEmpty) return found;
@@ -261,7 +313,13 @@ class YoutubeSource implements AudioSource, UploadIndex {
       final renderer = node['videoRenderer'] ?? node['compactVideoRenderer'];
       if (renderer is Map<String, Object?>) renderers.add(renderer);
     });
+    return _tracksFrom(renderers, limit);
+  }
 
+  List<SourceTrack> _tracksFrom(
+    List<Map<String, Object?>> renderers,
+    int limit,
+  ) {
     final tracks = <SourceTrack>[];
     final seen = <String>{};
     for (final renderer in renderers) {

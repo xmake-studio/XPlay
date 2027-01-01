@@ -120,14 +120,16 @@ class _SyncSectionState extends ConsumerState<SyncSection> {
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const SizedBox(height: XSpace.md),
-          Row(
+          Wrap(
+            spacing: XSpace.sm,
+            runSpacing: XSpace.sm,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               FilledButton.icon(
                 onPressed: _busy || status.isRunning ? null : _syncNow,
                 icon: const Icon(Icons.sync, size: 17),
                 label: const Text('Sync now'),
               ),
-              const SizedBox(width: XSpace.sm),
               OutlinedButton(
                 onPressed: _busy
                     ? null

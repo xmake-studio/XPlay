@@ -60,6 +60,7 @@ class Playlist {
     this.artworkPath,
     this.artworkUrl,
     this.lastPlayedAt,
+    this.addedDates = const {},
     this.deleted = false,
   });
 
@@ -99,6 +100,10 @@ class Playlist {
   /// pull can never reorder somebody else's sidebar.
   final DateTime? lastPlayedAt;
 
+  /// When each track was put in, by track id. Only the ones that are known: an
+  /// import that carries no dates leaves its tracks out.
+  final Map<String, DateTime> addedDates;
+
   final bool deleted;
 
   int get length => trackIds.length;
@@ -120,6 +125,7 @@ class Playlist {
     Object? sourceUrl = _unset,
     Object? artworkPath = _unset,
     Object? artworkUrl = _unset,
+    Map<String, DateTime>? addedDates,
     bool? deleted,
     DateTime? updatedAt,
   }) =>
@@ -138,6 +144,7 @@ class Playlist {
         createdAt: createdAt,
         updatedAt: updatedAt ?? DateTime.now().toUtc(),
         lastPlayedAt: lastPlayedAt,
+        addedDates: addedDates ?? this.addedDates,
         deleted: deleted ?? this.deleted,
       );
 
@@ -154,8 +161,13 @@ class Playlist {
     return copyWith(trackIds: updated);
   }
 
-  Playlist withTracksAppended(Iterable<String> ids) =>
-      copyWith(trackIds: [...trackIds, ...ids]);
+  Playlist withTracksAppended(Iterable<String> ids) {
+    final now = DateTime.now().toUtc();
+    return copyWith(
+      trackIds: [...trackIds, ...ids],
+      addedDates: {for (final id in ids) id: now, ...addedDates},
+    );
+  }
 
   /// Removes every occurrence of [trackId].
   Playlist withoutTrack(String trackId) => copyWith(
@@ -167,6 +179,12 @@ class Playlist {
         'name': name,
         if (description != null) 'description': description,
         'trackIds': trackIds,
+        if (addedDates.isNotEmpty)
+          'addedDates': {
+            for (final id in trackIds)
+              if (addedDates[id] case final date?)
+                id: date.toUtc().toIso8601String(),
+          },
         'origin': origin.name,
         if (sourceUrl != null) 'sourceUrl': sourceUrl,
         if (artworkUrl != null) 'artworkUrl': artworkUrl,
@@ -182,6 +200,7 @@ class Playlist {
         trackIds:
             (json['trackIds'] as List<Object?>?)?.cast<String>().toList() ??
                 const [],
+        addedDates: datesFromJson(json['addedDates']),
         origin: PlaylistOrigin.fromName(json['origin'] as String?),
         sourceUrl: json['sourceUrl'] as String?,
         artworkUrl: json['artworkUrl'] as String?,
@@ -189,6 +208,14 @@ class Playlist {
         updatedAt: DateTime.parse(json['updatedAt']! as String).toUtc(),
         deleted: json['deleted'] as bool? ?? false,
       );
+
+  /// Reads a map of track id to ISO date, skipping what is neither.
+  static Map<String, DateTime> datesFromJson(Object? json) => {
+        if (json is Map)
+          for (final MapEntry(:key, :value) in json.entries)
+            if (key is String && value is String)
+              if (DateTime.tryParse(value) case final date?) key: date.toUtc(),
+      };
 
   @override
   bool operator ==(Object other) =>

@@ -215,13 +215,26 @@ abstract final class SyncMerge {
 
   static Playlist playlist(Playlist local, Playlist remote) {
     assert(local.id == remote.id, 'merging different playlists');
-    return _pickWinner(
+    final winner = _pickWinner(
       local: local,
       remote: remote,
       localAt: local.updatedAt,
       remoteAt: remote.updatedAt,
       localDeleted: local.deleted,
       remoteDeleted: remote.deleted,
+    );
+    // A client from before the dates existed sends none. Its edit wins, and
+    // the dates this side knows are kept.
+    if (!identical(winner, remote)) return winner;
+    final known = {
+      for (final id in remote.trackIds)
+        if (!remote.addedDates.containsKey(id))
+          if (local.addedDates[id] case final date?) id: date,
+    };
+    if (known.isEmpty) return winner;
+    return remote.copyWith(
+      addedDates: {...known, ...remote.addedDates},
+      updatedAt: remote.updatedAt,
     );
   }
 

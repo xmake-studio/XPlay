@@ -1220,6 +1220,10 @@ class LanSyncService extends ChangeNotifier {
   bool _applyIncomingPlaylist(Playlist incoming) {
     final remote = incoming.copyWith(
       trackIds: incoming.trackIds.map(_localId).toList(),
+      addedDates: {
+        for (final MapEntry(:key, :value) in incoming.addedDates.entries)
+          _localId(key): value,
+      },
       updatedAt: incoming.updatedAt,
     );
     final local = _playlists.byId(remote.id);

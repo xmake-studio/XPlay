@@ -21,6 +21,7 @@ import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
 import '../sources/track_matcher.dart';
 import '../sources/track_source.dart';
+import '../sources/ytdlp_source.dart';
 import 'file_downloader.dart';
 import 'pacer.dart';
 import 'rate_governor.dart';
@@ -1175,7 +1176,7 @@ class DownloadManager extends ChangeNotifier {
         return;
       }
 
-      final source = track.source;
+      final source = _servable(track.source);
       if (source == null || source.isLocal) {
         throw SourceFailure.noAudioStream(title: track.title);
       }
@@ -1236,6 +1237,21 @@ class DownloadManager extends ChangeNotifier {
       }
       return;
     }
+  }
+
+  /// [source], re-addressed if the implementation that recorded it is gone.
+  ///
+  /// A yt-dlp ref holds an ordinary YouTube video id. With yt-dlp uninstalled
+  /// nothing answers to that key, and the track would be searched for from
+  /// scratch although its exact video is already known.
+  SourceRef? _servable(SourceRef? source) {
+    if (source == null ||
+        source.provider != YtDlpSite.youtube.key ||
+        _sources.audioSourceFor(source.provider) != null ||
+        _sources.audioSourceFor('youtube') == null) {
+      return source;
+    }
+    return SourceRef(provider: 'youtube', id: source.id, url: source.url);
   }
 
   /// Remembers that [sourceKey] cannot be fetched, so its siblings fail fast.
@@ -1400,7 +1416,19 @@ class DownloadManager extends ChangeNotifier {
         // the same upload mirrored on the source being moved to.
         exclude: rejectedMatchesFor(track.id),
       );
+    } on RateLimitFailure catch (failure) {
+      // Nobody has said no: the source likeliest to have it is resting. The
+      // caller would otherwise report the refusal it already holds, which is
+      // final, and bury the track over a thirty-second wait. Bounded for the
+      // secondary sources as in the matcher, so a dead one cannot hold the
+      // track for ever.
+      final resting = _sources.providerKeyFor(failure.service);
+      if (resting == _sources.audio.key || !_health.isDown(resting)) rethrow;
+      log.info(_tag, '${track.title}: $resting is down, giving up');
+      return null;
     } on XPlayFailure catch (failure) {
+      // A timeout is not a verdict either, and its retries are counted.
+      if (failure.isRetryable) rethrow;
       log.info(_tag, '${track.title}: no luck elsewhere either (${failure.code})');
       return null;
     }

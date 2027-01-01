@@ -34,6 +34,10 @@ class FlutterWindow : public Win32Window {
   // Carries the app's resolved theme down to the native title bar.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
+
+  // Tells the app the accent colour picked in Windows, and when it changes.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      accent_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

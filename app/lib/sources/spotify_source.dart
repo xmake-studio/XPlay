@@ -117,7 +117,7 @@ class SpotifySource implements CollectionSource {
       final page = await _get('/v1/playlists/$id/tracks', {
         'limit': '100',
         'offset': '$offset',
-        'fields': 'items(track(id,name,duration_ms,artists(name),'
+        'fields': 'items(added_at,track(id,name,duration_ms,artists(name),'
             'album(name,release_date,images))),next',
       });
       if (page == null) break;
@@ -129,7 +129,10 @@ class SpotifySource implements CollectionSource {
         if (item is! Map) continue;
         final track = item['track'];
         if (track is! Map) continue;
-        final parsed = _toSourceTrack(track.cast<String, Object?>());
+        final parsed = _toSourceTrack(
+          track.cast<String, Object?>(),
+          addedAt: spotifyDate(item['added_at']),
+        );
         if (parsed != null) tracks.add(parsed);
       }
 
@@ -206,6 +209,7 @@ class SpotifySource implements CollectionSource {
     String? albumOverride,
     String? artworkOverride,
     String? releaseDateOverride,
+    DateTime? addedAt,
   }) {
     final name = json['name'] as String?;
     if (name == null || name.isEmpty) return null;
@@ -234,6 +238,7 @@ class SpotifySource implements CollectionSource {
       year: releaseDate != null && releaseDate.length >= 4
           ? int.tryParse(releaseDate.substring(0, 4))
           : null,
+      addedAt: addedAt,
     );
   }
 
@@ -283,3 +288,12 @@ class SpotifySource implements CollectionSource {
 }
 
 enum _SpotifyKind { playlist, album, track }
+
+/// Reads the date a song was added to a Spotify list.
+///
+/// Null for anything before Spotify existed: its own playlists and very old
+/// entries report 1970, which means "unknown" and not fifty years ago.
+DateTime? spotifyDate(Object? raw) {
+  final date = raw is String ? DateTime.tryParse(raw)?.toUtc() : null;
+  return date == null || date.year < 2006 ? null : date;
+}

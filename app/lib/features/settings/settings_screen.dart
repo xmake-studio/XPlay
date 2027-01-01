@@ -7,11 +7,13 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/app_log.dart';
 import '../../core/formatting.dart';
+import '../../core/system_accent.dart';
 import '../../core/theme.dart';
 import '../../data/settings/app_settings.dart';
 import '../../data/storage/library_relocator.dart';
 import '../../data/storage/media_store.dart';
 import '../../providers.dart';
+import '../../ui/navigation.dart';
 import '../../ui/widgets/x_scrollbar.dart';
 import 'browser_extension_section.dart';
 import 'lan_sync_section.dart';
@@ -20,316 +22,570 @@ import 'sources_section.dart';
 import 'sync_section.dart';
 import 'youtube_section.dart';
 
+/// The groups settings are split into.
+enum SettingsCategory {
+  appearance('Appearance', Icons.palette_outlined, 'Theme and accent colour'),
+  playback('Playback', Icons.volume_up_outlined, 'Volume'),
+  downloads('Downloads', Icons.download_outlined, 'Quality, speed, YouTube'),
+  sources('Sources', Icons.travel_explore, 'Where music is found, Spotify'),
+  browser('Browser extension', Icons.extension_outlined, 'Save from the browser'),
+  library(
+    'Library',
+    Icons.library_music_outlined,
+    'Folder, storage, lyrics and artwork',
+  ),
+  sync('Sync', Icons.sync, 'Other devices, server, files'),
+  diagnostics('Diagnostics', Icons.bug_report_outlined, 'Log');
+
+  const SettingsCategory(this.label, this.icon, this.hint);
+
+  final String label;
+  final IconData icon;
+
+  /// What is inside, for the list a narrow window shows.
+  final String hint;
+}
+
+/// The category on screen, or null for none chosen yet: the list of them on a
+/// narrow window, the first one on a wide one.
+final settingsCategoryProvider =
+    StateProvider<SettingsCategory?>((ref) => null);
+
+/// Settings, one category at a time.
+///
+/// Side by side where there is room, and a list that opens into a page where
+/// there is not.
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
 
+  /// Below this the list of categories leaves too little for the settings.
+  static const double _twoPanes = 640;
+
+  /// Lines longer than this are hard to read, and a switch too far from its
+  /// label is hard to match to it.
+  static const double _pageWidth = 720;
+
+  /// Finds one category's entry in the list, for tests.
+  static Key keyFor(SettingsCategory category) =>
+      ValueKey('settings-${category.name}');
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final settings = ref.watch(settingsProvider);
-    final controller = ref.watch(settingsControllerProvider);
-    final player = ref.watch(playerProvider);
-    final stats = ref.watch(libraryStatsProvider);
+    final chosen = ref.watch(settingsCategoryProvider);
+    void open(SettingsCategory? category) =>
+        ref.read(settingsCategoryProvider.notifier).state = category;
 
-    return ListView(
-      primary: false,
-      padding: const EdgeInsets.all(XSpace.lg),
-      children: [
-        Text('Settings', style: Theme.of(context).textTheme.titleLarge),
-        const SizedBox(height: XSpace.xl),
-
-        // ---- Appearance ---------------------------------------------------
-        const _SectionTitle('Appearance'),
-        _Card(
-          child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= _twoPanes) {
+          final category = chosen ?? SettingsCategory.values.first;
+          return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Padding(
-                padding: const EdgeInsets.only(bottom: XSpace.sm),
-                child: Text(
-                  'Theme',
-                  style: Theme.of(context).textTheme.labelLarge,
-                ),
+              SizedBox(
+                width: 210,
+                child: _CategoryList(selected: category, onOpen: open),
               ),
-              RadioGroup<AppThemeMode>(
-                groupValue: settings.themeMode,
-                onChanged: (value) => controller.update(
-                  (current) => current.copyWith(themeMode: value),
-                ),
-                child: Column(
-                  children: [
-                    for (final mode in AppThemeMode.values)
-                      RadioListTile<AppThemeMode>(
-                        contentPadding: EdgeInsets.zero,
-                        dense: true,
-                        value: mode,
-                        title: Text(mode.label),
-                      ),
-                  ],
-                ),
-              ),
+              const VerticalDivider(width: 1),
+              Expanded(child: _page(category)),
             ],
-          ),
-        ),
-        const SizedBox(height: XSpace.xl),
+          );
+        }
+        if (chosen == null) {
+          return _CategoryList(onOpen: open, showHints: true);
+        }
+        return PopScope(
+          // The screen stays mounted behind the others; only its own back press
+          // is its to answer.
+          canPop: ref.watch(selectedSectionProvider) != AppSection.settings,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) open(null);
+          },
+          child: _page(chosen, onBack: () => open(null)),
+        );
+      },
+    );
+  }
 
-        // ---- Downloads ----------------------------------------------------
-        const _SectionTitle('Downloads'),
-        _Card(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(bottom: XSpace.sm),
-                child: Text(
-                  'Default quality',
-                  style: Theme.of(context).textTheme.labelLarge,
+  // Keyed, so each category starts at its own top.
+  Widget _page(SettingsCategory category, {VoidCallback? onBack}) => ListView(
+        key: PageStorageKey('settings-page-${category.name}'),
+        primary: false,
+        padding: const EdgeInsets.all(XSpace.lg),
+        children: [
+          Align(
+            alignment: Alignment.topLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: _pageWidth),
+              child: _CategoryPage(category: category, onBack: onBack),
+            ),
+          ),
+        ],
+      );
+}
+
+class _CategoryList extends StatelessWidget {
+  const _CategoryList({
+    required this.onOpen,
+    this.selected,
+    this.showHints = false,
+  });
+
+  final SettingsCategory? selected;
+  final ValueChanged<SettingsCategory> onOpen;
+  final bool showHints;
+
+  @override
+  Widget build(BuildContext context) => ListView(
+        primary: false,
+        padding: const EdgeInsets.all(XSpace.sm),
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(XSpace.sm),
+            child: Text(
+              'Settings',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+          ),
+          for (final category in SettingsCategory.values)
+            _CategoryTile(
+              key: SettingsScreen.keyFor(category),
+              category: category,
+              selected: category == selected,
+              showHint: showHints,
+              onTap: () => onOpen(category),
+            ),
+        ],
+      );
+}
+
+/// One entry in the list. Not a [ListTile], which fades its colours.
+class _CategoryTile extends StatelessWidget {
+  const _CategoryTile({
+    required this.category,
+    required this.selected,
+    required this.showHint,
+    required this.onTap,
+    super.key,
+  });
+
+  final SettingsCategory category;
+  final bool selected;
+  final bool showHint;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: selected ? context.colors.accentWash : Colors.transparent,
+        borderRadius: XRadius.allMedium,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: XRadius.allMedium,
+          hoverColor: context.colors.surfaceHover,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: XSpace.sm,
+              vertical: showHint ? XSpace.md : 10,
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  category.icon,
+                  size: 18,
+                  color: selected
+                      ? context.colors.accent
+                      : context.colors.textSecondary,
                 ),
-              ),
-              RadioGroup<AudioQuality>(
-                groupValue: settings.downloadQuality,
-                onChanged: (value) => controller.update(
-                  (current) => current.copyWith(downloadQuality: value),
-                ),
-                child: Column(
-                  children: [
-                    for (final quality in AudioQuality.values)
-                      RadioListTile<AudioQuality>(
-                        contentPadding: EdgeInsets.zero,
-                        dense: true,
-                        value: quality,
-                        title: Row(
-                          children: [
-                            Text(quality.label),
-                            const SizedBox(width: XSpace.sm),
-                            Text(
-                              '~${quality.nominalKbps} kbps',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
+                const SizedBox(width: XSpace.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        category.label,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: selected
+                              ? context.colors.accent
+                              : context.colors.textPrimary,
                         ),
-                        subtitle: Text(
-                          quality.blurb,
+                      ),
+                      if (showHint)
+                        Text(
+                          category.hint,
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
-                      ),
-                  ],
-                ),
-              ),
-              const Divider(height: XSpace.xl),
-              _Stepper(
-                label: 'Downloads at once',
-                value: settings.maxConcurrentDownloads,
-                min: 1,
-                max: 8,
-                onChanged: (value) => controller.update(
-                  (current) => current.copyWith(maxConcurrentDownloads: value),
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        // ---- YouTube ------------------------------------------------------
-        const _SectionTitle('YouTube'),
-        const _Card(child: YoutubeSection()),
-
-        // ---- Browser extension --------------------------------------------
-        const _SectionTitle('Browser extension'),
-        const _Card(child: BrowserExtensionSection()),
-
-        // ---- Playback -----------------------------------------------------
-        const _SectionTitle('Playback'),
-        _Card(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Volume curve',
-                style: Theme.of(context).textTheme.labelLarge,
-              ),
-              Text(
-                'How steeply the volume slider drops off. A wider range gives '
-                'finer control when listening quietly.',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              const SizedBox(height: XSpace.sm),
-              Row(
-                children: [
-                  Expanded(
-                    child: Slider(
-                      value: settings.volumeRangeDb,
-                      min: 30,
-                      max: 90,
-                      divisions: 12,
-                      onChanged: player.setVolumeCurveRange,
-                    ),
+                    ],
                   ),
-                  SizedBox(
-                    width: 64,
-                    child: Text(
-                      '${settings.volumeRangeDb.round()} dB',
-                      textAlign: TextAlign.right,
-                      style: Theme.of(context).textTheme.bodyMedium,
-                    ),
+                ),
+                if (showHint)
+                  Icon(
+                    Icons.chevron_right,
+                    size: 18,
+                    color: context.colors.textTertiary,
                   ),
-                ],
-              ),
-              Text(
-                'Slider at 50% is currently '
-                '${settings.volumeCurve.formatDecibels(0.5)}.',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
-          ),
-        ),
-
-        // ---- Lyrics and metadata -------------------------------------------
-        const _SectionTitle('Lyrics and artwork'),
-        _Card(
-          child: Column(
-            children: [
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: settings.autoFetchLyrics,
-                onChanged: (value) => controller.update(
-                  (current) => current.copyWith(autoFetchLyrics: value),
-                ),
-                title: const Text('Find lyrics automatically'),
-                subtitle: Text(
-                  'Looks up synced lyrics for each track as it is added.',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: settings.autoFetchArtwork,
-                onChanged: (value) => controller.update(
-                  (current) => current.copyWith(autoFetchArtwork: value),
-                ),
-                title: const Text('Find cover art automatically'),
-                subtitle: Text(
-                  'Downloads album art when a track has none.',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        // ---- Sync -----------------------------------------------------------
-        const _SectionTitle('Sync'),
-        const _Card(child: SyncSection()),
-
-        // ---- LAN sync -------------------------------------------------------
-        const _SectionTitle('LAN sync'),
-        const _Card(child: LanSyncSection()),
-
-        // ---- Manual sync ----------------------------------------------------
-        const _SectionTitle('Manual sync'),
-        const _Card(child: ManualSyncSection()),
-
-        // ---- Sources --------------------------------------------------------
-        const _SectionTitle('Sources'),
-        const _Card(child: SourcesSection()),
-
-        // ---- Imports --------------------------------------------------------
-        const _SectionTitle('Imports'),
-        const _Card(child: SpotifySection()),
-
-        // ---- Storage --------------------------------------------------------
-        const _SectionTitle('Storage'),
-        _Card(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _StatRow(
-                label: 'Tracks in library',
-                value: '${stats.trackCount}',
-              ),
-              _StatRow(
-                label: 'Downloaded',
-                value: '${stats.downloadedCount}',
-              ),
-              _StatRow(
-                label: 'Audio files',
-                value: Fmt.bytes(stats.audioBytes),
-              ),
-              _StatRow(
-                label: 'Database',
-                value: Fmt.bytes(stats.databaseBytes),
-              ),
-              const Divider(height: XSpace.xl),
-              const _LibraryFolder(),
-            ],
-          ),
-        ),
-
-        // ---- Diagnostics ----------------------------------------------------
-        const _SectionTitle('Diagnostics'),
-        _Card(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'If something goes wrong, the log below is what to share.',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              // The on-disk copy is the one that survives a crash: the buffer
-              // below only holds this session, and a session that ended badly
-              // takes it with it.
-              if (log.logFilePath != null) ...[
-                const SizedBox(height: XSpace.xs),
-                SelectableText(
-                  'Kept across restarts at ${log.logFilePath}',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
               ],
-              const SizedBox(height: XSpace.sm),
-              Row(
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      await Clipboard.setData(
-                        ClipboardData(text: log.dump()),
-                      );
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('Log copied')),
-                        );
-                      }
-                    },
-                    icon: const Icon(Icons.copy, size: 16),
-                    label: const Text('Copy log'),
-                  ),
-                  const SizedBox(width: XSpace.sm),
-                  OutlinedButton(
-                    onPressed: () => showDialog<void>(
-                      context: context,
-                      builder: (context) => const _LogDialog(),
-                    ),
-                    child: const Text('View log'),
-                  ),
-                ],
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: settings.verboseLogging,
-                onChanged: (value) => controller.update(
-                  (current) => current.copyWith(verboseLogging: value),
+            ),
+          ),
+        ),
+      );
+}
+
+/// Everything in one category.
+class _CategoryPage extends ConsumerWidget {
+  const _CategoryPage({required this.category, this.onBack});
+
+  final SettingsCategory category;
+  final VoidCallback? onBack;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              if (onBack != null)
+                IconButton(
+                  tooltip: 'All settings',
+                  iconSize: 20,
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: onBack,
                 ),
-                title: const Text('Record debug detail'),
-                subtitle: Text(
-                  'Keeps the step-by-step lines as well as the summary — '
-                  'which route each download took, and why. Worth turning on '
-                  'before reproducing a problem, and off again afterwards.',
-                  style: Theme.of(context).textTheme.bodySmall,
+              Expanded(
+                child: Text(
+                  category.label,
+                  style: Theme.of(context).textTheme.titleLarge,
                 ),
               ),
             ],
           ),
-        ),
-        const SizedBox(height: XSpace.xxl),
-      ],
+          const SizedBox(height: XSpace.lg),
+          ...switch (category) {
+            SettingsCategory.appearance => [_appearance(context, ref)],
+            SettingsCategory.playback => [_playback(context, ref)],
+            SettingsCategory.downloads => [
+                _downloads(context, ref),
+                const _SectionTitle('YouTube'),
+                const _Card(child: YoutubeSection()),
+              ],
+            SettingsCategory.sources => const [
+                _Card(child: SourcesSection()),
+                _SectionTitle('Spotify'),
+                _Card(child: SpotifySection()),
+              ],
+            SettingsCategory.browser => const [
+                _Card(child: BrowserExtensionSection()),
+              ],
+            SettingsCategory.library => [
+                _storage(context, ref),
+                const _SectionTitle('Lyrics and artwork'),
+                _lyrics(context, ref),
+              ],
+            SettingsCategory.sync => const [
+                _SectionTitle('Devices on this network'),
+                _Card(child: LanSyncSection()),
+                _SectionTitle('Server'),
+                _Card(child: SyncSection()),
+                _SectionTitle('File'),
+                _Card(child: ManualSyncSection()),
+              ],
+            SettingsCategory.diagnostics => [_diagnostics(context, ref)],
+          },
+          const SizedBox(height: XSpace.xxl),
+        ],
+      );
+
+  Widget _appearance(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(settingsProvider);
+    final controller = ref.watch(settingsControllerProvider);
+    return _Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: XSpace.sm),
+            child: Text(
+              'Theme',
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+          ),
+          RadioGroup<AppThemeMode>(
+            groupValue: settings.themeMode,
+            onChanged: (value) => controller.update(
+              (current) => current.copyWith(themeMode: value),
+            ),
+            child: Column(
+              children: [
+                for (final mode in AppThemeMode.values)
+                  RadioListTile<AppThemeMode>(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: mode,
+                    title: Text(mode.label),
+                  ),
+              ],
+            ),
+          ),
+          if (SystemAccent.isSupported) ...[
+            const Divider(height: XSpace.xl),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: settings.followSystemAccent,
+              onChanged: (value) => controller.update(
+                (current) => current.copyWith(followSystemAccent: value),
+              ),
+              title: const Text('Use the Windows accent colour'),
+              subtitle: Text(
+                'Adjusted where needed to stay readable. Off brings back '
+                "XPlay's orange.",
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _playback(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(settingsProvider);
+    final player = ref.watch(playerProvider);
+    return _Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Volume curve',
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
+          Text(
+            'How steeply the volume slider drops off. A wider range gives '
+            'finer control when listening quietly.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: XSpace.sm),
+          Row(
+            children: [
+              Expanded(
+                child: Slider(
+                  value: settings.volumeRangeDb,
+                  min: 30,
+                  max: 90,
+                  divisions: 12,
+                  onChanged: player.setVolumeCurveRange,
+                ),
+              ),
+              SizedBox(
+                width: 64,
+                child: Text(
+                  '${settings.volumeRangeDb.round()} dB',
+                  textAlign: TextAlign.right,
+                  style: Theme.of(context).textTheme.bodyMedium,
+                ),
+              ),
+            ],
+          ),
+          Text(
+            'Slider at 50% is currently '
+            '${settings.volumeCurve.formatDecibels(0.5)}.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _downloads(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(settingsProvider);
+    final controller = ref.watch(settingsControllerProvider);
+    return _Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: XSpace.sm),
+            child: Text(
+              'Default quality',
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+          ),
+          RadioGroup<AudioQuality>(
+            groupValue: settings.downloadQuality,
+            onChanged: (value) => controller.update(
+              (current) => current.copyWith(downloadQuality: value),
+            ),
+            child: Column(
+              children: [
+                for (final quality in AudioQuality.values)
+                  RadioListTile<AudioQuality>(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: quality,
+                    title: Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: XSpace.sm,
+                      children: [
+                        Text(quality.label),
+                        Text(
+                          '~${quality.nominalKbps} kbps',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                    subtitle: Text(
+                      quality.blurb,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const Divider(height: XSpace.xl),
+          _Stepper(
+            label: 'Downloads at once',
+            value: settings.maxConcurrentDownloads,
+            min: 1,
+            max: 8,
+            onChanged: (value) => controller.update(
+              (current) => current.copyWith(maxConcurrentDownloads: value),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _storage(BuildContext context, WidgetRef ref) {
+    final stats = ref.watch(libraryStatsProvider);
+    return _Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _StatRow(
+            label: 'Tracks in library',
+            value: '${stats.trackCount}',
+          ),
+          _StatRow(
+            label: 'Downloaded',
+            value: '${stats.downloadedCount}',
+          ),
+          _StatRow(
+            label: 'Audio files',
+            value: Fmt.bytes(stats.audioBytes),
+          ),
+          _StatRow(
+            label: 'Database',
+            value: Fmt.bytes(stats.databaseBytes),
+          ),
+          const Divider(height: XSpace.xl),
+          const _LibraryFolder(),
+        ],
+      ),
+    );
+  }
+
+  Widget _lyrics(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(settingsProvider);
+    final controller = ref.watch(settingsControllerProvider);
+    return _Card(
+      child: Column(
+        children: [
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: settings.autoFetchLyrics,
+            onChanged: (value) => controller.update(
+              (current) => current.copyWith(autoFetchLyrics: value),
+            ),
+            title: const Text('Find lyrics automatically'),
+            subtitle: Text(
+              'Looks up synced lyrics for each track as it is added.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: settings.autoFetchArtwork,
+            onChanged: (value) => controller.update(
+              (current) => current.copyWith(autoFetchArtwork: value),
+            ),
+            title: const Text('Find cover art automatically'),
+            subtitle: Text(
+              'Downloads album art when a track has none.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _diagnostics(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(settingsProvider);
+    final controller = ref.watch(settingsControllerProvider);
+    return _Card(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'If something goes wrong, the log below is what to share.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          // The on-disk copy is the one that survives a crash: the buffer
+          // below only holds this session, and a session that ended badly
+          // takes it with it.
+          if (log.logFilePath != null) ...[
+            const SizedBox(height: XSpace.xs),
+            SelectableText(
+              'Kept across restarts at ${log.logFilePath}',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+          const SizedBox(height: XSpace.sm),
+          Wrap(
+            spacing: XSpace.sm,
+            runSpacing: XSpace.sm,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () async {
+                  await Clipboard.setData(
+                    ClipboardData(text: log.dump()),
+                  );
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Log copied')),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy, size: 16),
+                label: const Text('Copy log'),
+              ),
+              OutlinedButton(
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (context) => const _LogDialog(),
+                ),
+                child: const Text('View log'),
+              ),
+            ],
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: settings.verboseLogging,
+            onChanged: (value) => controller.update(
+              (current) => current.copyWith(verboseLogging: value),
+            ),
+            title: const Text('Record debug detail'),
+            subtitle: Text(
+              'Keeps the step-by-step lines as well as the summary — '
+              'which route each download took, and why. Worth turning on '
+              'before reproducing a problem, and off again afterwards.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -370,7 +626,10 @@ class _LibraryFolder extends ConsumerWidget {
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: XSpace.sm),
-        Row(
+        Wrap(
+          spacing: XSpace.sm,
+          runSpacing: XSpace.sm,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             OutlinedButton.icon(
               onPressed: busy ? null : () => _choose(context, ref),
@@ -378,7 +637,6 @@ class _LibraryFolder extends ConsumerWidget {
               label: const Text('Move folder'),
             ),
             if (isCustom) ...[
-              const SizedBox(width: XSpace.sm),
               TextButton(
                 onPressed: busy ? null : () => _moveToDefault(context, ref),
                 child: const Text('Move back to the default'),

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xplay/app.dart';
 import 'package:xplay/core/theme.dart';
+import 'package:xplay/features/settings/settings_screen.dart';
 import 'package:xplay/providers.dart';
 import 'package:xplay/ui/shell.dart';
 import 'package:xplay/ui/widgets/playing_bars.dart';
@@ -22,6 +23,7 @@ Future<void> pumpApp(
   TestEnv env, {
   Brightness platformBrightness = Brightness.dark,
   Size size = const Size(1280, 900),
+  List<Override> overrides = const [],
 }) async {
   tester.view
     ..physicalSize = size
@@ -31,7 +33,10 @@ Future<void> pumpApp(
 
   await tester.pumpWidget(
     ProviderScope(
-      overrides: [servicesProvider.overrideWithValue(env.services)],
+      overrides: [
+        servicesProvider.overrideWithValue(env.services),
+        ...overrides,
+      ],
       child: MediaQuery(
         // Built from the view rather than from scratch: the shell picks its
         // layout from MediaQuery.size, and a hand-rolled MediaQueryData would
@@ -48,6 +53,13 @@ Future<void> pumpApp(
 /// Taps a top-level navigation destination.
 Future<void> goToSection(WidgetTester tester, AppSection section) async {
   await tester.tap(find.byKey(AppShell.navKeyFor(section)));
+  await tester.pump();
+}
+
+/// Opens one category of the settings.
+Future<void> goToSettings(WidgetTester tester, SettingsCategory category) async {
+  await goToSection(tester, AppSection.settings);
+  await tester.tap(find.byKey(SettingsScreen.keyFor(category)));
   await tester.pump();
 }
 

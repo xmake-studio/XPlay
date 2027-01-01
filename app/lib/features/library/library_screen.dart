@@ -79,6 +79,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     final tracks = ref.watch(libraryTracksProvider);
     final query = ref.watch(libraryQueryProvider);
     final player = ref.watch(playerProvider);
+    final showAdded = showsAddedColumn(context);
 
     // Anything filtered out or deleted since the last build leaves the
     // selection, so a bulk action can never touch a row that is not on screen.
@@ -153,6 +154,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           _Header(onSelect: () => setState(() => _selecting = true)),
         const FilterBar(),
         const Divider(height: 1),
+        if (tracks.isNotEmpty && showAdded) const TrackColumnTitles(),
         Expanded(
           child: tracks.isEmpty
               ? _EmptyState(hasFilters: query.hasFilters)
@@ -169,6 +171,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                       final track = tracks[index];
                       return TrackRow(
                         track: track,
+                        showAdded: showAdded,
+                        addedAt: track.addedAt,
                         isCurrent: player.currentTrack?.id == track.id,
                         isPlaying: player.isPlaying,
                         selectable: _selecting,

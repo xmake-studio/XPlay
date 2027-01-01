@@ -8,6 +8,7 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../core/app_log.dart';
 import '../sources/source_models.dart';
+import '../sources/spotify_source.dart';
 
 /// One song as it appears in a Spotify account-data export.
 ///
@@ -70,6 +71,9 @@ class SpotifyExportTrack {
       artist: artist,
       album: album,
       duration: Duration.zero,
+      addedAt: addedDate == null
+          ? null
+          : spotifyDate('${addedDate!.toIso8601String().split('T').first}T00:00Z'),
     );
   }
 }

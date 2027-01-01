@@ -30,6 +30,8 @@ class TrackRow extends StatelessWidget {
     this.onContextMenu,
     this.onArtworkTap,
     this.onArtistTap,
+    this.showAdded = false,
+    this.addedAt,
     super.key,
   });
 
@@ -63,6 +65,13 @@ class TrackRow extends StatelessWidget {
   /// with a guest on it has more than one artist and the row is the only place
   /// that knows which of them the pointer was over.
   final void Function(String artist)? onArtistTap;
+
+  /// Draws the "Date added" column, holding [addedAt] or nothing when the date
+  /// is not known. The width is [addedWidth] either way, so rows line up.
+  final bool showAdded;
+  final DateTime? addedAt;
+
+  static const double addedWidth = 104;
 
   /// Replaces the duration column, for screens that need something else there.
   final Widget? trailing;
@@ -176,6 +185,26 @@ class TrackRow extends StatelessWidget {
                       ),
                     ),
                   ),
+                if (showAdded)
+                  SizedBox(
+                    width: addedWidth,
+                    child: switch (addedAt) {
+                      null => null,
+                      final date => Tooltip(
+                          message: 'Added ${Fmt.date(date)}',
+                          waitDuration: const Duration(milliseconds: 600),
+                          child: Text(
+                            Fmt.relativeDate(date),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: context.colors.textTertiary,
+                            ),
+                          ),
+                        ),
+                    },
+                  ),
                 if (onToggleFavorite != null)
                   _IconAction(
                     icon: track.favorite ? Icons.favorite : Icons.favorite_border,
@@ -210,6 +239,39 @@ class TrackRow extends StatelessWidget {
     if (menu == null) return row;
     return ContextMenuRegion(onRequested: menu, child: row);
   }
+}
+
+/// Whether there is room for the "Date added" column.
+bool showsAddedColumn(BuildContext context) =>
+    MediaQuery.sizeOf(context).width >= XSpace.compactBreakpoint;
+
+/// Names the columns whose contents do not explain themselves.
+///
+/// Laid out like the end of a [TrackRow], so the title stands over its dates.
+class TrackColumnTitles extends StatelessWidget {
+  const TrackColumnTitles({super.key});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: XSpace.md,
+          vertical: XSpace.xs,
+        ),
+        child: Row(
+          children: [
+            const Spacer(),
+            SizedBox(
+              width: TrackRow.addedWidth,
+              child: Text(
+                'Date added',
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+            ),
+            // The heart, the length and the menu.
+            const SizedBox(width: 28 + 48 + 28),
+          ],
+        ),
+      );
 }
 
 /// The cover, with the playing indicator laid over it.

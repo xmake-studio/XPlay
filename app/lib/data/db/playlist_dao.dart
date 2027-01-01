@@ -61,12 +61,18 @@ class PlaylistDao {
           [playlist.id],
         );
         final statement = _raw.prepare(
-          'INSERT INTO playlist_tracks (playlist_id, position, track_id) '
-          'VALUES (?, ?, ?)',
+          'INSERT INTO playlist_tracks '
+          '(playlist_id, position, track_id, added_at) VALUES (?, ?, ?, ?)',
         );
         try {
           for (var i = 0; i < playlist.trackIds.length; i++) {
-            statement.execute([playlist.id, i, playlist.trackIds[i]]);
+            final id = playlist.trackIds[i];
+            statement.execute([
+              playlist.id,
+              i,
+              id,
+              sqlTimeOrNull(playlist.addedDates[id]),
+            ]);
           }
         } finally {
           statement.close();
@@ -76,7 +82,7 @@ class PlaylistDao {
   Playlist? byId(String id) {
     final rows = _raw.select('SELECT * FROM playlists WHERE id = ?', [id]);
     if (rows.isEmpty) return null;
-    return _fromRow(rows.first, _trackIdsFor(id));
+    return _fromRow(rows.first, _membersOf(id));
   }
 
   /// The live playlist called [name], if there is one.
@@ -93,7 +99,7 @@ class PlaylistDao {
     );
     if (rows.isEmpty) return null;
     final id = rows.first.string('id');
-    return _fromRow(rows.first, _trackIdsFor(id));
+    return _fromRow(rows.first, _membersOf(id));
   }
 
   /// Every playlist, Liked Songs first and the rest most recently played first.
@@ -125,18 +131,19 @@ class PlaylistDao {
 
     // One query for every membership row, then group in Dart. Avoids a query
     // per playlist when rendering the sidebar.
-    final membership = <String, List<String>>{};
+    final membership = <String, _Members>{};
     for (final row in _raw.select(
-      'SELECT playlist_id, track_id FROM playlist_tracks ORDER BY position',
+      'SELECT playlist_id, track_id, added_at FROM playlist_tracks '
+      'ORDER BY position',
     )) {
       membership
-          .putIfAbsent(row.string('playlist_id'), () => <String>[])
-          .add(row.string('track_id'));
+          .putIfAbsent(row.string('playlist_id'), _Members.new)
+          .add(row);
     }
 
     return [
       for (final row in rows)
-        _fromRow(row, membership[row.string('id')] ?? const []),
+        _fromRow(row, membership[row.string('id')] ?? _Members()),
     ];
   }
 
@@ -211,13 +218,14 @@ class PlaylistDao {
       ];
 
       final statement = _raw.prepare(
-        'INSERT INTO playlist_tracks (playlist_id, position, track_id) '
-        'VALUES (?, ?, ?)',
+        'INSERT INTO playlist_tracks (playlist_id, position, track_id, added_at) '
+        'VALUES (?, ?, ?, ?)',
       );
       try {
+        final now = sqlTime(DateTime.now().toUtc());
         var position = top - incoming.length;
         for (final id in incoming) {
-          statement.execute([Playlist.likedId, position++, id]);
+          statement.execute([Playlist.likedId, position++, id, now]);
         }
       } finally {
         statement.close();
@@ -242,13 +250,82 @@ class PlaylistDao {
   /// Membership itself is not touched: this reorders what is in the playlist
   /// and never adds or removes, so an id that is not starred is skipped
   /// rather than quietly starred by a reordering.
-  void setLikedOrder(Iterable<String> orderedIds) => _db.transaction(() {
-        _writeLikedOrder(orderedIds);
+  ///
+  /// With [dates] — when each song was liked — the list is ordered by them
+  /// instead, newest first, and a star made here takes its place among the
+  /// rest by its own date. One from before stars were dated goes by when its
+  /// track was added, the closest thing known.
+  void setLikedOrder(
+    Iterable<String> orderedIds, {
+    Map<String, DateTime> dates = const {},
+  }) =>
+      _db.transaction(() {
+        if (dates.isNotEmpty) {
+          _writeLikedDates(dates);
+          _raw.execute(
+            'UPDATE playlist_tracks SET added_at = '
+            '(SELECT t.added_at FROM tracks AS t WHERE t.id = track_id) '
+            'WHERE playlist_id = ? AND added_at IS NULL',
+            [Playlist.likedId],
+          );
+        }
+        _writeLikedOrder(
+          dates.isEmpty ? orderedIds : _likedByDate(orderedIds.toList(), dates),
+        );
+        final members = _membersOf(Playlist.likedId);
         _saveOrder({
           'at': sqlTime(DateTime.now().toUtc()),
-          'ids': _trackIdsFor(Playlist.likedId),
+          'ids': members.ids,
+          if (dates.isNotEmpty)
+            'dates': {
+              for (final MapEntry(:key, :value) in members.dates.entries)
+                key: sqlTime(value),
+            },
         });
       });
+
+  /// [orderedIds] by date, with the dated stars it does not mention among them.
+  ///
+  /// A song without a date keeps its place behind the one listed before it.
+  List<String> _likedByDate(
+    List<String> orderedIds,
+    Map<String, DateTime> dates,
+  ) {
+    final listed = orderedIds.toSet();
+    final all = <({String id, DateTime at, int index})>[];
+    DateTime? previous;
+    for (final id in listed) {
+      final at = dates[id] ?? previous ?? DateTime.utc(9999);
+      previous = at;
+      all.add((id: id, at: at, index: all.length));
+    }
+    final held = _membersOf(Playlist.likedId);
+    for (final id in held.ids) {
+      if (listed.contains(id)) continue;
+      if (held.dates[id] case final at?) {
+        all.add((id: id, at: at, index: all.length));
+      }
+    }
+    all.sort((a, b) {
+      final byDate = b.at.compareTo(a.at);
+      return byDate != 0 ? byDate : a.index.compareTo(b.index);
+    });
+    return [for (final entry in all) entry.id];
+  }
+
+  void _writeLikedDates(Map<String, DateTime> dates) {
+    final statement = _raw.prepare(
+      'UPDATE playlist_tracks SET added_at = ? '
+      'WHERE playlist_id = ? AND track_id = ?',
+    );
+    try {
+      for (final MapEntry(:key, :value) in dates.entries) {
+        statement.execute([sqlTime(value), Playlist.likedId, key]);
+      }
+    } finally {
+      statement.close();
+    }
+  }
 
   // Preserve a baseline across journal pages. Only explicit reordering (e.g.
   // Spotify import) advances its clock. Receiving a file or a star never does.
@@ -287,7 +364,12 @@ class PlaylistDao {
           (time == localTime && (ids.length > localIds.length ||
               (ids.length == localIds.length &&
                   jsonEncode(ids).compareTo(jsonEncode(localIds)) > 0))))) {
-        base = {'at': sqlTime(time), 'ids': ids};
+        final dates = Playlist.datesFromJson(incoming['dates']);
+        base = {
+          'at': sqlTime(time),
+          'ids': ids,
+          if (dates.isNotEmpty) 'dates': incoming['dates'],
+        };
         _saveOrder(base);
       }
     }
@@ -296,6 +378,18 @@ class PlaylistDao {
         row.string('remote_id'): row.string('local_id'),
     };
     final baseline = DateTime.parse(base['at']! as String);
+    // Written on every pass rather than once: the tracks may arrive pages
+    // after the order that dates them. A star made since has its own date.
+    final dates = Playlist.datesFromJson(base['dates']);
+    if (dates.isNotEmpty) {
+      final held = _membersOf(Playlist.likedId).dates;
+      _writeLikedDates({
+        for (final MapEntry(:key, :value) in dates.entries)
+          if (aliases[key] ?? key case final id)
+            if (held[id] != value && !(held[id]?.isAfter(baseline) ?? false))
+              id: value,
+      });
+    }
     final rank = <String, int>{};
     for (final id in (base['ids']! as List).cast<String>()) {
       rank[aliases[id] ?? id] = rank.length;
@@ -325,7 +419,8 @@ class PlaylistDao {
   }
 
   void _writeLikedOrder(Iterable<String> orderedIds) => _db.transaction(() {
-        final held = _trackIdsFor(Playlist.likedId);
+        final members = _membersOf(Playlist.likedId);
+        final held = members.ids;
         if (held.isEmpty) return;
 
         final heldIds = held.toSet();
@@ -349,8 +444,8 @@ class PlaylistDao {
           [Playlist.likedId],
         );
         final statement = _raw.prepare(
-          'INSERT INTO playlist_tracks (playlist_id, position, track_id) '
-          'VALUES (?, ?, ?)',
+          'INSERT INTO playlist_tracks '
+          '(playlist_id, position, track_id, added_at) VALUES (?, ?, ?, ?)',
         );
         try {
           // The unlisted block runs negative so the listed one can start at
@@ -358,7 +453,12 @@ class PlaylistDao {
           // import writes.
           var position = -rest.length;
           for (final id in [...rest, ...wanted]) {
-            statement.execute([Playlist.likedId, position++, id]);
+            statement.execute([
+              Playlist.likedId,
+              position++,
+              id,
+              sqlTimeOrNull(members.dates[id]),
+            ]);
           }
         } finally {
           statement.close();
@@ -422,11 +522,12 @@ class PlaylistDao {
         // and the newest ends up first in the list.
         _raw.execute(
           '''
-          INSERT INTO playlist_tracks (playlist_id, position, track_id)
+          INSERT INTO playlist_tracks (playlist_id, position, track_id, added_at)
           SELECT
             ?,
             ? - ROW_NUMBER() OVER (ORDER BY t.added_at, t.id),
-            t.id
+            t.id,
+            t.favorite_changed_at
           FROM tracks AS t
           WHERE t.deleted = 0
             AND t.favorite = 1
@@ -476,7 +577,7 @@ class PlaylistDao {
     );
     return [
       for (final row in rows)
-        _fromRow(row, _trackIdsFor(row.string('id'))),
+        _fromRow(row, _membersOf(row.string('id'))),
     ];
   }
 
@@ -495,7 +596,7 @@ class PlaylistDao {
     );
     return [
       for (final row in rows)
-        _fromRow(row, _trackIdsFor(row.string('id'))),
+        _fromRow(row, _membersOf(row.string('id'))),
     ];
   }
 
@@ -533,20 +634,26 @@ class PlaylistDao {
     return true;
   }
 
-  List<String> _trackIdsFor(String playlistId) => [
-        for (final row in _raw.select(
-          'SELECT track_id FROM playlist_tracks WHERE playlist_id = ? '
-          'ORDER BY position',
-          [playlistId],
-        ))
-          row.string('track_id'),
-      ];
+  List<String> _trackIdsFor(String playlistId) => _membersOf(playlistId).ids;
 
-  static Playlist _fromRow(Row row, List<String> trackIds) => Playlist(
+  _Members _membersOf(String playlistId) {
+    final members = _Members();
+    for (final row in _raw.select(
+      'SELECT track_id, added_at FROM playlist_tracks WHERE playlist_id = ? '
+      'ORDER BY position',
+      [playlistId],
+    )) {
+      members.add(row);
+    }
+    return members;
+  }
+
+  static Playlist _fromRow(Row row, _Members members) => Playlist(
         id: row.string('id'),
         name: row.string('name'),
         description: row.stringOrNull('description'),
-        trackIds: trackIds,
+        trackIds: members.ids,
+        addedDates: members.dates,
         origin: PlaylistOrigin.fromName(row.stringOrNull('origin')),
         sourceUrl: row.stringOrNull('source_url'),
         artworkPath: row.stringOrNull('artwork_path'),
@@ -556,4 +663,16 @@ class PlaylistDao {
         lastPlayedAt: row.dateTimeOrNull('last_played_at'),
         deleted: row.boolean('deleted'),
       );
+}
+
+/// What one playlist holds: its tracks in order, and when each was put in.
+class _Members {
+  final List<String> ids = [];
+  final Map<String, DateTime> dates = {};
+
+  void add(Row row) {
+    final id = row.string('track_id');
+    ids.add(id);
+    if (row.dateTimeOrNull('added_at') case final at?) dates[id] = at;
+  }
 }

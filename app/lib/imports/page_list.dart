@@ -2,6 +2,7 @@ import 'package:xplay_core/xplay_core.dart';
 
 import '../sources/source_models.dart';
 import '../sources/source_registry.dart';
+import '../sources/spotify_source.dart';
 import '../sources/title_parser.dart';
 
 /// A track list the browser extension read off a streaming service's page.
@@ -98,6 +99,7 @@ class PageList {
         milliseconds: (json['durationMs'] as num?)?.round() ?? 0,
       ),
       artworkUrl: _text(json['artworkUrl']),
+      addedAt: spotifyDate(json['addedAt']),
       variant: TitleParser.detectVariant(
         version == null ? title : '$title ($version)',
       ),

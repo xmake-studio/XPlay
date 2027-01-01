@@ -21,6 +21,7 @@ class SourceTrack {
     this.variant = TrackVariant.original,
     this.uploaderName,
     this.viewCount,
+    this.addedAt,
   });
 
   final SourceRef ref;
@@ -51,6 +52,25 @@ class SourceTrack {
 
   final int? viewCount;
 
+  /// When the user added it where the list came from, if the list says.
+  final DateTime? addedAt;
+
+  SourceTrack withAddedAt(DateTime? addedAt) => SourceTrack(
+        ref: ref,
+        title: title,
+        artist: artist,
+        duration: duration,
+        featuring: featuring,
+        album: album,
+        artworkUrl: artworkUrl,
+        description: description,
+        year: year,
+        variant: variant,
+        uploaderName: uploaderName,
+        viewCount: viewCount,
+        addedAt: addedAt,
+      );
+
   /// Converts to a library [Track], generating an id and timestamps.
   Track toTrack({
     String? parentTrackId,
@@ -73,7 +93,7 @@ class SourceTrack {
       source: ref,
       genres: genres,
       moods: moods,
-      addedAt: now,
+      addedAt: addedAt ?? now,
       updatedAt: now,
     );
   }

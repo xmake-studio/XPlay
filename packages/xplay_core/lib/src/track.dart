@@ -344,6 +344,7 @@ class Track {
     DateTime? favoriteChangedAt,
     int? playCount,
     Object? lastPlayedAt = _unset,
+    DateTime? addedAt,
     bool? deleted,
     DateTime? updatedAt,
   }) =>
@@ -375,7 +376,7 @@ class Track {
         lastPlayedAt: lastPlayedAt == _unset
             ? this.lastPlayedAt
             : lastPlayedAt as DateTime?,
-        addedAt: addedAt,
+        addedAt: addedAt ?? this.addedAt,
         updatedAt: updatedAt ?? DateTime.now().toUtc(),
         deleted: deleted ?? this.deleted,
       );

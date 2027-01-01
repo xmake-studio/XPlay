@@ -14,6 +14,7 @@ import '../downloads/download_manager.dart';
 import '../downloads/file_downloader.dart';
 import '../sources/chapter_parser.dart';
 import '../sources/title_parser.dart';
+import '../sources/youtube_source.dart';
 import 'import_service.dart';
 
 /// A loopback HTTP endpoint the browser extension hands finished audio to.
@@ -71,7 +72,8 @@ import 'import_service.dart';
 /// download commits through, so a track that arrives this way is
 /// indistinguishable from one the queue fetched — right down to the file name
 /// and the YouTube ref another device will re-download it from.
-class BrowserBridge extends ChangeNotifier implements BrowserFetcher {
+class BrowserBridge extends ChangeNotifier
+    implements BrowserFetcher, BrowserSearcher {
   BrowserBridge({
     required LibraryRepository library,
     required DownloadManager downloads,
@@ -79,6 +81,7 @@ class BrowserBridge extends ChangeNotifier implements BrowserFetcher {
     ImportService? imports,
     this.unclaimedPatience = const Duration(seconds: 75),
     this.silencePatience = const Duration(minutes: 2),
+    this.searchPatience = const Duration(seconds: 50),
   })  : _library = library,
         _downloads = downloads,
         _settings = settings,
@@ -112,8 +115,15 @@ class BrowserBridge extends ChangeNotifier implements BrowserFetcher {
   /// How long the extension may go quiet in the middle of a video.
   final Duration silencePatience;
 
+  /// How long a search may take. Covers the thirty seconds a sleeping
+  /// extension needs to notice it.
+  final Duration searchPatience;
+
   /// When the extension last asked for anything.
   DateTime? _extensionSeenAt;
+
+  /// When it last asked for searches, which copies older than 2.2 never do.
+  DateTime? _searcherSeenAt;
 
   /// Whether an extension is connected: it checks for work every thirty
   /// seconds while the browser is open, so a minute and a bit without a word
@@ -287,12 +297,23 @@ class BrowserBridge extends ChangeNotifier implements BrowserFetcher {
       _sweepExpired();
       _extensionSeenAt = DateTime.now();
 
+      final search = RegExp(r'^/searches/([^/]+)$').firstMatch(path);
       final job = RegExp(r'^/jobs/([^/]+)/(progress|audio|failed)$')
           .firstMatch(path);
       if (request.method == 'GET' && path == '/library') {
         await _libraryState(request);
       } else if (request.method == 'GET' && path == '/jobs') {
         await _listJobs(request);
+      } else if (request.method == 'GET' && path == '/searches') {
+        _searcherSeenAt = DateTime.now();
+        await _json(request, HttpStatus.ok, {
+          'searches': [
+            for (final MapEntry(:key, :value) in _searches.entries)
+              {'id': key, 'query': value.query},
+          ],
+        });
+      } else if (request.method == 'POST' && search != null) {
+        await _searchAnswer(request, search.group(1)!);
       } else if (request.method == 'POST' && job != null) {
         await _jobUpdate(request, job.group(1)!, job.group(2)!);
       } else if (request.method == 'POST' && path == '/offer') {
@@ -411,6 +432,7 @@ class BrowserBridge extends ChangeNotifier implements BrowserFetcher {
       await _json(request, HttpStatus.ok, {
         'added': result.added,
         'skipped': result.skipped,
+        'dated': result.dated,
         'queued': result.queued,
         'summary': result.summary,
       });
@@ -917,6 +939,50 @@ class BrowserBridge extends ChangeNotifier implements BrowserFetcher {
     } finally {
       _jobs.remove(job.id);
     }
+  }
+
+  final Map<String, ({String query, Completer<List<Map<String, Object?>>> done})>
+      _searches = {};
+
+  @override
+  bool get searchAvailable =>
+      available &&
+      _searcherSeenAt != null &&
+      DateTime.now().difference(_searcherSeenAt!) <
+          const Duration(seconds: 75);
+
+  /// Has the browser search YouTube for [query]. Listed at `/searches` until
+  /// the extension answers.
+  @override
+  Future<List<Map<String, Object?>>> searchYoutube(String query) async {
+    final id = Ids.token(12);
+    final done = Completer<List<Map<String, Object?>>>();
+    _searches[id] = (query: query, done: done);
+    try {
+      return await done.future.timeout(searchPatience);
+    } finally {
+      _searches.remove(id);
+    }
+  }
+
+  Future<void> _searchAnswer(HttpRequest request, String id) async {
+    final body = await _readJson(request);
+    final search = _searches.remove(id);
+    if (search != null) {
+      final videos = body['videos'];
+      if (videos is List) {
+        search.done
+            .complete(videos.whereType<Map<String, Object?>>().toList());
+      } else {
+        search.done.completeError(
+          SourceFailure.browserFailed(
+            title: search.query,
+            reason: '${body['message'] ?? 'it did not say why.'}',
+          ),
+        );
+      }
+    }
+    await _json(request, HttpStatus.ok, {'ok': true});
   }
 
   Future<void> _listJobs(HttpRequest request) async {

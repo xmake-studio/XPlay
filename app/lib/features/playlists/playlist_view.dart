@@ -210,6 +210,7 @@ class _PlaylistViewState extends ConsumerState<PlaylistView> {
         // unsearchable as a library of them was.
         if (total > 0) FilterBar(playlistId: widget.playlistId),
         const Divider(height: 1),
+        if (tracks.isNotEmpty && showsAddedColumn(context)) const TrackColumnTitles(),
         Expanded(
           child: tracks.isEmpty
               ? _EmptyState(playlist: playlist, filtered: query.hasFilters)
@@ -378,6 +379,7 @@ class _TrackList extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final player = ref.watch(playerProvider);
     final playlistId = playlist.id;
+    final showAdded = showsAddedColumn(context);
 
     Widget rowFor(int index, {Widget? handle}) {
       final track = tracks[index];
@@ -391,6 +393,8 @@ class _TrackList extends ConsumerWidget {
         onToggleSelected: () => onToggle(track.id),
         onLongPress: () => onStartSelecting(track.id),
         leading: handle,
+        showAdded: showAdded,
+        addedAt: playlist.addedDates[track.id],
         // The heart is the whole of the membership control in Liked Songs, and
         // in any other playlist it is the same heart the library shows — there
         // was no reason it only existed on one screen.

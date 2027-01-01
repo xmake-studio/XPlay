@@ -777,7 +777,16 @@ starts collecting refusals.
 
 `.github/workflows/release.yml` builds everything and publishes a GitHub release
 when a tag like `v0.2.0` is pushed. Started by hand from the Actions tab, it
-builds the same files and leaves them on the run without publishing.
+builds the same files and leaves them on the run without publishing. The version
+comes from the tag.
+
+```bash
+git tag v0.2.0
+```
+
+```bash
+git push origin v0.2.0
+```
 
 | File                                | For                                   |
 |-------------------------------------|---------------------------------------|
@@ -795,7 +804,7 @@ keytool -genkeypair -v -keystore xplay.jks -alias xplay -keyalg RSA -keysize 409
 
 Then add four repository secrets: `ANDROID_KEYSTORE_BASE64` (the file, in
 base64), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
-`ANDROID_KEY_PASSWORD`. A tagged release refuses to build without them. For
+`ANDROID_KEY_PASSWORD`. Without them a release is published for Windows alone. For
 local builds the same goes in `app/android/key.properties` (`storeFile`,
 `storePassword`, `keyAlias`, `keyPassword`); without that file they are signed
 with the debug key.

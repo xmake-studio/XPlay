@@ -10,6 +10,7 @@ import 'package:xplay_core/xplay_core.dart';
 import '../core/app_log.dart';
 import 'http_json.dart';
 import 'source_models.dart';
+import 'spotify_source.dart';
 
 /// One song as Spotify's own library endpoint reports it.
 ///
@@ -21,12 +22,17 @@ import 'source_models.dart';
 class SpotifySavedTrack {
   const SpotifySavedTrack({
     required this.track,
-    required this.addedAt,
+    this.addedAt,
     this.position = 0,
   });
 
   final SourceTrack track;
-  final DateTime addedAt;
+
+  /// Null when whatever listed the song did not say.
+  final DateTime? addedAt;
+
+  /// [track] carrying [addedAt], for the import.
+  SourceTrack get dated => track.withAddedAt(addedAt);
 
   /// Where the song sits in the list, first at zero.
   ///
@@ -367,9 +373,7 @@ class SpotifyAccount {
             ? int.tryParse(released.substring(0, 4))
             : null,
       ),
-      addedAt:
-          DateTime.tryParse(item['added_at'] as String? ?? '')?.toUtc() ??
-              DateTime.now().toUtc(),
+      addedAt: spotifyDate(item['added_at']),
       position: position,
     );
   }

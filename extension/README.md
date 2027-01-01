@@ -36,6 +36,10 @@ extension does not touch it. The button reads which songs a page holds — names
 artists, lengths — and XPlay finds each on a source that does offer it, as it
 does for a pasted Spotify link.
 
+On Spotify every row of a list has a small button of its own, shown on hover, and
+so does the song playing. Rows with no song to send — local files, songs Spotify
+has removed — are skipped, and the button says how many.
+
 | Service | Where the list comes from |
 |---------|---------------------------|
 | Spotify | Its embed page, up to 100 songs. Longer and private playlists and Liked Songs are read by scrolling the page, so the tab has to stay in front. |
@@ -66,6 +70,7 @@ lowest picture quality while this happens, and put back where it was afterwards.
 |------|------|
 | `page.js` | Runs in the page. Collects the audio the player downloads, and drives the player to fetch the rest. |
 | `content.js` | Draws the button, and relays between the page and the worker. |
+| `spotify-page.js` | Keeps the exact dates songs were added, out of the lists Spotify's page downloads for itself. |
 | `services.js` | The button on the streaming services, and reading their lists. |
 | `background.js` | Pairs with XPlay, hands files over, and works through XPlay's queue in a background tab. |
 | `options.html` | Connection status, and the port under Advanced. |
@@ -88,6 +93,7 @@ whose button was pressed.
 | `POST /import` | A list of songs, or a Deezer link. |
 | `GET /jobs` | Videos the queue wants from the browser. Polled every 30 seconds. |
 | `POST /jobs/<id>/progress`, `/audio`, `/failed` | Working on one of them. |
+| `GET /searches`, `POST /searches/<id>` | YouTube searches refused to XPlay, answered from YouTube's results page. Signed out first; with your account only if that fails. |
 
 ## Checking a change
 

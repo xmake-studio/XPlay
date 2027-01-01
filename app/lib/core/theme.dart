@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -166,6 +168,46 @@ class XPalette extends ThemeExtension<XPalette> {
         info: info ?? this.info,
       );
 
+  /// This palette with its accent taken from [seed], the colour the user picked
+  /// for the whole system.
+  ///
+  /// The hue and saturation are kept and only the lightness moves, just far
+  /// enough to stay legible: a system accent is chosen to look good on a
+  /// taskbar, and can be anything from near-black to pale yellow. On dark it is
+  /// lightened until it reads against the surfaces, on light darkened.
+  XPalette withAccent(Color seed) {
+    final hsl = HSLColor.fromColor(seed.withValues(alpha: 1));
+    Color at(double lightness) =>
+        hsl.withLightness(lightness.clamp(0.0, 1.0)).toColor();
+
+    bool legible(Color color) =>
+        contrast(color, background) >= 4.5 &&
+        contrast(color, surfaceRaised) >= 4.5 &&
+        contrast(color, textOnAccent) >= 4.5;
+
+    var lightness = hsl.lightness;
+    while (!legible(at(lightness)) && (isDark ? lightness < 1 : lightness > 0)) {
+      lightness += isDark ? 0.01 : -0.01;
+    }
+    final accent = at(lightness);
+    return copyWith(
+      accent: accent,
+      // Drawn as a fill, not read: as vivid as the theme allows.
+      accentBright: at(
+        isDark ? math.min(lightness + 0.12, 0.92) : math.max(lightness, 0.5),
+      ),
+      accentDim: at(isDark ? lightness * 0.7 : (lightness + 0.5) / 2),
+      accentWash: accent.withValues(alpha: 0x1F / 0xFF),
+    );
+  }
+
+  /// WCAG contrast between two opaque colours, 1 to 21.
+  static double contrast(Color a, Color b) {
+    final la = a.computeLuminance();
+    final lb = b.computeLuminance();
+    return (math.max(la, lb) + 0.05) / (math.min(la, lb) + 0.05);
+  }
+
   /// Switches outright at the halfway point rather than blending.
   ///
   /// The app runs with animations disabled, so a theme change is a single
@@ -287,9 +329,13 @@ abstract final class XTheme {
     },
   );
 
-  static ThemeData dark() => build(XPalette.dark);
+  /// [accent] replaces XPlay's own orange; see [XPalette.withAccent].
+  static ThemeData dark({Color? accent}) => _with(XPalette.dark, accent);
 
-  static ThemeData light() => build(XPalette.light);
+  static ThemeData light({Color? accent}) => _with(XPalette.light, accent);
+
+  static ThemeData _with(XPalette palette, Color? accent) =>
+      build(accent == null ? palette : palette.withAccent(accent));
 
   /// Builds the whole theme from one palette.
   static ThemeData build(XPalette colors) {

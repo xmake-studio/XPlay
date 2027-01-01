@@ -30,6 +30,7 @@ import 'playback/media_kit_engine.dart';
 import 'playback/player_controller.dart';
 import 'sources/match_audit.dart';
 import 'sources/source_registry.dart';
+import 'sources/youtube_source.dart';
 import 'sync/lan_sync.dart';
 import 'sync/library_archive.dart';
 import 'sync/sync_service.dart';
@@ -311,6 +312,10 @@ class AppServices {
     );
     // The queue's way past an address YouTube refuses: the user's browser.
     downloadManager.browserFetcher = bridge;
+    // And the same for finding the video in the first place.
+    if (sources.audio case final YoutubeSource youtube) {
+      youtube.browser = bridge;
+    }
     sources.playbackSessions.suppressMint = () => bridge.available;
     // Deliberately not awaited into the critical path beyond the bind itself:
     // it never throws, and a port already taken must not delay the first frame.

@@ -73,7 +73,10 @@ abstract final class TitleParser {
 
     // Quoted form: Artist "Track Name"
     final quoted = _quoted.firstMatch(working);
-    if (quoted != null) {
+    // Not when the quote sits inside a bracket that opened before it: in
+    // `Song (From "Some Film")` the quoted part is where the song is from, and
+    // reading it as the title files the song's own name as the artist.
+    if (quoted != null && !_hasOpenBracket(quoted.group(1) ?? '')) {
       final artist = _withoutFeaturing(quoted.group(1) ?? '');
       final title = _withoutFeaturing(quoted.group(2) ?? '');
       if (artist.$1.isNotEmpty && title.$1.isNotEmpty) {
@@ -186,6 +189,9 @@ abstract final class TitleParser {
     }
     return null;
   }
+
+  static bool _hasOpenBracket(String text) =>
+      text.lastIndexOf(RegExp(r'[(\[]')) > text.lastIndexOf(RegExp(r'[)\]]'));
 
   static String? _topicChannelArtist(String? uploader) {
     if (uploader == null) return null;

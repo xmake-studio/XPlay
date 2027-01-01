@@ -681,6 +681,54 @@ void main() {
     });
   });
 
+  group('a search for the queue', () {
+    Future<String> listedSearch() async {
+      for (var i = 0; i < 20; i++) {
+        final (_, listed) = await send('GET', '/searches');
+        final searches = listed['searches']! as List<Object?>;
+        if (searches.isNotEmpty) {
+          final search = searches.single! as Map<String, Object?>;
+          expect(search['query'], 'Artist Song');
+          return search['id']! as String;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      fail('the search was never listed');
+    }
+
+    test('is offered only to an extension that asks for searches', () async {
+      await send('GET', '/jobs');
+      expect(bridge.available, isTrue);
+      expect(bridge.searchAvailable, isFalse, reason: 'an older copy');
+      await send('GET', '/searches');
+      expect(bridge.searchAvailable, isTrue);
+    });
+
+    test('hands back what the browser found', () async {
+      final found = bridge.searchYoutube('Artist Song');
+      final id = await listedSearch();
+      await send('POST', '/searches/$id', json: {
+        'videos': [
+          {'videoId': 'dQw4w9WgXcQ'},
+        ],
+      });
+      expect((await found).single['videoId'], 'dQw4w9WgXcQ');
+      final (_, listed) = await send('GET', '/searches');
+      expect(listed['searches'], isEmpty);
+    });
+
+    test('fails with the reason the browser gave', () async {
+      final found = expectLater(
+        bridge.searchYoutube('Artist Song'),
+        throwsA(isA<SourceFailure>()
+            .having((f) => f.message, 'message', contains('no results page'))),
+      );
+      final id = await listedSearch();
+      await send('POST', '/searches/$id', json: {'message': 'no results page'});
+      await found;
+    });
+  });
+
   group('a list from a streaming service', () {
     Map<String, Object?> list(List<String> ids, {bool collection = true}) => {
           'service': 'spotify',
@@ -745,6 +793,28 @@ void main() {
         env.library.playlistTracks(Playlist.likedId).map((t) => t.title),
         ['Newer', 'Older'],
       );
+    });
+
+    test('Liked Songs already in the library are starred, not added again',
+        () async {
+      // One known by its Spotify id, one only by name, filed without its guest.
+      await send('POST', '/import', json: list(['known'], collection: false));
+      env.addTrack(id: 'by-name', title: 'Duet', artist: 'Main');
+      final liked = {
+        'liked': true,
+        'tracks': [
+          {'id': 'known', 'position': 1, 'title': 'Song known', 'artists': ['Main']},
+          {'id': 'x', 'position': 2, 'title': 'Duet (feat. Guest)', 'artists': ['Main', 'Guest']},
+          {'id': 'new', 'position': 3, 'title': 'New', 'artists': ['Main']},
+        ],
+      };
+      final (_, first) = await send('POST', '/import', json: liked);
+      expect(first['added'], 1);
+      expect(env.tracks.all(), hasLength(3));
+      expect(env.library.playlistTracks(Playlist.likedId), hasLength(3));
+      final (_, second) = await send('POST', '/import', json: liked);
+      expect(second['added'], 0);
+      expect(env.tracks.all(), hasLength(3));
     });
 
     test('an unknown service, an empty page and another link are refused',

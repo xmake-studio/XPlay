@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/features/settings/settings_screen.dart';
 import 'package:xplay/data/db/lan_store.dart';
 import 'package:xplay/sync/lan_discovery.dart';
 import 'package:xplay/sync/lan_pairing.dart';
@@ -74,7 +75,7 @@ void main() {
     });
 
     await pumpApp(tester, desk);
-    await goToSection(tester, AppSection.settings);
+    await goToSettings(tester, SettingsCategory.sync);
     final row = find.byKey(const ValueKey('lan-nearby-phone'));
     await tester.scrollUntilVisible(row, 300,
         scrollable: find
@@ -121,6 +122,8 @@ void main() {
     expect(deskSync.pairingOffer, isNull);
 
     await tester.pumpWidget(const SizedBox());
+    // Past the delay settings are saved after.
+    await tester.pump(const Duration(seconds: 1));
     await tester.runAsync(() async {
       phoneSync.dispose();
       deskSync.dispose();

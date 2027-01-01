@@ -70,28 +70,51 @@
     };
   };
 
-  /** One visible row of Spotify's track list. */
+  /** The track id in a Spotify address, whichever of its forms it takes. */
+  const trackIdIn = (href) => (/\btrack[/:]([A-Za-z0-9]{22})/.exec(decodeURIComponent(href || '')) || [])[1] || null;
+
+  const linksIn = (element) => [...element.querySelectorAll('a[href]')].map((a) => a.getAttribute('href'));
+
+  /**
+   * Where a row stands in its list. Taken from the grid rather than the "#"
+   * column, which shows an animation in place of the number for the song that
+   * is playing.
+   */
+  const rowPosition = (row) => Number(row.closest('[aria-rowindex]')?.getAttribute('aria-rowindex')) - 1;
+
+  /** One visible row of Spotify's track list, or null for one without a song. */
   const readRow = (row) => {
     const cells = [...row.querySelectorAll('[role="gridcell"]')];
-    const id = (row.querySelector('a[href*="/track/"]')?.getAttribute('href').match(/track\/([A-Za-z0-9]+)/) || [])[1];
-    const position = parseInt(cells[0]?.innerText, 10);
-    if (!id || !Number.isFinite(position) || cells.length < 3) return null;
+    const id = linksIn(row).map(trackIdIn).find(Boolean);
+    const position = rowPosition(row);
+    if (!id || !(position > 0) || cells.length < 2) return null;
     const lines = cells[1].innerText.split('\n').map((line) => line.trim()).filter(Boolean);
-    const artists = [...cells[1].querySelectorAll('a[href*="/artist/"]')].map((a) => a.innerText.trim());
+    if (!lines.length) return null;
+    // From the whole row: the compact view gives artists a column of their own.
+    const artists = [...row.querySelectorAll('a[href*="/artist/"]')].map((a) => a.innerText.trim()).filter(Boolean);
     return {
       id,
       position,
-      title: lines[0] || '',
-      artists: artists.length ? artists : splitArtists(lines[lines.length - 1]),
-      album: cells[2].querySelector('a[href*="/album/"]')?.innerText.trim() || null,
-      durationMs: clockMs(cells[cells.length - 1].innerText),
+      title: lines[0],
+      artists: artists.length ? artists : splitArtists(lines.length > 1 ? lines[lines.length - 1] : ''),
+      album: row.querySelector('a[href*="/album/"]')?.innerText.trim() || null,
+      // The column before the length, when the list has one for dates.
+      shown: cells.length >= 5 ? cells[cells.length - 2].innerText.trim() : null,
+      durationMs: clockMs((/(?:\d+:)?\d{1,2}:\d{2}(?!.*\d:\d{2})/s.exec(cells[cells.length - 1].innerText) || [])[0]),
       url: `https://open.spotify.com/track/${id}`,
     };
   };
 
   /**
+   * How many rows may stay unread before a list counts as badly read: local
+   * files and songs Spotify has removed are rows with nothing to send.
+   */
+  const allowedGaps = (total) => Math.max(5, Math.ceil(total * 0.03));
+
+  /**
    * Reads the whole list by scrolling through it: only the rows on screen exist
-   * in the page. Puts the page back where it was.
+   * in the page. Puts the page back where it was. Returns the songs in order
+   * and how many rows held none.
    */
   const scrollList = async (progress) => {
     const grid = document.querySelector('[data-testid="playlist-tracklist"], main [role="grid"][aria-rowcount]');
@@ -100,40 +123,132 @@
     while (scroller && !(/auto|scroll/.test(getComputedStyle(scroller).overflowY) && scroller.scrollHeight > scroller.clientHeight + 8)) {
       scroller = scroller.parentElement;
     }
-    // The header row is counted too. -1 means Spotify does not know yet.
-    const total = Number(grid.getAttribute('aria-rowcount')) - 1;
     const rows = new Map();
+    // The header row is counted too, and -1 means Spotify does not know yet.
+    const total = () => Math.max(Number(grid.getAttribute('aria-rowcount')) - 1 || 0, ...rows.keys(), 0);
+    let rowHeight = 56;
     const collect = () => {
       for (const element of grid.querySelectorAll('[data-testid="tracklist-row"]')) {
+        rowHeight = element.offsetHeight || rowHeight;
         const row = readRow(element);
         if (row) rows.set(row.position, row);
       }
-      progress(rows.size, total);
+      progress(rows.size, total());
     };
     collect();
-    if (scroller) {
+    if (scroller && rows.size < total()) {
       const before = scroller.scrollTop;
-      scroller.scrollTop = 0;
-      let lastNew = Date.now();
-      let size = 0;
-      while (Date.now() - lastNew < 6000 && !(total > 0 && rows.size >= total)) {
-        await sleep(120);
-        collect();
-        if (rows.size > size) lastNew = Date.now();
-        size = rows.size;
-        const end = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
-        const last = Math.max(0, ...rows.keys());
-        // A gap means a screenful was passed before it was drawn.
-        if (end && rows.size < last) scroller.scrollTop = 0;
-        else if (!end) scroller.scrollTop += Math.round(scroller.clientHeight * 0.6);
+      try {
+        scroller.scrollTop = 0;
+        let lastNew = Date.now();
+        while (rows.size < total()) {
+          await sleep(120);
+          const size = rows.size;
+          collect();
+          if (rows.size > size) lastNew = Date.now();
+          const end = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4;
+          if (Date.now() - lastNew > (end ? 1500 : 6000)) break;
+          if (!end) scroller.scrollTop += Math.round(scroller.clientHeight * 0.6);
+        }
+        // Then straight to each row that was passed before it was drawn.
+        const missing = [];
+        for (let position = 1; position <= total(); position++) if (!rows.has(position)) missing.push(position);
+        if (missing.length <= allowedGaps(total())) {
+          for (const position of missing) {
+            const top = grid.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+            scroller.scrollTop = top + position * rowHeight - scroller.clientHeight / 2;
+            for (let i = 0; i < 8 && !rows.has(position); i++) {
+              await sleep(120);
+              collect();
+            }
+          }
+        }
+      } finally {
+        scroller.scrollTop = before;
       }
-      scroller.scrollTop = before;
     }
-    if (total > 0 && rows.size < total) {
-      throw new Error(`Read only ${rows.size} of ${total} songs. Keep this tab in front and try again.`);
+    const unread = total() - rows.size;
+    if (unread > allowedGaps(total())) {
+      throw new Error(`Read only ${rows.size} of ${total()} songs. Keep this tab in front and try again.`);
     }
-    return [...rows.values()].sort((a, b) => a.position - b.position);
+    return { unread, tracks: [...rows.values()].sort((a, b) => a.position - b.position) };
   };
+
+  /**
+   * Reads the "Date added" column as [lang] writes it: `29 Nov 2026`,
+   * `Nov 29, 2026`, `3 days ago`. Gives an ISO date, or null.
+   */
+  const shownDates = (lang, now) => {
+    const plain = (text) => text.toLowerCase().replace(/[\u00a0\u202f]/g, ' ').replace(/[.,]/g, '').trim();
+    const ago = new Map();
+    const months = [];
+    try {
+      for (const numeric of ['always', 'auto']) {
+        const format = new Intl.RelativeTimeFormat(lang, { numeric });
+        for (const [unit, most, ms] of [['second', 59, 1e3], ['minute', 59, 6e4], ['hour', 23, 36e5], ['day', 31, 864e5], ['week', 5, 6048e5]]) {
+          for (let n = 1; n <= most; n++) ago.set(plain(format.format(-n, unit)), n * ms);
+        }
+      }
+      for (const month of ['long', 'short']) {
+        const format = new Intl.DateTimeFormat(lang, { day: 'numeric', month, year: 'numeric', timeZone: 'UTC' });
+        for (let m = 0; m < 12; m++) {
+          const part = format.formatToParts(Date.UTC(2020, m, 15)).find((p) => p.type === 'month');
+          months.push([plain(part.value), m]);
+        }
+      }
+    } catch {
+      return () => null;
+    }
+    months.sort((a, b) => b[0].length - a[0].length);
+    return (text) => {
+      if (!text) return null;
+      const said = plain(text);
+      if (ago.has(said)) return new Date(now.getTime() - ago.get(said)).toISOString();
+      const year = (/\b(20\d\d)\b/.exec(said) || [])[1];
+      const rest = said.replace(year || '', ' ');
+      const day = Number((/\d{1,2}/.exec(rest) || [])[0]);
+      const month = months.find(([name]) => rest.includes(name));
+      if (!year || !month || !(day >= 1 && day <= 31)) return null;
+      return new Date(Date.UTC(Number(year), month[1], day, 12)).toISOString();
+    };
+  };
+
+  /** When each song was added to [list], by song id, as far as the page has loaded it. */
+  const knownDates = (list, ids) => {
+    let found = [];
+    const take = (event) => {
+      found = JSON.parse(event.detail);
+    };
+    document.addEventListener('xplay-dates', take);
+    document.dispatchEvent(new CustomEvent('xplay-dates-wanted', { detail: JSON.stringify({ list, ids }) }));
+    document.removeEventListener('xplay-dates', take);
+    return new Map(found);
+  };
+
+  const withDates = (tracks, list) => {
+    const dates = knownDates(list, tracks.map((track) => track.id));
+    return tracks.map((track) => (dates.has(track.id) ? { ...track, addedAt: dates.get(track.id) } : track));
+  };
+
+  /** [tracks] dated, giving answers still on their way a moment to arrive. */
+  const dated = async (tracks, list) => {
+    let result = withDates(tracks, list);
+    for (let i = 0; i < 10 && result.some((track) => !track.addedAt); i++) {
+      await sleep(200);
+      result = withDates(tracks, list);
+    }
+    // What is left goes by the column on the page: right to the day, or to the
+    // week for "3 weeks ago".
+    const read = shownDates(document.documentElement.lang || 'en', new Date());
+    return result.map(({ shown, ...track }) => {
+      const addedAt = track.addedAt || read(shown);
+      return addedAt ? { ...track, addedAt } : track;
+    });
+  };
+
+  /** Whether the page shows its list sorted by something, not in its own order. */
+  const isSorted = () =>
+    [...document.querySelectorAll('[role="columnheader"][aria-sort]')].some((header) => header.getAttribute('aria-sort') !== 'none');
 
   /** The most songs Spotify's embed page lists. */
   const EMBED_LIMIT = 100;
@@ -146,16 +261,28 @@
     },
     async read({ kind, id }, progress) {
       if (kind === 'liked') {
-        return { service: 'spotify', liked: true, tracks: await scrollList(progress) };
+        const { tracks, unread } = await scrollList(progress);
+        return { service: 'spotify', liked: true, tracks: await dated(tracks, 'liked'), unread };
       }
       const url = `https://open.spotify.com/${kind}/${id}`;
       const response = await fetch(`/embed/${kind}/${id}`, { credentials: 'omit' });
       const entity = response.ok ? readEmbed(await response.text()) : null;
       const list = entity && fromEmbed(entity, kind, id, url);
-      if (list && list.tracks.length && (kind === 'track' || list.tracks.length < EMBED_LIMIT)) return list;
+      if (list && list.tracks.length && (kind !== 'playlist' || list.tracks.length < EMBED_LIMIT)) {
+        if (kind !== 'playlist') return list;
+        let tracks = withDates(list.tracks, id);
+        if (tracks.some((track) => !track.addedAt)) {
+          // The embed page has no dates. Scrolling makes the page fetch them;
+          // the songs are known either way, so failing here costs only dates.
+          const seen = await scrollList(progress).catch(() => ({ tracks: [] }));
+          const shown = new Map(seen.tracks.map((track) => [track.id, track.shown]));
+          tracks = await dated(list.tracks.map((track) => ({ ...track, shown: shown.get(track.id) })), id);
+        }
+        return { ...list, tracks };
+      }
       if (kind === 'track') throw new Error('Spotify did not say what this track is.');
       // Private, or longer than the embed page goes: read it off the screen.
-      const tracks = await scrollList(progress);
+      const { tracks, unread } = await scrollList(progress);
       return {
         service: 'spotify',
         url,
@@ -163,7 +290,9 @@
         author: list ? list.author : null,
         artworkUrl: list ? list.artworkUrl : null,
         isCollection: true,
-        tracks,
+        sorted: isSorted(),
+        tracks: await dated(tracks, id),
+        unread,
       };
     },
   };
@@ -328,30 +457,146 @@
     liked: 'Liked Songs to XPlay',
   };
 
-  const save = async (button, target) => {
+  /**
+   * Reads [target] and hands it to XPlay, telling [show] how it goes: a state,
+   * a short label and a longer explanation.
+   */
+  const deliver = async (target, show) => {
+    show('working', 'Reading…');
+    try {
+      const { unread = 0, ...list } = await service.read(target, (done, total) =>
+        show('working', total > 0 ? `Reading ${done} of ${total}…` : `Reading ${done}…`),
+      );
+      if (list.tracks && !list.tracks.length) throw new Error('No songs were found on this page.');
+      show('working', 'Sending…');
+      const answer = await send({ type: 'xplay.import', list });
+      if (!answer.ok && (answer.reason === 'unpaired' || answer.reason === 'pending')) {
+        show('connect', 'Connect XPlay', answer.message);
+        return;
+      }
+      if (!answer.ok) throw new Error(answer.message);
+      const undated = (list.tracks || []).filter((track) => !track.addedAt).length;
+      const dateless =
+        service === spotify && target.kind !== 'track' && target.kind !== 'album' && undated
+          ? `No date for ${undated} of ${list.tracks.length} songs: reload the page and send the list again.`
+          : '';
+      const skipped = unread ? `${unread} row${unread === 1 ? '' : 's'} skipped: a local file or a song Spotify removed.` : '';
+      show(
+        'done',
+        (answer.added ? `${answer.added} added to XPlay` : answer.dated ? 'Updated in XPlay' : 'Already in XPlay') + (unread ? `, ${unread} skipped` : ''),
+        [answer.summary, skipped, dateless].filter(Boolean).join('. '),
+      );
+    } catch (error) {
+      console.error('[XPlay]', error);
+      const message = String((error && error.message) || error);
+      show('error', message.length > 80 ? 'Failed' : message, message);
+    }
+  };
+
+  const save = (button, target) => {
     if (button.dataset.state === 'connect') {
       send({ type: 'xplay.openOptions' });
       return;
     }
-    setState(button, 'working', 'Reading…');
-    try {
-      const list = await service.read(target, (done, total) =>
-        setState(button, 'working', total > 0 ? `Reading ${done} of ${total}…` : `Reading ${done}…`),
-      );
-      if (list.tracks && !list.tracks.length) throw new Error('No songs were found on this page.');
-      setState(button, 'working', 'Sending…');
-      const answer = await send({ type: 'xplay.import', list });
-      if (!answer.ok && (answer.reason === 'unpaired' || answer.reason === 'pending')) {
-        setState(button, 'connect', 'Connect XPlay', answer.message);
+    deliver(target, (state, label, title) => setState(button, state, label, title));
+  };
+
+  // --------------------------------------------- one song at a time, on Spotify
+
+  const TRACK_BUTTON = 'xplay-track-button';
+
+  const setTrackState = (button, state, title) => {
+    button.dataset.state = state;
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    button.disabled = state === 'working';
+  };
+
+  const IDLE_TITLE = 'Save this track to XPlay';
+
+  /** A small button that saves whichever track [findId] finds when pressed. */
+  const makeTrackButton = (findId) => {
+    const button = document.createElement('button');
+    button.className = TRACK_BUTTON;
+    button.type = 'button';
+    button.innerHTML = ICON;
+    setTrackState(button, 'idle', IDLE_TITLE);
+    button.addEventListener('click', async (event) => {
+      // A click on a row selects it, and a double click plays it.
+      event.preventDefault();
+      event.stopPropagation();
+      if (button.dataset.state === 'connect') {
+        send({ type: 'xplay.openOptions' });
         return;
       }
-      if (!answer.ok) throw new Error(answer.message);
-      setState(button, 'done', answer.added ? `${answer.added} added to XPlay` : 'Already in XPlay', answer.summary);
-    } catch (error) {
-      console.error('[XPlay]', error);
-      const message = String((error && error.message) || error);
-      setState(button, 'error', message.length > 80 ? 'Failed' : message, message);
+      setTrackState(button, 'working', 'Reading…');
+      const id = await findId().catch(() => null);
+      if (!id) {
+        setTrackState(button, 'error', 'Spotify does not say which track this is. Open its page and save it from there.');
+        return;
+      }
+      button.dataset.track = id;
+      await deliver({ kind: 'track', id }, (state, label, title) => {
+        // Spotify reuses the element for other songs while this one is sent.
+        if (button.dataset.track === id) setTrackState(button, state, title || label);
+      });
+    });
+    button.addEventListener('dblclick', (event) => event.stopPropagation());
+    return button;
+  };
+
+  /** Puts [button]'s state back once the element it sits in shows another song. */
+  const follow = (button, key) => {
+    if (button.dataset.key === key) return;
+    button.dataset.key = key;
+    delete button.dataset.track;
+    setTrackState(button, 'idle', IDLE_TITLE);
+  };
+
+  /** The id of the song in Spotify's player bar. */
+  const playingId = async (widget) => {
+    const links = linksIn(widget);
+    const direct = links.map(trackIdIn).find(Boolean);
+    if (direct) return direct;
+    // The title may link to the album instead; the album says which song it is.
+    const album = links.map((href) => (/\/album\/([A-Za-z0-9]{22})/.exec(href) || [])[1]).find(Boolean);
+    const title = widget.querySelector('[data-testid="context-item-info-title"]')?.innerText.trim();
+    if (!album || !title) return null;
+    const response = await fetch(`/embed/album/${album}`, { credentials: 'omit' });
+    const entity = response.ok ? readEmbed(await response.text()) : null;
+    return trackIdIn((entity?.trackList || []).find((entry) => entry.title.trim() === title)?.uri);
+  };
+
+  const placeTrackButtons = () => {
+    for (const row of document.querySelectorAll('[data-testid="tracklist-row"]')) {
+      const id = linksIn(row).map(trackIdIn).find(Boolean);
+      let button = row.querySelector(`.${TRACK_BUTTON}`);
+      if (!id) {
+        if (button) button.remove();
+        continue;
+      }
+      if (!button) {
+        const cells = row.querySelectorAll('[role="gridcell"]');
+        if (!cells.length) continue;
+        button = makeTrackButton(async () => linksIn(row).map(trackIdIn).find(Boolean));
+        cells[cells.length - 1].prepend(button);
+      }
+      follow(button, id);
     }
+
+    const widget = document.querySelector('[data-testid="now-playing-widget"]');
+    if (!widget) return;
+    let button = widget.querySelector(`.${TRACK_BUTTON}`);
+    if (!linksIn(widget).length) {
+      if (button) button.remove();
+      return;
+    }
+    if (!button) {
+      button = makeTrackButton(() => playingId(widget));
+      button.dataset.playing = '';
+      widget.append(button);
+    }
+    follow(button, linksIn(widget).join(' '));
   };
 
   const place = () => {
@@ -376,9 +621,13 @@
   };
 
   // All four change pages without loading one.
-  setInterval(place, 700);
-  place();
+  const refresh = () => {
+    place();
+    if (service === spotify) placeTrackButtons();
+  };
+  setInterval(refresh, 500);
+  refresh();
 
   // For tests run outside the browser.
-  globalThis.__xplayServices = { spotify, deezer, yandex, zvuk, readEmbed, clockMs };
+  globalThis.__xplayServices = { spotify, deezer, yandex, zvuk, readEmbed, clockMs, trackIdIn, shownDates };
 })();

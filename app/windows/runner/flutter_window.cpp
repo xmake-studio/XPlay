@@ -13,6 +13,29 @@ namespace {
 // Channel the app uses to tell the native frame what its theme resolved to.
 constexpr const char kWindowChannel[] = "xplay/window";
 
+// Channel the system's accent colour is read over. See SystemAccent in Dart.
+constexpr const char kAccentChannel[] = "xplay/accent";
+
+// The accent picked in Settings - Personalisation - Colours, as 0xAARRGGBB, or
+// null when Windows has not stored one.
+//
+// From the registry rather than DwmGetColorizationColor, which answers with the
+// colour blended for window frames and not the one the user chose.
+flutter::EncodableValue ReadAccent() {
+  DWORD abgr = 0;
+  DWORD size = sizeof(abgr);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
+                   L"AccentColor", RRF_RT_REG_DWORD, nullptr, &abgr,
+                   &size) != ERROR_SUCCESS) {
+    return flutter::EncodableValue();
+  }
+  const int64_t red = abgr & 0xFF;
+  const int64_t green = (abgr >> 8) & 0xFF;
+  const int64_t blue = (abgr >> 16) & 0xFF;
+  return flutter::EncodableValue(int64_t{0xFF000000} | (red << 16) |
+                                 (green << 8) | blue);
+}
+
 // The Flutter view's own window procedure, replaced by the one below.
 WNDPROC g_view_proc = nullptr;
 
@@ -101,6 +124,18 @@ bool FlutterWindow::OnCreate() {
         result->Success();
       });
 
+  accent_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kAccentChannel,
+          &flutter::StandardMethodCodec::GetInstance());
+  accent_channel_->SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() == "read") {
+      result->Success(ReadAccent());
+    } else {
+      result->NotImplemented();
+    }
+  });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -116,6 +151,7 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   // Before the engine: the channel holds its messenger.
   window_channel_ = nullptr;
+  accent_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -127,6 +163,13 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Before the plugins, which may claim the message. Windows sends it for a new
+  // accent and again while it fades in; the app ignores a colour it has.
+  if (message == WM_DWMCOLORIZATIONCOLORCHANGED && accent_channel_) {
+    accent_channel_->InvokeMethod(
+        "changed", std::make_unique<flutter::EncodableValue>(ReadAccent()));
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

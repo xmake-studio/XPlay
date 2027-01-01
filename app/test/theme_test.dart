@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:xplay/app.dart';
+import 'package:xplay/core/system_accent.dart';
 import 'package:xplay/core/theme.dart';
 import 'package:xplay/data/settings/app_settings.dart';
 
@@ -157,6 +159,70 @@ void main() {
         expect(theme.colorScheme.primary, palette.accent);
       });
     }
+  });
+
+  group('the accent picked in Windows', () {
+    setUpTestEnv();
+
+    test('is legible in both themes, whatever was picked', () {
+      for (final seed in const [
+        Color(0xFF0099BC),
+        Color(0xFF000000),
+        Color(0xFFFFFFFF),
+        Color(0xFFFFFF00),
+        Color(0xFF0000FF),
+        Color(0xFF4C4A48),
+        Color(0xFFE81123),
+        Color(0xFF00FF7F),
+      ]) {
+        for (final base in [XPalette.dark, XPalette.light]) {
+          final palette = base.withAccent(seed);
+          final name = '$seed on ${base.brightness.name}';
+          for (final behind in [
+            palette.background,
+            palette.surface,
+            palette.surfaceRaised,
+            palette.textOnAccent,
+          ]) {
+            expect(_contrast(palette.accent, behind),
+                greaterThanOrEqualTo(4.5),
+                reason: name);
+          }
+        }
+      }
+    });
+
+    test('keeps its hue, and is left alone where it already reads', () {
+      const teal = Color(0xFF0099BC);
+      final hue = HSLColor.fromColor(teal).hue;
+      for (final base in [XPalette.dark, XPalette.light]) {
+        expect(HSLColor.fromColor(base.withAccent(teal).accent).hue,
+            closeTo(hue, 1.5));
+      }
+      expect(XPalette.dark.withAccent(teal).accent, teal);
+    });
+
+    testWidgets('is used, follows a change, and can be switched off',
+        (tester) async {
+      final env = testEnv;
+      final accent = SystemAccent()..value = const Color(0xFF0099BC);
+      await pumpApp(
+        tester,
+        env,
+        platformBrightness: Brightness.dark,
+        overrides: [systemAccentProvider.overrideWith((ref) => accent)],
+      );
+      expect(renderedPalette(tester).accent, const Color(0xFF0099BC));
+
+      accent.value = const Color(0xFF00CC6A);
+      await tester.pump();
+      expect(renderedPalette(tester).accent, const Color(0xFF00CC6A));
+
+      env.settings
+          .update((current) => current.copyWith(followSystemAccent: false));
+      await tester.pump();
+      expect(renderedPalette(tester).accent, XPalette.dark.accent);
+    });
   });
 
   group('motion stays off', () {

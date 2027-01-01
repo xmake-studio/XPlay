@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'core/system_accent.dart';
 import 'core/theme.dart';
 import 'data/settings/app_settings.dart';
 import 'providers.dart';
@@ -15,6 +16,7 @@ class XPlayApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final themeMode = ref.watch(themeModeProvider);
+    final accent = ref.watch(accentProvider);
 
     return MaterialApp(
       title: 'XPlay',
@@ -22,8 +24,8 @@ class XPlayApp extends ConsumerWidget {
       // Both palettes are supplied and the choice is left to [themeMode], so
       // "Match system" really does follow the OS: Flutter re-resolves this
       // whenever the platform brightness changes, with no restart.
-      theme: XTheme.light(),
-      darkTheme: XTheme.dark(),
+      theme: XTheme.light(accent: accent),
+      darkTheme: XTheme.dark(accent: accent),
       themeMode: themeMode,
       // A theme change is a cut, not a cross-fade. `MaterialApp` otherwise
       // interpolates every colour over 200 ms, which is both the largest
@@ -61,6 +63,17 @@ class XPlayApp extends ConsumerWidget {
     );
   }
 }
+
+/// The system's accent colour. Started in `main`, before the first frame.
+final systemAccentProvider =
+    ChangeNotifierProvider<SystemAccent>((ref) => SystemAccent());
+
+/// The accent to draw with, or null for XPlay's own.
+final accentProvider = Provider<Color?>((ref) {
+  final follow =
+      ref.watch(settingsProvider.select((s) => s.followSystemAccent));
+  return follow ? ref.watch(systemAccentProvider).value : null;
+});
 
 /// The stored theme preference, as Flutter's own enum.
 final themeModeProvider = Provider<ThemeMode>((ref) {

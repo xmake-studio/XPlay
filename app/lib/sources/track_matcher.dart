@@ -7,6 +7,7 @@ import '../core/app_log.dart';
 import '../core/ids.dart';
 import 'source_health.dart';
 import 'source_models.dart';
+import 'title_parser.dart';
 import 'track_source.dart';
 
 /// Waits until [provider] may be asked again, for a caller that is pacing
@@ -406,7 +407,8 @@ class TrackMatcher {
     // A title that says "remix" is asking for one, whatever the library's
     // variant column holds — see the same reasoning in [scoreCandidate].
     final saysVariant = !candidate.variant.isOriginal &&
-        wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm));
+        (candidate.variant == TitleParser.detectVariant(track.title) ||
+            wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm)));
     // And a cover by the artist we asked for is their recording of this song,
     // which is the version an original was asking for.
     final coverByWantedArtist = track.variant.isOriginal &&
@@ -482,6 +484,13 @@ class TrackMatcher {
     return best;
   }
 
+  /// How many results of each search are scored.
+  ///
+  /// A full page, which is what the sources send back whatever is asked for.
+  /// Read only eight deep, an artist's own "(Slowed)" release was missed
+  /// behind a screenful of more popular re-uploads of it.
+  static const int _searchDepth = 20;
+
   /// Runs one search, turning a refusal into a value rather than a throw.
   ///
   /// [Future.wait] abandons the whole batch on the first error, and abandoning
@@ -492,7 +501,7 @@ class TrackMatcher {
       // Inside the try: a pacer that throws is a refusal like any other, and
       // must not escape past the [Future.wait] this runs under.
       await _pace?.call(source.key);
-      final results = await source.search(query, limit: 8);
+      final results = await source.search(query, limit: _searchDepth);
       _health?.noteSuccess(source.key);
       return _Answer(source: source, results: results);
     } on XPlayFailure catch (failure) {
@@ -508,11 +517,105 @@ class TrackMatcher {
   /// Search strings to try, most specific first.
   static List<String> _queriesFor(Track track) {
     final variantTerm = track.variant.isOriginal ? '' : ' ${track.variant.searchTerm}';
+    final exact = '${track.artist} ${track.title}$variantTerm';
+    final plain = '${track.artist} ${_plainTitle(track.title)}$variantTerm';
     return [
-      '${track.artist} ${track.title}$variantTerm',
+      exact,
+      // The same without the decoration Spotify adds. A search engine weighs
+      // `(From "Honkai: Star Rail")` as heavily as the song's own name.
+      if (plain != exact) plain,
       if (track.album != null) '${track.artist} ${track.title} ${track.album}',
       '${track.title}$variantTerm',
     ];
+  }
+
+  /// [title] as somebody would type it: no "from"/"feat."/"originally
+  /// performed by" brackets and no punctuation, but every version word kept.
+  static String _plainTitle(String title) {
+    final plain = title
+        .replaceAll(_creditBracket, ' ')
+        .replaceAll(RegExp(r'[()\[\]"“”]|\s[-–—]\s'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return plain.isEmpty ? title : plain;
+  }
+
+  static final RegExp _creditBracket = RegExp(
+    r'[(\[]\s*(?:from|feat\.?|ft\.?|originally performed)\s[^)\]]*[)\]]',
+    caseSensitive: false,
+  );
+
+  /// Versions that are the same recording played differently, where the
+  /// speed is the whole identity of the result.
+  static const Set<TrackVariant> _speedVariants = {
+    TrackVariant.slowed,
+    TrackVariant.spedUp,
+    TrackVariant.nightcore,
+  };
+
+  static final RegExp _heavyEdit =
+      RegExp(r'\b(?:super|ultra|extra|hyper)\b', caseSensitive: false);
+
+  /// Versions whose label says everything about which one it is.
+  ///
+  /// Not remixes, covers or live cuts: those have a remixer, a singer or a
+  /// venue in the label, and dropping it would make every remix of a song the
+  /// same remix.
+  static const Set<TrackVariant> _selfDescribing = {
+    ..._speedVariants,
+    TrackVariant.instrumental,
+    TrackVariant.acoustic,
+    TrackVariant.extended,
+  };
+
+  /// [title]'s key without a trailing version label: Spotify writes
+  /// `Diamond Veil - Slowed` where uploads write `Diamond Veil (Slowed)`, and
+  /// [Ids.matchKey] only drops the bracketed form.
+  static String _coreKey(String title) =>
+      Ids.plainKey(title.replaceFirst(_versionSuffix, ''));
+
+  static final RegExp _versionSuffix = RegExp(
+    r'\s[-–—]\s[^-–—]*\b(?:slowed|reverb|sped|speed|nightcore|instrumental'
+    r'|acoustic|extended)\b[^-–—]*$',
+    caseSensitive: false,
+  );
+
+  /// Whether two names are one name written differently: spaced differently
+  /// ("TommyMuzzic"), accented, or in the other alphabet.
+  static bool _sameName(String a, String b) {
+    final plainA = Ids.plainKey(a).replaceAll(' ', '');
+    final plainB = Ids.plainKey(b).replaceAll(' ', '');
+    if (plainA.isEmpty || plainB.isEmpty) return false;
+    if (plainA == plainB) return true;
+    return Ids.hasCyrillic(a) != Ids.hasCyrillic(b) &&
+        Ids.romanKey(a) == Ids.romanKey(b);
+  }
+
+  /// Whether [wanted], written in one alphabet, is named in [text] in the
+  /// other.
+  static bool _namedInOtherScript(String wanted, String text) {
+    if (Ids.hasCyrillic(wanted) == Ids.hasCyrillic(text)) return false;
+    final key = Ids.romanKey(wanted);
+    return key.length >= 5 && _containsPhrase(Ids.romanKey(text), key);
+  }
+
+  /// Whether the parser read `Song | Artist` as `Artist | Song`.
+  ///
+  /// The half it filed as the artist has to be the song, and the artist has
+  /// to be named in what is left — the other half or the channel.
+  static bool _isSwapped(SourceTrack candidate, String title, String artist) {
+    final song = Ids.plainKey(candidate.artist);
+    final wanted = Ids.plainKey(title);
+    final by = Ids.plainKey(artist);
+    if (song.length < 4 || wanted.length < 4 || by.length < 3) return false;
+    if (!_containsPhrase(song, wanted) && !wanted.startsWith('$song ')) {
+      return false;
+    }
+    return _containsPhrase(
+      '${_allWords(candidate.title)} '
+      '${Ids.plainKey(candidate.uploaderName ?? '')}',
+      by,
+    );
   }
 
   /// Scores how well [candidate] matches what we are looking for.
@@ -534,6 +637,17 @@ class TrackMatcher {
     final candidateArtist = Ids.matchKey(candidate.artist);
     final haystack = '$candidateTitle $candidateArtist '
         '${Ids.matchKey(candidate.uploaderName ?? '')}';
+
+    // The version the title itself asks for. An import leaves the variant
+    // column at "original" and carries `- Slowed` in the name.
+    final titleVariant = wantedVariant.isOriginal
+        ? TitleParser.detectVariant(title)
+        : wantedVariant;
+    final lengthGap = duration > Duration.zero &&
+            candidate.duration > Duration.zero
+        ? (candidate.duration.inSeconds - duration.inSeconds).abs()
+        : null;
+    final sameVersion = candidate.variant == titleVariant;
 
     var score = 0;
 
@@ -570,6 +684,23 @@ class TrackMatcher {
     } else {
       titleScore = (_wordOverlap(wantedTitle, candidateTitle) * 30).round();
     }
+    // Both names with the version label taken off, once the versions agree.
+    if (sameVersion && _selfDescribing.contains(titleVariant)) {
+      final core = _coreKey(title);
+      final offered = _coreKey(candidate.title);
+      if (core.isNotEmpty && core == offered) {
+        titleScore = math.max(titleScore, 45);
+      } else if (core.isNotEmpty && _containsPhrase(offered, core)) {
+        titleScore = math.max(titleScore, 30);
+      }
+    }
+    final plainWanted = Ids.plainKey(title);
+    if (plainWanted.isNotEmpty &&
+        plainWanted == Ids.plainKey(candidate.title)) {
+      titleScore = math.max(titleScore, 45);
+    }
+    final swapped = titleScore < 30 && _isSwapped(candidate, title, artist);
+    if (swapped) titleScore = 30;
     score += titleScore;
 
     // --- artist --------------------------------------------------------
@@ -578,9 +709,12 @@ class TrackMatcher {
       // Same trap as the title above: two names that reduced to nothing are
       // not the same name.
       artistScore = 0;
-    } else if (candidateArtist == wantedArtist) {
+    } else if (candidateArtist == wantedArtist ||
+        _sameName(candidate.artist, artist)) {
       artistScore = 30;
-    } else if (haystack.contains(wantedArtist)) {
+    } else if (swapped ||
+        haystack.contains(wantedArtist) ||
+        _namedInOtherScript(artist, haystack)) {
       artistScore = 22;
     } else {
       artistScore = (_wordOverlap(wantedArtist, candidateArtist) * 18).round();
@@ -684,7 +818,24 @@ class TrackMatcher {
     // sentence — while every upload of it is read as a remix, so the one
     // correct result was penalised for being what it was asked to be.
     final wantedSaysVariant = !candidate.variant.isOriginal &&
-        wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm));
+        (sameVersion ||
+            wantedTitle.contains(Ids.matchKey(candidate.variant.searchTerm)));
+
+    // "Extended" is a statement about length, so an upload that says it and is
+    // the length asked for is the recording asked for.
+    final extendedToSize = wantedVariant.isOriginal &&
+        titleVariant.isOriginal &&
+        candidate.variant == TrackVariant.extended &&
+        !approximateDuration &&
+        lengthGap != null &&
+        lengthGap <= 5;
+
+    // The title asks for a slowed, sped-up or instrumental cut and this is
+    // the plain song — the same downgrade as when the variant column asks.
+    final plainForVersion = wantedVariant.isOriginal &&
+        candidate.variant.isOriginal &&
+        (_speedVariants.contains(titleVariant) ||
+            titleVariant == TrackVariant.instrumental);
 
     // A cover credited to the artist that was asked for is that artist's
     // recording, not a downgrade of somebody else's.
@@ -716,8 +867,11 @@ class TrackMatcher {
     // Kept, because it caps the score once everything else has been added.
     var otherVersion = false;
 
-    if (candidate.variant == wantedVariant ||
+    if (plainForVersion) {
+      score -= 70;
+    } else if (candidate.variant == wantedVariant ||
         wantedSaysVariant ||
+        extendedToSize ||
         coverByWantedArtist) {
       score += 10;
     } else if (wantedVariant.isOriginal) {
@@ -840,10 +994,26 @@ class TrackMatcher {
       final lengthAgrees = duration > Duration.zero &&
           candidate.duration > Duration.zero &&
           candidate.duration.inSeconds == duration.inSeconds;
+      // One second is allowed where the version vouches as well: the same
+      // song *and* the same kind of speed edit, whose resulting length is
+      // arbitrary. A different edit landing within a second is a coincidence;
+      // two sources rounding one length differently is routine.
+      final sameSpeedEdit = sameVersion &&
+          _speedVariants.contains(titleVariant) &&
+          titleScore >= 45 &&
+          lengthGap != null &&
+          lengthGap <= 1;
 
-      if (!namedInFull || !lengthAgrees || _isStandIn(candidate, title)) {
+      if (!namedInFull || !(lengthAgrees || sameSpeedEdit)) {
         return math.min(score, acceptThreshold - 1);
       }
+    }
+
+    // A karaoke cut has the song's name, artist and length, so nothing above
+    // can refuse it. The artist counts as asking too: "Hit The Button Karaoke"
+    // is a request for one.
+    if (_isStandIn(candidate, '$title $artist')) {
+      return math.min(score, acceptThreshold - 1);
     }
 
     // --- nothing says this is the same song ------------------------------
@@ -877,6 +1047,16 @@ class TrackMatcher {
     // ranked, for someone choosing by hand; it is just not a guess the queue
     // makes on its own.
     if (otherVersion) return math.min(score, acceptThreshold - 1);
+
+    // Nor a speed edit of another degree. "Slowed" and "Super Slowed" share a
+    // title, an artist and a label; the length and that one word differ.
+    if (wantedVariant.isOriginal &&
+        _speedVariants.contains(titleVariant) &&
+        ((lengthGap != null && lengthGap > 12) ||
+            _heavyEdit.hasMatch(title) !=
+                _heavyEdit.hasMatch(candidate.title))) {
+      return math.min(score, acceptThreshold - 1);
+    }
 
     return score;
   }

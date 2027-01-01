@@ -98,6 +98,9 @@ class TrackDao {
         favorite_changed_at = excluded.favorite_changed_at,
         play_count = excluded.play_count,
         last_played_at = excluded.last_played_at,
+        -- Only ever earlier: an import can learn that a song was added long
+        -- before this library existed.
+        added_at = MIN(added_at, excluded.added_at),
         updated_at = excluded.updated_at,
         deleted = excluded.deleted,
         dirty = excluded.dirty
@@ -451,8 +454,11 @@ class TrackDao {
   void claimSource(String trackId, SourceRef source) {
     if (source.isLocal) return;
     _raw.execute(
-      'INSERT OR IGNORE INTO track_sources (provider, id, track_id) '
-      'VALUES (?, ?, ?)',
+      // Taken over from a track that has been deleted, which would otherwise
+      // keep the name for ever; never from one that is still here.
+      'INSERT INTO track_sources (provider, id, track_id) VALUES (?, ?, ?) '
+      'ON CONFLICT (provider, id) DO UPDATE SET track_id = excluded.track_id '
+      'WHERE track_id NOT IN (SELECT id FROM tracks WHERE deleted = 0)',
       [source.provider, source.id, trackId],
     );
   }

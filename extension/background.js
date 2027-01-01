@@ -1,6 +1,6 @@
 // The extension's worker: the only part that talks to XPlay.
 //
-// Three jobs.
+// Four jobs.
 //
 // Pairing. XPlay listens on loopback and refuses anything without its token.
 // The worker asks for the token itself, once: XPlay hands it straight to this
@@ -15,6 +15,10 @@
 // `/jobs`. This opens a background YouTube tab, has it collect the audio the
 // same way the button does, and hands the file over. One tab serves the whole
 // queue, one video after another, and closes when the queue is empty.
+
+// Searching for the queue. When YouTube refuses XPlay's searches too, they are
+// listed at `/searches`. This reads YouTube's results page and hands back the
+// videos on it; no tab is opened.
 
 const DEFAULT_PORT = 47713;
 
@@ -325,14 +329,96 @@ async function drain() {
   }
 }
 
+// ---------------------------------------------------------------- searching
+
+/** The videos in a YouTube results page, or null if it is not one. */
+function videosInResults(html) {
+  const start = html.search(/ytInitialData["'\]]*\s*=\s*\{/);
+  if (start < 0) return null;
+  const from = html.indexOf('{', start);
+  const end = html.indexOf(';</script>', from);
+  if (end < 0) return null;
+  const videos = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    const video = node.videoRenderer;
+    if (video && video.videoId) {
+      const { videoId, title, ownerText, shortBylineText, lengthText, viewCountText } = video;
+      videos.push({ videoId, title, ownerText, shortBylineText, lengthText, viewCountText });
+    }
+    for (const value of Object.values(node)) walk(value);
+  };
+  try {
+    walk(JSON.parse(html.slice(from, end)));
+  } catch {
+    return null;
+  }
+  return videos;
+}
+
+async function searchYoutube(query) {
+  const url = new URL('https://www.youtube.com/results');
+  url.searchParams.set('search_query', query);
+  url.searchParams.set('sp', 'EgIQAQ=='); // videos only
+  let problem = 'YouTube did not show any results.';
+  // Without the account first, which keeps the search out of its history.
+  for (const credentials of ['omit', 'include']) {
+    const response = await fetch(url, { credentials, signal: AbortSignal.timeout(15000) }).catch(() => null);
+    if (!response || !response.ok) {
+      problem = response ? `YouTube answered the search with ${response.status}.` : 'YouTube could not be reached.';
+      continue;
+    }
+    const videos = videosInResults(await response.text());
+    if (videos) return videos;
+  }
+  throw new Error(problem);
+}
+
+let searching = false;
+
+/** Answers XPlay's searches. Apart from [drain], so a download does not hold them up. */
+async function drainSearches() {
+  if (searching) return;
+  searching = true;
+  let lastAt = Date.now();
+  try {
+    while (draining || Date.now() - lastAt < 25 * 1000) {
+      let searches;
+      try {
+        searches = (await withApp((settings) => callApp('/searches', { settings }))).searches || [];
+      } catch {
+        return; // not running, or older than this
+      }
+      for (const { id, query } of searches) {
+        let json;
+        try {
+          json = { videos: await searchYoutube(query) };
+        } catch (error) {
+          json = { message: String((error && error.message) || error) };
+        }
+        await callApp(`/searches/${encodeURIComponent(id)}`, { method: 'POST', json }).catch(() => {});
+        lastAt = Date.now();
+      }
+      if (!searches.length) await sleep(1500);
+    }
+  } finally {
+    searching = false;
+  }
+}
+
+function lookForWork() {
+  drain();
+  drainSearches();
+}
+
 // The worker sleeps when idle; the alarm wakes it to look for work, and a
 // tab or the options page asking for anything wakes it too.
 chrome.alarms.create('xplay-jobs', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'xplay-jobs') drain();
+  if (alarm.name === 'xplay-jobs') lookForWork();
 });
-chrome.runtime.onStartup.addListener(() => drain());
-chrome.runtime.onInstalled.addListener(() => drain());
+chrome.runtime.onStartup.addListener(() => lookForWork());
+chrome.runtime.onInstalled.addListener(() => lookForWork());
 
 // ------------------------------------------------------------- tab requests
 
@@ -354,7 +440,7 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 
   switch (message.type) {
     case 'xplay.status':
-      drain();
+      lookForWork();
       return answer(async () => {
         const state = await withApp((settings) =>
           callApp('/library', { query: { videoId: message.videoId }, settings }),
@@ -407,7 +493,7 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
       });
 
     case 'xplay.tabReady':
-      drain();
+      lookForWork();
       return undefined;
 
     case 'xplay.connect':
@@ -415,7 +501,7 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
         if (message.port) await remember({ port: Number(message.port) || DEFAULT_PORT });
         const settings = await ensurePaired();
         const hello = await callApp('/hello', { settings });
-        drain();
+        lookForWork();
         return {
           ok: true,
           message: `Connected to XPlay on ${hello.device || 'this computer'}.`,
@@ -432,4 +518,4 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 
 // For tests run outside the browser.
-globalThis.__xplay = { describeFormat, AppError };
+globalThis.__xplay = { describeFormat, AppError, videosInResults, searchYoutube };

@@ -220,6 +220,51 @@ void main() {
       );
     });
 
+    test('a refusal is not final while the other source is only resting',
+        () async {
+      final env = await newTestEnv(
+        cooldownSteps: const [Duration(seconds: 30)],
+      );
+      addTearDown(env.dispose);
+
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'soundcloud', id: 'sc1'),
+      );
+      env.fallback.resolveFailures['sc1'] =
+          SourceFailure.noAudioStream(title: 'x');
+      env.audio.searchFailure = const RateLimitFailure(service: 'YouTube');
+
+      env.downloads.enqueue(track);
+      await env.waitFor(
+        () => env.downloads.attemptsFor(track.id).isNotEmpty,
+        describe: 'SoundCloud to refuse the bytes',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+
+      expect(
+        env.stateOf(track.id),
+        DownloadState.queued,
+        reason: 'YouTube was never asked, so there is no verdict yet',
+      );
+    });
+
+    test('a video recorded through yt-dlp is fetched without it', () async {
+      final env = await newTestEnv();
+      addTearDown(env.dispose);
+
+      final track = env.addTrack(
+        source: const SourceRef(provider: 'ytdlp', id: 'vid1'),
+      );
+      env.offerStream('vid1');
+
+      env.downloads.enqueue(track);
+      await env.waitForIdle();
+
+      expect(env.stateOf(track.id), DownloadState.completed);
+      expect(env.audio.resolveCalls, ['vid1']);
+      expect(env.audio.searchCalls, isEmpty);
+    });
+
     test('a row nobody will retry does not promise a retry', () async {
       final env = await newTestEnv();
       addTearDown(env.dispose);

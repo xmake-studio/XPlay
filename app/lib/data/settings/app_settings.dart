@@ -100,6 +100,7 @@ class AppSettings {
     this.verboseLogging = false,
     this.librarySort = TrackSort.recentlyAdded,
     this.themeMode = AppThemeMode.system,
+    this.followSystemAccent = true,
     this.syncServerUrl,
     this.syncUsername,
     this.syncToken,
@@ -161,6 +162,9 @@ class AppSettings {
 
   /// Light, dark, or whatever the OS is set to. Defaults to following the OS.
   final AppThemeMode themeMode;
+
+  /// Whether the accent is the one picked in Windows rather than XPlay's.
+  final bool followSystemAccent;
 
   final String? syncServerUrl;
   final String? syncUsername;
@@ -332,6 +336,7 @@ class AppSettings {
     bool? verboseLogging,
     TrackSort? librarySort,
     AppThemeMode? themeMode,
+    bool? followSystemAccent,
     Object? syncServerUrl = _unset,
     Object? syncUsername = _unset,
     Object? syncToken = _unset,
@@ -375,6 +380,7 @@ class AppSettings {
         verboseLogging: verboseLogging ?? this.verboseLogging,
         librarySort: librarySort ?? this.librarySort,
         themeMode: themeMode ?? this.themeMode,
+        followSystemAccent: followSystemAccent ?? this.followSystemAccent,
         syncServerUrl: syncServerUrl == _unset
             ? this.syncServerUrl
             : syncServerUrl as String?,
@@ -430,6 +436,7 @@ class AppSettings {
         'verboseLogging': verboseLogging,
         'librarySort': librarySort.name,
         'themeMode': themeMode.name,
+        'followSystemAccent': followSystemAccent,
         if (syncServerUrl != null) 'syncServerUrl': syncServerUrl,
         if (syncUsername != null) 'syncUsername': syncUsername,
         if (syncToken != null) 'syncToken': syncToken,
@@ -487,6 +494,7 @@ class AppSettings {
         verboseLogging: json['verboseLogging'] as bool? ?? false,
         librarySort: TrackSort.fromName(json['librarySort'] as String?),
         themeMode: AppThemeMode.fromName(json['themeMode'] as String?),
+        followSystemAccent: json['followSystemAccent'] as bool? ?? true,
         syncServerUrl: json['syncServerUrl'] as String?,
         syncUsername: json['syncUsername'] as String?,
         syncToken: json['syncToken'] as String?,

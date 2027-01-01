@@ -6,6 +6,7 @@ import 'package:xplay_core/xplay_core.dart';
 import '../core/app_log.dart';
 import '../sources/source_models.dart';
 import '../sources/spotify_account.dart';
+import '../sources/spotify_source.dart';
 
 /// Reads a Liked Songs list captured from the Spotify web player.
 ///
@@ -139,17 +140,8 @@ abstract final class SpotifyLikedList {
           milliseconds: (json['durationMs'] as num?)?.round() ?? 0,
         ),
       ),
-      addedAt: _date(json['addedAt'] ?? json['added_at']) ??
-          DateTime.now().toUtc(),
+      addedAt: spotifyDate(json['addedAt'] ?? json['added_at']),
       position: position,
     );
   }
-
-  /// Reads a date, accepting the ISO form the snippet writes.
-  ///
-  /// The page's own wording — "3 weeks ago", "26 Sept 2020" — is deliberately
-  /// not parsed here: it is localised, so a browser in another language would
-  /// silently produce nonsense dates. Order does not depend on it.
-  static DateTime? _date(Object? raw) =>
-      raw is String ? DateTime.tryParse(raw)?.toUtc() : null;
 }

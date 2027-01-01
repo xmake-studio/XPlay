@@ -229,7 +229,10 @@ class _LanSyncSectionState extends ConsumerState<LanSyncSection> {
               ),
 
           const SizedBox(height: XSpace.md),
-          Row(
+          Wrap(
+            spacing: XSpace.sm,
+            runSpacing: XSpace.sm,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               FilledButton.icon(
                 onPressed: !status.running || _busy || paired.isEmpty

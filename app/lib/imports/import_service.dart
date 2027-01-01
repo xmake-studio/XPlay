@@ -174,6 +174,8 @@ class ImportResult {
     required this.skipped,
     required this.queued,
     this.starred = 0,
+    this.dated = 0,
+    this.trackIds = const [],
     this.playlist,
   });
 
@@ -185,6 +187,12 @@ class ImportResult {
   /// Songs. Non-zero only for the liked half of a Spotify export.
   final int starred;
 
+  /// The library track each imported entry ended up as, in the list's order.
+  final List<String> trackIds;
+
+  /// How many tracks came with the date they were added at the source.
+  final int dated;
+
   final Playlist? playlist;
 
   String get summary {
@@ -193,6 +201,7 @@ class ImportResult {
       if (skipped > 0) '$skipped already in library',
       if (starred > 0) '$starred starred',
       if (queued > 0) '$queued queued for download',
+      if (added == 0 && dated > 0) 'dates updated',
     ];
     return parts.isEmpty ? 'Nothing to import' : parts.join(' · ');
   }
@@ -564,11 +573,18 @@ class ImportService {
     final isListOnly = source.ref.needsMatching ||
         _sources.audioSourceFor(source.ref.provider) == null;
     if (!isListOnly) return null;
-    return _library.trackByName(
-      title: source.title,
-      artist: source.artist,
-      variant: source.variant,
-    );
+    Track? named(String title) => _library.trackByName(
+          title: title,
+          artist: source.artist,
+          variant: source.variant,
+        );
+    // Some lists keep "(feat. …)" in the title, where the library, which files
+    // guests separately, does not.
+    final parsed = TitleParser.parse(source.title);
+    return named(source.title) ??
+        (parsed.featuring.isEmpty || parsed.artist != 'Unknown artist'
+            ? null
+            : named(parsed.title));
   }
 
   int _countExisting(List<SourceTrack> tracks) => tracks
@@ -617,6 +633,10 @@ class ImportService {
     /// A playlist the imported tracks are appended to, on top of any the
     /// import creates for itself.
     String? addToPlaylistId,
+
+    /// Whether the list is in the order its source keeps it in. A page sorted
+    /// by title is not, and must not reorder a playlist already here.
+    bool ordered = true,
   }) async {
     final incoming = only ?? preview.tracksFor(mode);
 
@@ -658,6 +678,25 @@ class ImportService {
     }
     if (created.isNotEmpty) _library.saveAll(created);
 
+    final dates = <String, DateTime>{
+      for (var i = 0; i < incoming.length; i++)
+        if (incoming[i].addedAt case final date?) tracks[i].id: date,
+    };
+    // A song already here was added when its source says, if that is earlier:
+    // a library imported in one evening otherwise all dates from that evening.
+    final redated = {
+      for (final track in tracks)
+        if (dates[track.id] case final date? when date.isBefore(track.addedAt))
+          track.id: date,
+    };
+    if (redated.isNotEmpty) {
+      _library.saveAll([
+        for (final MapEntry(:key, :value) in redated.entries)
+          if (_library.track(key) case final track?)
+            track.copyWith(addedAt: value),
+      ]);
+    }
+
     // Every track in the import, not only the new ones: a song already in the
     // library that turns up in Liked Songs is liked, whenever it arrived.
     //
@@ -686,10 +725,29 @@ class ImportService {
     // having come from a search box makes that request less valid.
     final shouldCreatePlaylist = createPlaylist && tracks.length > 1;
 
-    if (shouldCreatePlaylist) {
+    // A Spotify playlist imported again is the same playlist, whichever way it
+    // came the first time.
+    final again = createPlaylist && preview.origin == PlaylistOrigin.spotify
+        ? _spotifyPlaylist(
+            name: playlistName ?? preview.title,
+            url: preview.sourceUrl,
+            trackIds: {for (final track in tracks) track.id},
+          )
+        : null;
+
+    if (again != null) {
+      playlist = _library.refreshPlaylist(
+        again.id,
+        [for (final track in tracks) track.id],
+        dates: dates,
+        reorder: ordered && only == null,
+        sourceUrl: preview.sourceUrl,
+      );
+    } else if (shouldCreatePlaylist) {
       playlist = _library.createPlaylist(
         name: playlistName ?? preview.title,
         trackIds: [for (final track in tracks) track.id],
+        addedDates: dates,
         origin: mode.usesChapters ? PlaylistOrigin.chapters : preview.origin,
         sourceUrl: preview.sourceUrl,
         description: preview.author,
@@ -742,8 +800,46 @@ class ImportService {
       skipped: skipped,
       queued: queued,
       starred: starred.length,
+      dated: dates.length,
+      trackIds: [for (final track in tracks) track.id],
       playlist: playlist,
     );
+  }
+
+  /// The playlist here that [url] or, for one that never had an address,
+  /// [name] was imported into before.
+  ///
+  /// The account-data export gives playlists no address, so one imported from
+  /// it is known by its name alone. Of several by one name, the one holding
+  /// most of the same songs; an empty overlap is a different playlist that
+  /// happens to be called the same.
+  Playlist? _spotifyPlaylist({
+    required String name,
+    required String? url,
+    required Set<String> trackIds,
+  }) {
+    final imported = [
+      for (final playlist in _library.playlists())
+        if (!playlist.deleted && playlist.origin == PlaylistOrigin.spotify)
+          playlist,
+    ];
+    final address = url ?? '';
+    if (address.isNotEmpty) {
+      for (final playlist in imported) {
+        if (playlist.sourceUrl == address) return playlist;
+      }
+    }
+    int shared(Playlist playlist) =>
+        playlist.trackIds.where(trackIds.contains).length;
+    final wanted = Ids.fold(name.trim());
+    final named = [
+      for (final playlist in imported)
+        if (Ids.fold(playlist.name.trim()) == wanted &&
+            (address.isEmpty || (playlist.sourceUrl ?? '').isEmpty) &&
+            shared(playlist) > 0)
+          playlist,
+    ]..sort((a, b) => shared(b).compareTo(shared(a)));
+    return named.firstOrNull;
   }
 
   // ------------------------------------------------- from the browser's button
@@ -788,7 +884,8 @@ class ImportService {
     }
 
     final url = found.sourceUrl ?? '';
-    final existing = url.isEmpty
+    // Spotify's are recognised, and brought up to date, by [commit].
+    final existing = url.isEmpty || found.origin == PlaylistOrigin.spotify
         ? null
         : _library
             .playlists()
@@ -799,6 +896,7 @@ class ImportService {
       quality: quality,
       createPlaylist: isCollection && existing == null,
       addToPlaylistId: existing?.id,
+      ordered: request['sorted'] != true,
     );
   }
 
@@ -938,7 +1036,7 @@ class ImportService {
         title: Playlist.likedName,
         kind: LinkKind.spotifyPlaylist,
         origin: PlaylistOrigin.spotify,
-        tracks: [for (final entry in saved) entry.track],
+        tracks: [for (final entry in saved) entry.dated],
         alreadyInLibrary: _countExisting([
           for (final entry in saved) entry.track,
         ]),
@@ -949,12 +1047,18 @@ class ImportService {
       startDownloads: startDownloads,
     );
 
-    _library.setLikedOrder([
-      for (final entry in saved)
-        if (_library.trackBySource(entry.track.ref) case final track?) track.id,
-    ]);
+    final ids = result.trackIds;
+    final dates = {
+      for (var i = 0; i < saved.length; i++)
+        if (saved[i].addedAt case final date?) ids[i]: date,
+    };
+    _library.setLikedOrder(ids, dates: dates);
 
-    log.info(_tag, 'liked songs from the account: ${result.summary}, ordered');
+    log.info(
+      _tag,
+      'liked songs from the account: ${result.summary}, ordered, '
+      '${dates.length} of ${saved.length} dated',
+    );
     return result;
   }
 

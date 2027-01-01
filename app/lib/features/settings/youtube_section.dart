@@ -162,21 +162,22 @@ class _YoutubeSectionState extends ConsumerState<YoutubeSection> {
           SelectableText(path, style: Theme.of(context).textTheme.bodySmall),
         ],
         const SizedBox(height: XSpace.md),
-        Row(
+        Wrap(
+          spacing: XSpace.sm,
+          runSpacing: XSpace.sm,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             OutlinedButton.icon(
               onPressed: _busy ? null : _choose,
               icon: const Icon(Icons.cookie_outlined, size: 16),
               label: Text(path == null ? 'Choose cookies.txt' : 'Replace file'),
             ),
-            const SizedBox(width: XSpace.sm),
             if (status.isUsable)
               FilledButton.tonal(
                 onPressed: _busy ? null : _test,
                 child: Text(_busy ? 'Testing…' : 'Test'),
               ),
             if (path != null) ...[
-              const SizedBox(width: XSpace.sm),
               TextButton(
                 onPressed: _busy ? null : () => _apply(null),
                 child: const Text('Remove'),

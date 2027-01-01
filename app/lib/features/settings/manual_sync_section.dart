@@ -160,14 +160,16 @@ class _ManualSyncSectionState extends ConsumerState<ManualSyncSection> {
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const SizedBox(height: XSpace.md),
-          Row(
+          Wrap(
+            spacing: XSpace.sm,
+            runSpacing: XSpace.sm,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               FilledButton.icon(
                 onPressed: _busy ? null : _export,
                 icon: const Icon(Icons.archive_outlined, size: 17),
                 label: const Text('Export library'),
               ),
-              const SizedBox(width: XSpace.sm),
               OutlinedButton.icon(
                 onPressed: _busy ? null : _import,
                 icon: const Icon(Icons.unarchive_outlined, size: 17),

@@ -694,5 +694,15 @@ abstract final class Schema {
       )
       ''',
     ],
+    // v14: when each track was put in its playlist. Unknown for what is
+    // already there, except stars, which have carried their own date since v11.
+    [
+      'ALTER TABLE playlist_tracks ADD COLUMN added_at TEXT',
+      '''
+      UPDATE playlist_tracks SET added_at = (
+        SELECT favorite_changed_at FROM tracks WHERE id = track_id
+      ) WHERE playlist_id = 'liked-songs'
+      ''',
+    ],
   ];
 }

@@ -13,9 +13,12 @@
 
 .PARAMETER SkipBuild
     Copy the existing build instead of rebuilding.
+
+.PARAMETER Version
+    Version to stamp into the exe, like 0.2.0. The one in pubspec.yaml if left out.
 #>
 [CmdletBinding()]
-param([switch] $SkipBuild)
+param([switch] $SkipBuild, [string] $Version)
 
 $ErrorActionPreference = 'Stop'
 
@@ -50,7 +53,8 @@ if (-not $SkipBuild) {
     Write-Host '==> Building Windows release' -ForegroundColor Cyan
     Push-Location $appDir
     try {
-        & flutter build windows --release
+        $stamp = if ($Version) { @('--build-name', $Version) } else { @() }
+        & flutter build windows --release @stamp
         if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
     }
     finally { Pop-Location }

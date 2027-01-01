@@ -70,3 +70,54 @@
   color: #fff;
   background: #c5372c;
 }
+
+/* One song: in every row of Spotify's lists, and beside the song playing. In a
+   row it shows with the row's own controls, and stays while it has news. */
+.xplay-track-button {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin: 0 4px 0 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  color: #ffaa1d;
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.xplay-track-button[data-playing],
+.xplay-track-button:focus-visible,
+.xplay-track-button:not([data-state="idle"]),
+[data-testid="tracklist-row"]:hover .xplay-track-button {
+  opacity: 1;
+}
+
+.xplay-track-button[data-playing] {
+  margin: 0 0 0 8px;
+}
+
+.xplay-track-button:hover {
+  background: rgba(255, 170, 29, 0.2);
+}
+
+.xplay-track-button[data-state="working"] {
+  color: #1f1f1f;
+  background: #ffaa1d;
+  cursor: default;
+}
+
+.xplay-track-button[data-state="done"] {
+  color: #0d3b22;
+  background: #5bd08a;
+}
+
+.xplay-track-button[data-state="error"],
+.xplay-track-button[data-state="connect"] {
+  color: #fff;
+  background: #c5372c;
+}

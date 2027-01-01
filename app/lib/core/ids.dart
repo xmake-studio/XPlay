@@ -85,6 +85,71 @@ abstract final class Ids {
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
 
+  /// [matchKey] with Latin diacritics dropped: "Hai Phút Hơn" and the
+  /// "Hai Phut Hon" most uploads write become the same name.
+  static String plainKey(String input) {
+    final key = matchKey(input);
+    final out = StringBuffer();
+    for (final rune in key.runes) {
+      // Combining marks, for text that arrives decomposed.
+      if (rune >= 0x300 && rune <= 0x36F) continue;
+      final char = String.fromCharCode(rune);
+      out.write(_plainLetters[char] ?? char);
+    }
+    return out.toString();
+  }
+
+  static final Map<String, String> _plainLetters = {
+    for (final MapEntry(key: plain, value: marked) in const {
+      'a': 'àáâãäåāăąạảấầẩẫậắằẳẵặ',
+      'c': 'çćč',
+      'd': 'đď',
+      'e': 'èéêëēęěẹẻẽếềểễệ',
+      'g': 'ğ',
+      'i': 'ìíîïīıỉịĩ',
+      'l': 'ł',
+      'n': 'ñńň',
+      'o': 'òóôõöøōőơọỏốồổỗộớờởỡợ',
+      'r': 'ř',
+      's': 'śşšș',
+      't': 'ťțţ',
+      'u': 'ùúûüūůűưụủũứừửữự',
+      'y': 'ýÿỳỵỷỹ',
+      'z': 'źżž',
+    }.entries)
+      for (final char in marked.split('')) char: plain,
+  };
+
+  /// A spelling-independent form of a name for comparing one written in
+  /// Cyrillic with its transliteration: "Юлия Савичева" and "Yulia Savicheva"
+  /// give the same string.
+  ///
+  /// The soft letters are dropped rather than mapped, because that is where
+  /// the romanisation systems disagree — Yulia, Iuliia, Yuliya.
+  static String romanKey(String input) {
+    final out = StringBuffer();
+    for (final char in plainKey(input).split('')) {
+      out.write(_cyrillic[char] ?? char);
+    }
+    return out
+        .toString()
+        .replaceAll('x', 'ks')
+        .replaceAll(RegExp('[yj]'), '')
+        .replaceAllMapped(RegExp(r'(\p{L})\1+', unicode: true), (m) => m[1]!);
+  }
+
+  static bool hasCyrillic(String input) =>
+      RegExp(r'\p{Script=Cyrillic}', unicode: true).hasMatch(input);
+
+  static const Map<String, String> _cyrillic = {
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ж': 'zh',
+    'з': 'z', 'и': 'i', 'й': '', 'к': 'k', 'л': 'l', 'м': 'm', 'н': 'n',
+    'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u', 'ф': 'f',
+    'х': 'kh', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'shch', 'ъ': '',
+    'ы': '', 'ь': '', 'э': 'e', 'ю': 'u', 'я': 'a', 'і': 'i', 'ї': 'i',
+    'є': 'e', 'ґ': 'g', 'ў': 'u',
+  };
+
   /// Comparable form of [input], for holding text the user typed against text
   /// a provider or the database holds.
   ///

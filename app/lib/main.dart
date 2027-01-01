@@ -11,6 +11,7 @@ import 'package:xplay_core/xplay_core.dart';
 import 'app.dart';
 import 'app_services.dart';
 import 'core/app_log.dart';
+import 'core/system_accent.dart';
 import 'core/theme.dart';
 import 'playback/android_media_controls.dart';
 import 'providers.dart';
@@ -58,9 +59,14 @@ Future<void> main() async {
 
     final services =
         await AppServices.boot(platformMediaControls: androidControls);
+    final accent = SystemAccent();
+    await accent.start();
     runApp(
       ProviderScope(
-        overrides: [servicesProvider.overrideWithValue(services)],
+        overrides: [
+          servicesProvider.overrideWithValue(services),
+          systemAccentProvider.overrideWith((ref) => accent),
+        ],
         child: const XPlayApp(),
       ),
     );

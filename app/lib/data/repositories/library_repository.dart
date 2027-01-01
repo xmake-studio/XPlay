@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:xplay_core/xplay_core.dart';
 
 import '../../core/app_log.dart';
@@ -221,8 +222,11 @@ class LibraryRepository {
   ///
   /// See [PlaylistDao.setLikedOrder]. Reorders only: a track that is not
   /// starred is not starred by being listed here.
-  void setLikedOrder(Iterable<String> orderedTrackIds) =>
-      _playlists.setLikedOrder(orderedTrackIds);
+  void setLikedOrder(
+    Iterable<String> orderedTrackIds, {
+    Map<String, DateTime> dates = const {},
+  }) =>
+      _playlists.setLikedOrder(orderedTrackIds, dates: dates);
 
   /// Liked Songs, the app's own playlist. Never null: it is created by the
   /// migration that introduced it, so every library has one.
@@ -423,12 +427,14 @@ class LibraryRepository {
     String? sourceUrl,
     String? description,
     String? artworkUrl,
+    Map<String, DateTime> addedDates = const {},
   }) {
     final now = DateTime.now().toUtc();
     final playlist = Playlist(
       id: Ids.uuid(),
       name: name.trim().isEmpty ? 'New playlist' : name.trim(),
       trackIds: trackIds,
+      addedDates: addedDates,
       origin: origin,
       sourceUrl: sourceUrl,
       description: description,
@@ -538,6 +544,47 @@ class LibraryRepository {
     _playlists.upsert(playlist.withTracksAppended(incoming));
     log.info(_tag, 'added ${incoming.length} track(s) to "${playlist.name}"');
     return incoming.length;
+  }
+
+  /// Brings a playlist imported before up to date with where it came from.
+  ///
+  /// [trackIds] are what the original holds now, in its order, and [dates] when
+  /// each was added to it. Tracks added here instead are kept, after the
+  /// rest. Without [reorder] only what is new is appended.
+  Playlist? refreshPlaylist(
+    String playlistId,
+    List<String> trackIds, {
+    Map<String, DateTime> dates = const {},
+    bool reorder = true,
+    String? sourceUrl,
+  }) {
+    if (_isLiked(playlistId)) return null;
+    final playlist = _playlists.byId(playlistId);
+    if (playlist == null) return null;
+
+    final listed = trackIds.toSet();
+    final held = playlist.trackIds.toSet();
+    final updated = playlist.copyWith(
+      trackIds: reorder
+          ? [
+              ...listed,
+              for (final id in playlist.trackIds)
+                if (!listed.contains(id)) id,
+            ]
+          : [
+              ...playlist.trackIds,
+              for (final id in listed)
+                if (!held.contains(id)) id,
+            ],
+      addedDates: {...playlist.addedDates, ...dates},
+      sourceUrl: playlist.sourceUrl ?? sourceUrl,
+    );
+    final same = listEquals(updated.trackIds, playlist.trackIds) &&
+        mapEquals(updated.addedDates, playlist.addedDates) &&
+        updated.sourceUrl == playlist.sourceUrl;
+    if (same) return playlist;
+    _playlists.upsert(updated);
+    return updated;
   }
 
   /// Removes tracks from a playlist. The tracks themselves are untouched.

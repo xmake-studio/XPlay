@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Save to XPlay",
-  "version": "2.1.0",
+  "version": "2.2.1",
   "description": "Saves YouTube videos into the XPlay app, and sends it tracks, albums and playlists from Spotify, Deezer, Yandex Music and Zvuk.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA80uiXLlbPv1m5xIWU67ZCoVqPaZllBH2r2Iywo3IAEuOFSp+jMOj0zv3+dv4Lszl6N4w754d3b+t+z1vd5XpiWOlDg+iINjEi9uGzojRe/zZ+wJSr1J4ragWHPzLO3I6FEbAj/1yIImdaugAuzcQ97TWrN4zVefIT9sP5GbL+zg3GnkCtjJMB73mvduyueaDzBD0GJK6dEsBbixZbLrJzGgIt53dKSjDqQ816Gww7QgYxYqxMHfJYhL0WM9+ByIDx1bAzENdkQMV5ibfOVC8U/Ie+t5pTQEbW4nw/27I/qpkU2g78CNFdNPYzWFwP7bQy55bvWnKENmwVUMLSWn0nwIDAQAB",
   "minimum_chrome_version": "120",
@@ -28,6 +28,13 @@
       "js": ["content.js"],
       "css": ["button.css"],
       "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://open.spotify.com/*"],
+      "js": ["spotify-page.js"],
+      "world": "MAIN",
+      "run_at": "document_start",
       "all_frames": false
     },
     {

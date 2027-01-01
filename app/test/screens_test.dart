@@ -805,19 +805,41 @@ void main() {
     testWidgets('offers a theme choice and applies it', (tester) async {
       final env = testEnv;
       await pumpApp(tester, env, platformBrightness: Brightness.dark);
-      await goToSection(tester, AppSection.settings);
+      await goToSettings(tester, SettingsCategory.appearance);
 
-      expect(find.text('APPEARANCE'), findsOneWidget);
       await tester.tap(find.text('Light'));
       await tester.pump();
 
       expect(renderedPalette(tester).isDark, isFalse);
     });
 
+    testWidgets('every category opens, on a wide window and a narrow one',
+        (tester) async {
+      final env = testEnv;
+      await pumpApp(tester, env);
+      for (final category in SettingsCategory.values) {
+        await goToSettings(tester, category);
+        expect(tester.takeException(), isNull, reason: category.name);
+        expect(find.text(category.label), findsWidgets);
+      }
+
+      await pumpApp(tester, env, size: const Size(420, 800));
+      await goToSection(tester, AppSection.settings);
+      await tester.tap(find.byTooltip('All settings'));
+      await tester.pump();
+      for (final category in SettingsCategory.values) {
+        await goToSettings(tester, category);
+        expect(tester.takeException(), isNull, reason: category.name);
+        expect(find.byKey(SettingsScreen.keyFor(category)), findsNothing);
+        await tester.tap(find.byTooltip('All settings'));
+        await tester.pump();
+      }
+    });
+
     testWidgets('changing the download quality is remembered', (tester) async {
       final env = testEnv;
       await pumpApp(tester, env);
-      await goToSection(tester, AppSection.settings);
+      await goToSettings(tester, SettingsCategory.downloads);
 
       await tester.tap(find.text(AudioQuality.compact.label));
       await tester.pump();
@@ -829,7 +851,7 @@ void main() {
         (tester) async {
       final env = testEnv;
       await pumpApp(tester, env);
-      await goToSection(tester, AppSection.settings);
+      await goToSettings(tester, SettingsCategory.sources);
 
       // The test registry's one extra source, which the fakes call "Fake".
       final toggle = find.widgetWithText(SwitchListTile, 'Fake');
@@ -843,7 +865,7 @@ void main() {
               of: find.byType(SettingsScreen),
               matching: find.byType(Scrollable),
             )
-            .first,
+            .last,
       );
       await tester.ensureVisible(toggle);
       await tester.pump();
