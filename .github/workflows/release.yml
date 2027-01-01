@@ -41,9 +41,10 @@ jobs:
         shell: bash
         working-directory: app
         run: |
-          flutter test 2>&1 | tee ../test.log && exit 0
+          # Two at a time: many wait on real timers, and the runner is small.
+          flutter test --concurrency=2 2>&1 | tee ../test.log && exit 0
           # Named on the run's page, which the log behind it is not.
-          grep -aoE "[^/]+_test\.dart: .* \[E\]" ../test.log | sort -u | sed 's/^/::error::/'
+          grep -aoE "❌ .*" ../test.log | sort -u | sed -E 's#^❌ ([^ ]*/)?#::error::#'
           exit 1
 
   windows:

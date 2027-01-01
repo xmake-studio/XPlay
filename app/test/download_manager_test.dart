@@ -2195,13 +2195,12 @@ void main() {
       final env = await newTestEnv(
         bulkPace: BulkPace.balanced,
         governor: RateGovernor(
-          initialSpacing: const Duration(milliseconds: 40),
-          minSpacing: const Duration(milliseconds: 40),
+          // Longer than any machine takes over the first track, or the second
+          // is due by the time it asks. Recorded, not slept through.
+          initialSpacing: const Duration(seconds: 30),
+          minSpacing: const Duration(seconds: 30),
           jitter: 0,
-          sleep: (duration) async {
-            waits.add(duration);
-            await Future<void>.delayed(duration);
-          },
+          sleep: (duration) async => waits.add(duration),
         ),
       );
 

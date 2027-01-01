@@ -141,6 +141,8 @@ class LanDiscovery extends ChangeNotifier {
     _running = true;
     _targets =
         _explicitTarget != null ? [_explicitTarget] : await _computeTargets();
+    // Stopped while the interfaces were being listed.
+    if (!_running) return false;
     log.info(
       _tag,
       'announcing via ${_targets.map((t) => t.address).join(', ')}',
@@ -342,6 +344,8 @@ class LanDiscovery extends ChangeNotifier {
   }
 
   void _remember(LanAnnounce announce, String host) {
+    // A probe listens for two seconds, and may outlive this being stopped.
+    if (!_running) return;
     if (announce.deviceId == _settings.value.deviceId) return; // Our own echo.
     if (!isTrustedLANAddress(host)) return; // Not on a private network.
     if (announce.port <= 0 || announce.port > 65535) return;
